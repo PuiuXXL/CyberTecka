@@ -47,7 +47,7 @@ function Ladder({ ex, shown, agent }: { ex: Exchange; shown: number; agent: stri
       <div className="grid grid-cols-[5.5rem_1fr_5.5rem] items-center text-center text-xs font-bold">
         <span className="rounded-md bg-surface-3 py-1">{agent} · Alice</span>
         <span className="text-fg-subtle">inside the mTLS channel</span>
-        <span className="rounded-md bg-crypto py-1 text-white">{ex.node} · Bob</span>
+        <span className="rounded-md bg-crypto py-1 text-canvas">{ex.node} · Bob</span>
       </div>
       <ol className="relative mt-1">
         <span className="absolute inset-y-0 left-[2.75rem] w-px bg-line-strong" />
@@ -71,7 +71,7 @@ function Ladder({ ex, shown, agent }: { ex: Exchange; shown: number; agent: stri
                       !m.accepted ? "border-quarantined/60 bg-quarantined/5" : current ? "border-crypto bg-crypto/10" : "border-crypto/30 bg-surface",
                     )}
                   >
-                    <span className="grid size-5 shrink-0 place-items-center rounded-full bg-crypto text-[11px] font-bold text-white">{m.step}</span>
+                    <span className="grid size-5 shrink-0 place-items-center rounded-full bg-crypto text-[11px] font-bold text-canvas">{m.step}</span>
                     <span className="font-mono text-[13px] font-bold text-fg">{m.name}</span>
                     <span className="flex-1" />
                     <span className="font-mono text-[11px] text-fg-subtle tabular">

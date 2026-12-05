@@ -104,8 +104,29 @@ pub async fn enroll(lab: &Lab, name: &str, rotate: bool) -> Result<()> {
 }
 
 /// `demo wait-ready`: toti agentii online.
-pub async fn wait_ready(lab: &Lab, timeout: Duration) -> Result<()> {
+pub async fn wait_ready(lab: &Lab, timeout: Duration, standby: bool) -> Result<()> {
     let names: Vec<String> = lab.agents.iter().map(|a| a.name.clone()).collect();
+    if standby {
+        // Agentii pornesc neconectati: e suficient ca fiecare sa raspunda pe socket-ul local.
+        wait_until("all agents answering locally", timeout, || async {
+            for n in &names {
+                match client::agent(lab, n, &AgentRequest::Status).await {
+                    Ok(AgentResponse::Status { .. }) => {}
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(()))
+        })
+        .await?;
+        tokio::net::TcpStream::connect(lab.resource.listen)
+            .await
+            .map_err(|e| Error::Failed(format!("demo-resource: {e}")))?;
+        pass(format!(
+            "{} agents running in standby (not connected); demo-resource listening",
+            names.len()
+        ));
+        return Ok(());
+    }
     wait_until("all agents online", timeout, || async {
         let (_, devices) = client::status(lab).await?;
         let online = names
@@ -123,6 +144,31 @@ pub async fn wait_ready(lab: &Lab, timeout: Duration) -> Result<()> {
 
 fn short(h: &Option<Hex32>) -> String {
     h.map(|h| h.to_hex()[..12].to_string()).unwrap_or_else(|| "-".into())
+}
+
+/// `connect` / `disconnect` pe socket-ul local al agentilor ceruti (`all` = toti).
+pub async fn link(lab: &Lab, target: &str, connect: bool) -> Result<serde_json::Value> {
+    let names: Vec<String> = if target == "all" {
+        lab.agents.iter().map(|a| a.name.clone()).collect()
+    } else {
+        vec![lab.agent(target)?.name.clone()]
+    };
+    let req = if connect {
+        AgentRequest::Connect
+    } else {
+        AgentRequest::Disconnect
+    };
+    let mut out = Vec::new();
+    for n in names {
+        match client::agent(lab, &n, &req).await? {
+            AgentResponse::Link { mode, node } => {
+                out.push(serde_json::json!({ "agent": n, "mode": mode, "node": node }));
+            }
+            AgentResponse::Error { message } => return Err(Error::Failed(format!("{n}: {message}"))),
+            other => return Err(Error::Failed(format!("{n}: unexpected answer {other:?}"))),
+        }
+    }
+    Ok(serde_json::Value::Array(out))
 }
 
 /// Tabel de stare.

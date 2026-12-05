@@ -14,9 +14,20 @@ import {
   telemetryToItem,
   type ExchangeState,
 } from "@/domain/feed";
+import {
+  emptyConnections,
+  findAttempt,
+  FLOW_LEASE,
+  FLOW_STEPS,
+  flowMessage,
+  flowStepObserved,
+  latestAttempt,
+  reduceConnections,
+  type ConnectionState,
+} from "@/domain/connection";
 import { momentForExchange, momentForItem, type Moment } from "@/domain/guide";
 import { infer } from "@/domain/infer";
-import type { ActionRequest, ActionResult } from "@/domain/scenarios";
+import { requestTarget, type ActionRequest, type ActionResult } from "@/domain/scenarios";
 import {
   RESOURCE_ID,
   STORE_ID,
@@ -39,12 +50,33 @@ export interface Replay {
   shown: number;
 }
 
+/** Redarea unei conectari observate: cati pasi (din `FLOW_STEPS`) sunt dezvaluiti. */
+export interface Flow {
+  attempt: string;
+  shown: number;
+  startedAt: number;
+  /** Un pas nu a fost inregistrat la timp: redarea s-a incheiat fara el. */
+  incomplete?: boolean;
+  /** Redare ceruta din istoric, nu o conectare care tocmai are loc. */
+  replay?: boolean;
+}
+
+/** Dupa atat timp fara pasul urmator, redarea se incheie (etapele lipsa raman marcate). */
+const FLOW_GIVE_UP_MS = 15_000;
+/** O cerere `connect` fara admitere observata ramane afisata cel mult atat. */
+export const CONNECT_REQUEST_MS = 20_000;
+
 interface ConsoleState {
   adapter: SystemAdapter;
   snapshot: SystemSnapshot | null;
   connection: ConnectionStatus;
   feed: FeedItem[];
   exchanges: ExchangeState;
+  connections: ConnectionState;
+  /** Cererile `connect` facute din consola, per dispozitiv (pana la admiterea observata). */
+  connectRequests: Record<string, number>;
+  /** Redarile conectarilor, per dispozitiv. */
+  flows: Record<string, Flow>;
   access: Record<string, AccessObservation>;
   details: Record<string, DeviceDetail>;
   detailErrors: Record<string, string>;
@@ -71,6 +103,10 @@ interface ConsoleState {
   next(): void;
   startReplay(transaction: string): void;
   advanceReplay(): void;
+  /** Reda din nou o conectare observata a dispozitivului (implicit, ultima). */
+  replayConnection(deviceId: string, attempt?: string): void;
+  /** Un pas pentru fiecare conectare in curs de redare. */
+  advanceFlows(): void;
   act(request: ActionRequest): Promise<ActionResult>;
   refreshDetail(deviceId: string): Promise<void>;
   pulse(p: Omit<Pulse, "id">): void;
@@ -97,7 +133,7 @@ function inOrder(items: FeedItem[]): FeedItem[] {
   return out;
 }
 
-export const actionKey = (r: ActionRequest) => `${r.action}:${"node" in r ? r.node : r.device}`;
+export const actionKey = (r: ActionRequest) => `${r.action}:${requestTarget(r)}`;
 
 export const useConsole = create<ConsoleState>((set, get) => {
   const addItems = (items: FeedItem[]) => {
@@ -180,6 +216,20 @@ export const useConsole = create<ConsoleState>((set, get) => {
         if (!live()) return;
         const before = get().exchanges;
         const exchanges = reduceExchanges(before, audit, telemetry);
+        const connBefore = get().connections;
+        const connections = reduceConnections(connBefore, audit, telemetry);
+        if (connections !== connBefore) {
+          // O conectare noua, observata acum (nu din istoric): redarea porneste.
+          const flows = { ...get().flows };
+          const connectRequests = { ...get().connectRequests };
+          for (const id of Object.keys(connections.byDevice)) {
+            const now = latestAttempt(connections, id);
+            if (!now || latestAttempt(connBefore, id)?.key === now.key) continue;
+            delete connectRequests[id];
+            if (!backlog) flows[id] = { attempt: now.key, shown: 0, startedAt: Date.now() };
+          }
+          set({ connections, flows, connectRequests });
+        }
         const access = { ...get().access };
         for (const t of telemetry) {
           const obs = accessFromTelemetry(t);
@@ -235,13 +285,18 @@ export const useConsole = create<ConsoleState>((set, get) => {
     connection: { state: "connecting" },
     feed: [],
     exchanges: emptyExchanges(),
+    connections: emptyConnections(),
+    connectRequests: {},
+    flows: {},
     access: {},
     details: {},
     detailErrors: {},
     pulses: [],
     selection: null,
     tab: "channel",
-    mode: "guided",
+    // Bara de naratiune nu este afisata in aceasta etapa a consolei: modul ghidat
+    // ar muta singur selectia, asa ca pornim in modul manual.
+    mode: "manual",
     paused: false,
     speed: 1,
     queue: [],
@@ -302,11 +357,55 @@ export const useConsole = create<ConsoleState>((set, get) => {
       set({ replay: { transaction: replay.transaction, shown: replay.shown + 1 } });
     },
 
+    replayConnection(deviceId, attempt) {
+      const a = attempt ? findAttempt(get().connections, deviceId, attempt) : latestAttempt(get().connections, deviceId);
+      if (a) set((s) => ({ flows: { ...s.flows, [deviceId]: { attempt: a.key, shown: 0, startedAt: Date.now(), replay: true } } }));
+    },
+
+    advanceFlows() {
+      const { flows, connections, exchanges, pulse } = get();
+      let next: Record<string, Flow> | null = null;
+      for (const [deviceId, f] of Object.entries(flows)) {
+        if (f.shown >= FLOW_STEPS) continue;
+        const a = findAttempt(connections, deviceId, f.attempt);
+        if (!a) continue;
+        const ex = a.transaction ? exchanges.byTransaction[a.transaction] : undefined;
+        if (!flowStepObserved(a, ex, f.shown)) {
+          if (Date.now() - f.startedAt > FLOW_GIVE_UP_MS) (next ??= { ...flows })[deviceId] = { ...f, shown: FLOW_STEPS, incomplete: true };
+          continue;
+        }
+        next ??= { ...flows };
+        const i = f.shown;
+        const msg = flowMessage(ex, i);
+        if (i === 0) pulse({ from: deviceId, to: a.node, tone: "crypto", label: "mTLS 1.3" });
+        else if (i === 1) pulse({ from: a.node, to: STORE_ID, tone: "neutral", label: "allowlist" });
+        else if (msg)
+          pulse({
+            from: msg.direction === "agent_to_node" ? deviceId : a.node,
+            to: msg.direction === "agent_to_node" ? a.node : deviceId,
+            tone: "crypto",
+            label: msg.name,
+          });
+        else if (i === FLOW_LEASE) pulse({ from: a.node, to: STORE_ID, tone: "trusted", label: a.generation ? `lease #${a.generation}` : "lease" });
+        next[deviceId] = { ...f, shown: i + 1 };
+      }
+      if (next) set({ flows: next });
+    },
+
     async act(request) {
       const key = actionKey(request);
       set((s) => ({ busy: { ...s.busy, [key]: true }, focusPinnedUntil: Date.now() + FOCUS_PIN_MS }));
+      const pre = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
+      // Cererea apare imediat pe harta; admiterea reala o inlocuieste cand este observata.
+      if (request.action === "connect" && pre) set((s) => ({ connectRequests: { ...s.connectRequests, [pre.id]: Date.now() } }));
       const result = await get().adapter.act(request);
       const device = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
+      if (device && (request.action === "disconnect" || (request.action === "connect" && !result.ok)))
+        set((s) => {
+          const { [device.id]: _gone, ...connectRequests } = s.connectRequests;
+          return { connectRequests };
+        });
+      if (request.action === "disconnect_all") set({ connectRequests: {} });
       // Proba de acces: codul HTTP vazut de consola completeaza decizia inregistrata de resursa.
       if (request.action === "access" && result.ok && device) {
         const data = result.data as { code: number; body: { reasons?: string[] } };

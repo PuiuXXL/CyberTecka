@@ -52,6 +52,20 @@ describe("parseAction: closed list, lab targets only", () => {
     expect(parseAction({ action: "url", device: "a1", url: "not a url" }, lab).ok).toBe(true);
   });
 
+  it("accepts connect and disconnect for lab agents only", () => {
+    expect(parseAction({ action: "connect", device: "a1" }, lab)).toEqual({ ok: true, value: { action: "connect", device: "a1" } });
+    expect(parseAction({ action: "disconnect", device: "a2" }, lab)).toEqual({ ok: true, value: { action: "disconnect", device: "a2" } });
+    expect(parseAction({ action: "connect", device: "a9" }, lab)).toEqual({ ok: false, error: "unknown device" });
+    expect(parseAction({ action: "connect", device: "a1", node: "node-a" }, lab).ok).toBe(false);
+  });
+
+  it("accepts disconnect_all only without any target or field", () => {
+    expect(parseAction({ action: "disconnect_all" }, lab)).toEqual({ ok: true, value: { action: "disconnect_all" } });
+    expect(parseAction({ action: "disconnect_all", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "disconnect_all", node: "node-a" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "connect_all" }, lab).ok).toBe(false);
+  });
+
   it("refuses non-object bodies", () => {
     for (const body of [null, "rekey", 3, ["rekey"], undefined]) expect(parseAction(body, lab).ok).toBe(false);
   });

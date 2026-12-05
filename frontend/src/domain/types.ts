@@ -55,6 +55,17 @@ export interface EndpointDevice {
   restoreVerifiedAt?: number;
   /** Procesul agentului raspunde pe socket-ul local? */
   agentProcess: "running" | "stopped" | "unknown";
+  /** Ce raporteaza agentul despre legatura; lipsa = agentul nu a raspuns. */
+  link?: AgentLink;
+}
+
+/** Legatura ceruta agentului (`connect` / `standby`) si ce face acum. */
+export interface AgentLink {
+  mode: "connect" | "standby";
+  /** Nodul la care incearca acum sa se conecteze (inainte de lease). */
+  connectingTo?: string;
+  /** Ultima eroare de conectare, pana la urmatoarea sesiune. */
+  lastError?: string;
 }
 
 export interface SystemSnapshot {

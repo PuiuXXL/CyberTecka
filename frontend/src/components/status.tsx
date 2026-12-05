@@ -6,9 +6,9 @@ import { TONE } from "./tone";
 
 export function Dot({ tone, pulse = false, className }: { tone: Tone; pulse?: boolean; className?: string }) {
   return (
-    <span className={cn("relative inline-flex size-2 shrink-0", className)}>
+    <span className={cn("relative inline-flex size-1.5 shrink-0", className)}>
       {pulse && <span className={cn("absolute inset-0 animate-ping rounded-full opacity-60", TONE[tone].dot)} />}
-      <span className={cn("relative size-2 rounded-full", TONE[tone].dot)} />
+      <span className={cn("relative size-1.5 rounded-full", TONE[tone].dot)} />
     </span>
   );
 }
@@ -17,7 +17,7 @@ export function Pill({ tone, children, className }: { tone: Tone; children: Reac
   return (
     <span
       className={cn(
-        "inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap",
+        "inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] leading-none font-medium whitespace-nowrap",
         TONE[tone].soft,
         TONE[tone].text,
         className,

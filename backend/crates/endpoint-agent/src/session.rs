@@ -8,7 +8,10 @@
 //!   aplicatie AHPQ; nu exista canal plaintext de rezerva;
 //! - la caderea nodului curent se incearca celalalt nod, cu backoff si jitter
 //!   intre 1 si 10 s; un nod care raspunde `Busy` (lease inca valid la alt
-//!   nod) este reincercat dupa expirarea indicata.
+//!   nod) este reincercat dupa expirarea indicata;
+//! - in modul `standby` agentul nu deschide nicio conexiune; o cerere
+//!   `disconnect` inchide sesiunea curenta cu CLOSE AHPQ, iar `connect`
+//!   porneste din nou de la primul nod din configuratie.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,12 +20,14 @@ use std::time::{Duration, Instant};
 use ahpq::protocol::SessionConfig;
 use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, connect_alice_from};
 use chrono::Utc;
+use security_common::admin::LinkMode;
 use security_common::config::{self, NodeEndpoint, Pins};
 use security_common::limits::{BACKOFF_MAX, HEARTBEAT_INTERVAL, NODE_SILENCE_LIMIT, REQUEST_TIMEOUT};
 use security_common::link::{self, Incoming, Reassembler};
 use security_common::msg::{
     Body, Command, CommandAction, CommandOutcome, CommandResult, Envelope, Heartbeat, Hello, LeaseStatus,
 };
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::backoff::{Backoff, with_jitter};
@@ -40,15 +45,45 @@ enum End {
     Busy(Duration),
     /// Sesiune pierduta sau nod tacut: failover.
     Lost(String),
+    /// Operatorul a cerut `disconnect`: fara reconectare pana la `connect`.
+    Standby,
+}
+
+/// Se termina cand operatorul cere `disconnect` (niciodata daca agentul dispare).
+async fn standby_requested(mode: &mut watch::Receiver<LinkMode>) {
+    if mode.wait_for(|m| *m == LinkMode::Standby).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Inchiderea ceruta: CLOSE AHPQ catre nod, cu termen, apoi `standby`.
+async fn close_for_standby(node: NodeHandle) -> End {
+    match tokio::time::timeout(Duration::from_secs(3), node.close()).await {
+        Ok(reason) => tracing::info!(?reason, "session closed on request"),
+        Err(_) => tracing::warn!("session close timed out; connection dropped"),
+    }
+    End::Standby
 }
 
 /// Bucla de conectare si failover (nu se termina).
 pub async fn run(agent: Arc<Agent>) {
+    let mut mode = agent.watch_link_mode();
     let mut index = 0usize;
     let mut backoff = Backoff::new();
     loop {
+        // Neconectat: nicio incercare pana la `connect`, care porneste de la primul nod.
+        if *mode.borrow_and_update() == LinkMode::Standby {
+            tracing::info!("standby: no connection until a connect request");
+            if mode.wait_for(|m| *m == LinkMode::Connect).await.is_err() {
+                return;
+            }
+            tracing::info!("connect requested");
+            index = 0;
+            backoff.reset();
+        }
         let endpoint = agent.cfg.nodes[index % agent.cfg.nodes.len()].clone();
-        let end = match connect_and_serve(&agent, &endpoint).await {
+        agent.update_link(|l| l.connecting_to = Some(endpoint.name.clone()));
+        let end = match connect_and_serve(&agent, &endpoint, mode.clone()).await {
             Ok(end) => end,
             Err(e) => End::Lost(e.to_string()),
         };
@@ -59,12 +94,25 @@ pub async fn run(agent: Arc<Agent>) {
         agent.update_link(|l| {
             l.node = None;
             l.generation = None;
+            l.connecting_to = None;
+            match &end {
+                End::Lost(reason) => l.last_error = Some(format!("{}: {reason}", endpoint.name)),
+                End::Busy(after) => {
+                    l.last_error = Some(format!(
+                        "{}: lease held by another node, retry in {}s",
+                        endpoint.name,
+                        after.as_secs()
+                    ));
+                }
+                End::Reconnect | End::Standby => l.last_error = None,
+            }
         });
         let wait = match end {
             End::Reconnect => {
                 tracing::info!(node = %endpoint.name, "reconnecting for a new session");
                 continue;
             }
+            End::Standby => continue,
             End::Busy(after) => {
                 tracing::info!(node = %endpoint.name, retry_in = ?after, "lease held elsewhere; waiting");
                 with_jitter(after.min(BACKOFF_MAX - Duration::from_secs(1)))
@@ -75,7 +123,11 @@ pub async fn run(agent: Arc<Agent>) {
                 backoff.next_delay()
             }
         };
-        tokio::time::sleep(wait).await;
+        // Asteptarea dintre incercari se intrerupe la `disconnect`.
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = standby_requested(&mut mode) => {}
+        }
     }
 }
 
@@ -285,9 +337,13 @@ impl Session<'_> {
     }
 }
 
-async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End> {
+async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint, mut mode: watch::Receiver<LinkMode>) -> Result<End> {
     let tls = settings(agent, endpoint)?;
-    let node = connect_alice_from(endpoint.addr, agent.cfg.source_ip, &tls, SessionConfig::default()).await?;
+    // mTLS 1.3 + contextul AHPQ; abandonat daca se cere `disconnect` intre timp.
+    let node = tokio::select! {
+        r = connect_alice_from(endpoint.addr, agent.cfg.source_ip, &tls, SessionConfig::default()) => r?,
+        () = standby_requested(&mut mode) => return Ok(End::Standby),
+    };
     let mut s = Session {
         agent,
         node,
@@ -303,9 +359,12 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
         observed_root: agent.root(),
     }))
     .await?;
-    let status = tokio::time::timeout(REQUEST_TIMEOUT, s.recv())
-        .await
-        .map_err(|_| AgentError::Protocol("no ProtectedStatus before timeout".into()))??;
+    let status = tokio::select! {
+        r = tokio::time::timeout(REQUEST_TIMEOUT, s.recv()) => {
+            r.map_err(|_| AgentError::Protocol("no ProtectedStatus before timeout".into()))??
+        }
+        () = standby_requested(&mut mode) => return Ok(close_for_standby(s.node).await),
+    };
     match status.map(|e| e.body) {
         Some(Body::ProtectedStatus(st)) => match st.lease {
             LeaseStatus::Busy { retry_after_s } => {
@@ -321,6 +380,8 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
     agent.update_link(|l| {
         l.node = Some(endpoint.name.clone());
         l.generation = Some(s.generation);
+        l.connecting_to = None;
+        l.last_error = None;
     });
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     s.flush().await?;
@@ -330,6 +391,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
             Heartbeat,
             Flush,
             Retry,
+            Standby,
         }
         let retry_at = s.next_retry.map(tokio::time::Instant::from_std);
         let tick = tokio::select! {
@@ -338,6 +400,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
             () = agent.wake.notified() => Tick::Flush,
             () = async { tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)).await },
                 if retry_at.is_some() => Tick::Retry,
+            () = standby_requested(&mut mode) => Tick::Standby,
         };
         let end = match tick {
             Tick::In(r) => match r? {
@@ -360,6 +423,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
                 s.retry_unacked().await?;
                 None
             }
+            Tick::Standby => return Ok(close_for_standby(s.node).await),
         };
         if let Some(end) = end {
             return Ok(end);

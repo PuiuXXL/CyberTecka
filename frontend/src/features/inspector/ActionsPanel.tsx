@@ -12,6 +12,7 @@ export function ActionsPanel({ device }: { device: EndpointDevice }) {
   const [url, setUrl] = useState<string>(URL_PRESETS[0].url);
   const t = device.name;
   const agentDown = device.agentProcess === "stopped" ? "The agent process is not running." : undefined;
+  const noSession = device.session.online ? undefined : "No session: connect this endpoint first (Channel tab).";
   return (
     <>
       <Section title="Inject a harmless incident">
@@ -67,8 +68,8 @@ export function ActionsPanel({ device }: { device: EndpointDevice }) {
 
       <Section title="Channel" className="border-t border-line">
         <div className="flex flex-wrap gap-2">
-          <ActionButton request={{ action: "rekey", device: t }} icon={<KeyRound />} />
-          <ActionButton request={{ action: "reconnect", device: t }} icon={<RefreshCw />} />
+          <ActionButton request={{ action: "rekey", device: t }} icon={<KeyRound />} disabledReason={noSession} />
+          <ActionButton request={{ action: "reconnect", device: t }} icon={<RefreshCw />} disabledReason={noSession} />
           <ActionButton request={{ action: "access", device: t }} icon={<Lock />} />
         </div>
       </Section>

@@ -9,6 +9,8 @@ import path from "node:path";
 import { call, nodeCall, type Lab } from "./lab.ts";
 
 export const DEVICE_ACTIONS = [
+  "connect",
+  "disconnect",
   "reconnect",
   "rekey",
   "snapshot",
@@ -24,15 +26,19 @@ export const DEVICE_ACTIONS = [
   "restart_agent",
 ] as const;
 export const NODE_ACTIONS = ["stop_node", "start_node"] as const;
+/** Actiuni pe tot laboratorul, fara tinta: lista lor este fixa. */
+export const LAB_ACTIONS = ["disconnect_all"] as const;
 
 export type DeviceAction = (typeof DEVICE_ACTIONS)[number];
 export type NodeAction = (typeof NODE_ACTIONS)[number];
+export type LabWideAction = (typeof LAB_ACTIONS)[number];
 
 export type LabAction =
   | { action: Exclude<DeviceAction, "usb" | "url">; device: string }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
-  | { action: NodeAction; node: string };
+  | { action: NodeAction; node: string }
+  | { action: LabWideAction };
 
 export const MAX_URL = 2048;
 const USB_FIXTURES = ["unknown", "allowed"] as const;
@@ -46,6 +52,10 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
   const allowed = new Set(["action", "device", "node", "fixture", "url"]);
   for (const k of Object.keys(b)) if (!allowed.has(k)) return { ok: false, error: `unknown field '${k}'` };
 
+  if (isOneOf(LAB_ACTIONS, b.action)) {
+    if (Object.keys(b).length !== 1) return { ok: false, error: "this action takes no target" };
+    return { ok: true, value: { action: b.action } };
+  }
   if (isOneOf(NODE_ACTIONS, b.action)) {
     if (!lab.nodes.some((n) => n.name === b.node)) return { ok: false, error: "unknown node" };
     if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for a node action" };
@@ -123,9 +133,28 @@ const NODE_OPS: Partial<Record<DeviceAction, string>> = {
 /** Executa o actiune deja validata. */
 export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
   const at = new Date().toISOString();
-  const target = "node" in a ? a.node : a.device;
+  const target = "node" in a ? a.node : "device" in a ? a.device : "lab";
   const done = (r: { ok: boolean; message: string; data?: unknown }): ActionResult => ({ action: a.action, target, at, ...r });
   try {
+    if (a.action === "disconnect_all") {
+      // Fiecare agent primeste `disconnect` pe socket-ul lui local; unul oprit nu le blocheaza pe celelalte.
+      const replies = await Promise.all(
+        lab.agents.map(async (x) => {
+          try {
+            const r = await call(x.socket, { op: "disconnect" });
+            return { agent: x.name, ok: r.result === "link", message: r.result === "link" ? "standby" : String(r.message ?? r.result) };
+          } catch (e) {
+            return { agent: x.name, ok: false, message: (e as Error).message };
+          }
+        }),
+      );
+      const failed = replies.filter((r) => !r.ok);
+      return done({
+        ok: failed.length === 0,
+        message: failed.length ? failed.map((r) => `${r.agent}: ${r.message}`).join("; ") : `${replies.length} agents in standby`,
+        data: replies,
+      });
+    }
     if ("node" in a) {
       if (a.action === "stop_node") return done(await securityctl(lab, ["lab", "stop-node", "--node", a.node]));
       return done(await labProc(lab, ["start-node", a.node]));
@@ -138,6 +167,17 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
     }
     const agent = lab.agents.find((x) => x.name === a.device)!;
     switch (a.action) {
+      case "connect":
+      case "disconnect": {
+        // Agentul decide nodul (primul din configuratia lui care raspunde) si ruleaza handshake-ul real.
+        const reply = await call(agent.socket, { op: a.action });
+        if (reply.result !== "link") return done({ ok: false, message: String(reply.message ?? reply.result) });
+        return done({
+          ok: true,
+          message: a.action === "connect" ? "connecting: mTLS 1.3, allowlist, AHPQ handshake" : "session closed; agent in standby",
+          data: { mode: reply.mode, node: reply.node ?? null },
+        });
+      }
       case "usb":
       case "url": {
         const req = a.action === "usb" ? { op: "usb_simulate", fixture: a.fixture } : { op: "url_check", url: a.url };

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # PostgreSQL local + CA/certificate demo + migratii + doua noduri + trei agenti
 # + serviciul protejat. A doua rulare pastreaza identitatile si datele.
+# Agentii pornesc NECONECTATI (standby): fiecare se conecteaza la cerere, din
+# consola sau cu `securityctl lab connect --agent a1|all`.
 # Succes numai cand migratiile, nodurile, agentii si resursa sunt ready.
 source "$(dirname "$0")/lib.sh"
 
@@ -23,10 +25,12 @@ ctl demo enroll-all || die "enrollment failed"
 
 start_proc demo-resource "$BIN/demo-resource" --config config/demo/demo-resource.json
 for a in "${AGENTS[@]}"; do
-    start_agent "$a"
+    AHPQ_AGENT_STANDBY=1 start_agent "$a"
 done
 
-ctl demo wait-ready --timeout 120 || die "lab not ready; see $LOG_DIR"
+ctl demo wait-ready --standby --timeout 120 || die "lab not ready; see $LOG_DIR"
 
 ctl demo status
-log "lab ready. Logs: $LOG_DIR. Next: cargo run --locked -p securityctl -- demo approve-clean-baselines"
+log "lab ready; agents are not connected. Logs: $LOG_DIR"
+log "Next: connect from the console (npm run dev in ../frontend) or: cargo run --locked -p securityctl -- lab connect --agent all"
+log "First run only: once connected, cargo run --locked -p securityctl -- demo approve-clean-baselines"

@@ -86,10 +86,37 @@ step integration "DB tests: lease, dedup, commands, snapshots, policy, identity,
     env AHPQ_TEST_DATABASE_URL="$IT_URL" bash -c "cd '$BACKEND' && cargo test --locked -p security-node --test db_integration -- --ignored"
 
 # --- 3. Laborator cu procese reale --------------------------------------------
-step e2e "demo-up (2 nodes, 3 agents, resource)" "$BACKEND/scripts/demo-up.sh"
+step e2e "demo-up (2 nodes, 3 agents in standby, resource)" "$BACKEND/scripts/demo-up.sh"
+
+# Agentii pornesc neconectati: nicio sesiune pana la `connect`. Dupa `connect`
+# modul se retine, deci repornirile de mai jos reconecteaza singure.
+standby_then_connect() {
+    sleep 4
+    ctl demo status | tee /dev/stderr | grep -E '^a[123] ' | grep -vq -- ' offline ' && return 1
+    ctl lab connect --agent all || return 1
+    ctl demo wait-ready --timeout 90
+}
+step e2e "standby: no session until connect; connect -> all online" standby_then_connect
 step e2e "approve clean baselines" ctl demo approve-clean-baselines
 step e2e "rekey with traffic before/after (a1)" ctl demo rekey --agent a1
 step e2e "three concurrent agents online" ctl demo wait-ready --timeout 60
+
+# Deconectare la cerere: CLOSE AHPQ, lease eliberat, resursa refuza; standby
+# supravietuieste repornirii; `connect` deschide o sesiune noua.
+disconnect_connect() {
+    ctl lab disconnect --agent a1 || return 1
+    sleep 2
+    local out
+    out="$(ctl access --agent a1 2>&1)"
+    echo "$out"
+    echo "$out" | grep -- "no active lease" >/dev/null || return 1
+    grep -- "agent closed the session" "$LOG_DIR/node-a.log" "$LOG_DIR/node-b.log" >/dev/null || return 1
+    stop_proc agent-a1 && start_agent a1 || return 1
+    sleep 4
+    ctl demo status | grep -E '^a1 ' | tee /dev/stderr | grep -- ' offline ' >/dev/null || return 1
+    ctl lab connect --agent a1 && ctl demo wait-ready --timeout 90
+}
+step e2e "disconnect -> lease released, access denied, standby kept on restart, reconnect" disconnect_connect
 
 # Persistenta: restart agent si nod, aceeasi identitate.
 restart_agent_keeps_identity() {

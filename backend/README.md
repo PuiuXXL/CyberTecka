@@ -45,9 +45,10 @@ Cerințe: Rust (rustup) și Docker pentru PostgreSQL 17. Dacă daemon-ul Docker 
 
 ```bash
 ./scripts/check-prereqs.sh
-./scripts/demo-up.sh                       # DB, CA/certificate, migrații, 2 noduri, 3 agenți, resursa
+./scripts/demo-up.sh                       # DB, CA/certificate, migrații, 2 noduri, 3 agenți (neconectați), resursa
 
-cargo run --locked -p securityctl -- demo approve-clean-baselines
+cargo run --locked -p securityctl -- lab connect --agent all     # sau din consolă, câte un endpoint
+cargo run --locked -p securityctl -- demo approve-clean-baselines  # doar la prima rulare
 cargo run --locked -p securityctl -- demo status
 cargo run --locked -p securityctl -- demo integrity --agent a1
 cargo run --locked -p securityctl -- demo usb --agent a2 --fixture unknown
@@ -63,7 +64,7 @@ cargo test --locked --workspace            # fără DB; testele DB apar „ignor
 ./scripts/demo-down.sh                     # oprește procesele proprii; datele rămân
 ```
 
-A doua rulare a `demo-up.sh` păstrează identitățile, certificatele și datele. Totul se leagă numai de loopback: nodurile pe 7401/7402, resursa pe 7443, PostgreSQL pe 55432. Starea laboratorului (chei, certificate, cozi, loguri, PID-uri) stă în `.demo/`, ignorat de Git. Harness-ul folosește `.demo-test/` și porturi separate.
+Agenții pornesc **neconectați** (`endpoint-agent --standby`): nu există sesiune, deci resursa protejată îi refuză („no active lease”), dar monitorizarea fișierelor continuă și evenimentele așteaptă în coada locală. Conectarea se cere pe socket-ul local al agentului (`securityctl lab connect|disconnect --agent a1|all` sau butonul **Connect** din consolă). Agentul reține modul cerut în `state_dir/link-mode`, deci o repornire obișnuită îl păstrează. `disconnect` închide sesiunea cu CLOSE AHPQ și eliberează lease-ul. A doua rulare a `demo-up.sh` păstrează identitățile, certificatele și datele. Totul se leagă numai de loopback: nodurile pe 7401/7402, resursa pe 7443, PostgreSQL pe 55432. Starea laboratorului (chei, certificate, cozi, loguri, PID-uri) stă în `.demo/`, ignorat de Git. Harness-ul folosește `.demo-test/` și porturi separate.
 
 Alte comenzi `securityctl`:
 
@@ -85,7 +86,8 @@ Consola nu deduce operațiile din diferențe de stare: nodurile înregistrează 
 
 - **Telemetrie (migrația `0003_telemetry.sql`).** Driverul `ahpq-transport` are un „tap” numai-citire (`NodeHandle::take_tap`): pentru fiecare mesaj de control raportează antetul public (operație, pas, epoci, identificatorii sesiunii și tranzacției, `frame_len`, direcția), plus activarea epocii și avansul ratchet-ului. Trimiterea nu blochează sesiunea; dacă nimeni nu citește, observația se pierde. Nodul le scrie în tabelul `telemetry`, corelate cu conexiunea. Nu se înregistrează niciodată corpul mesajelor, MAC-uri, chei sau secrete de trafic. Matematica, formatul pe fir și semantica AHPQ sunt neschimbate.
 - **Operații administrative noi** (același socket Unix 0600): `feed` (jurnalul de audit și telemetria, cu cursoare) și `detail` (conexiune, baseline cu manifest, incidente cu evenimentul sursă, ultima restaurare, precondițiile de reintegrare neîndeplinite). `detail` nu scrie nimic. Socket-ul agentului are în plus `manifest` (ultima scanare reușită).
-- **Etape individuale pentru consolă.** `securityctl lab tamper|add-file|access --agent aN` și `securityctl lab stop-node --node X` fac o singură acțiune și răspund JSON; refolosesc logica scenariilor `demo`. `scripts/lab-proc.sh start-node|restart-agent|start-agent` pornește procese numai pentru nodurile și agenții cunoscuți.
+- **Prima conectare, pas cu pas.** Nodul înregistrează în `telemetry` și etapele dinaintea AHPQ: `peer_admitted` (TLS 1.3 încheiat, suita și grupul negociate, identitatea din SAN, amprenta certificatului, allowlist-ul acceptat, cu momentele lor) și `session_closed` (motivul închiderii). Împreună cu cele șase mesaje AHPQ de inițializare și cu auditul `session_started`, consola reconstruiește conectarea: mTLS → admitere → AHPQ → lease.
+- **Etape individuale pentru consolă.** `securityctl lab tamper|add-file|access --agent aN`, `securityctl lab connect|disconnect --agent aN|all` și `securityctl lab stop-node --node X` fac o singură acțiune și răspund JSON; refolosesc logica scenariilor `demo`. `scripts/lab-proc.sh start-node|restart-agent|start-agent` pornește procese numai pentru nodurile și agenții cunoscuți.
 - **Generații distincte.** `connections.gen_agent_to_node` și `gen_node_to_agent` (ratchet simetric, pe direcții) sunt separate de generația lease-ului și de epoca AHPQ.
 
 ## Decizii de securitate, pe scurt

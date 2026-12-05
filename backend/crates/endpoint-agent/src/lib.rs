@@ -23,9 +23,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use security_common::admin::LinkMode;
 use security_common::config::AgentConfig;
 use security_common::msg::{EventKind, Hex32, SecurityEvent};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 pub use error::{AgentError, Result};
@@ -39,7 +40,14 @@ pub struct LinkStatus {
     pub generation: Option<i64>,
     /// Epoca AHPQ curenta.
     pub ahpq_epoch: u64,
+    /// Nodul la care se incearca acum conectarea (pana la lease sau esec).
+    pub connecting_to: Option<String>,
+    /// Ultima eroare de conectare; se sterge la sesiunea urmatoare.
+    pub last_error: Option<String>,
 }
+
+/// Fisierul din `state_dir` care pastreaza modul legaturii intre reporniri.
+const LINK_MODE_FILE: &str = "link-mode";
 
 /// Agentul.
 pub struct Agent {
@@ -61,15 +69,26 @@ pub struct Agent {
     pub rescan: Notify,
     /// Serializeaza scanarea, snapshot-ul si restaurarea directorului.
     pub dir_lock: tokio::sync::Mutex<()>,
+    /// Modul cerut legaturii; bucla de sesiune il urmareste.
+    link_mode: watch::Sender<LinkMode>,
 }
 
 impl Agent {
     /// Construieste agentul; identitatea lipsa nu declanseaza reinrolare.
-    pub async fn new(cfg: AgentConfig) -> Result<Arc<Self>> {
+    ///
+    /// Modul legaturii: `standby = true` porneste neconectat (si retine asta);
+    /// altfel se reia modul retinut la ultima rulare, implicit `connect`.
+    pub async fn new(cfg: AgentConfig, standby: bool) -> Result<Arc<Self>> {
         let identity = identity::DeviceIdentity::load(&cfg.private_dir)?;
         std::fs::create_dir_all(&cfg.state_dir)?;
         let store = store::Store::open(&cfg.state_dir.join("queue.db")).await?;
         let blocklist = url_check::Blocklist::load(&cfg.url_blocklist)?;
+        let mode = if standby {
+            LinkMode::Standby
+        } else {
+            read_link_mode(&cfg.state_dir.join(LINK_MODE_FILE))?.unwrap_or(LinkMode::Connect)
+        };
+        write_link_mode(&cfg.state_dir.join(LINK_MODE_FILE), mode)?;
         Ok(Arc::new(Self {
             cfg,
             identity,
@@ -80,7 +99,32 @@ impl Agent {
             wake: Notify::new(),
             rescan: Notify::new(),
             dir_lock: tokio::sync::Mutex::new(()),
+            link_mode: watch::Sender::new(mode),
         }))
+    }
+
+    /// Modul cerut acum legaturii.
+    #[must_use]
+    pub fn link_mode(&self) -> LinkMode {
+        *self.link_mode.borrow()
+    }
+
+    /// Schimba modul legaturii: il retine pe disc, apoi il anunta buclei de
+    /// sesiune. Fara efect daca modul este deja acesta.
+    pub fn set_link_mode(&self, mode: LinkMode) -> Result<()> {
+        if self.link_mode() == mode {
+            return Ok(());
+        }
+        write_link_mode(&self.state_path(LINK_MODE_FILE), mode)?;
+        tracing::info!(mode = mode.as_str(), "link mode changed");
+        self.link_mode.send_replace(mode);
+        Ok(())
+    }
+
+    /// Urmareste modul legaturii.
+    #[must_use]
+    pub fn watch_link_mode(&self) -> watch::Receiver<LinkMode> {
+        self.link_mode.subscribe()
     }
 
     /// `device_id`.
@@ -138,6 +182,25 @@ impl Agent {
     }
 }
 
+fn read_link_mode(path: &std::path::Path) -> Result<Option<LinkMode>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(LinkMode::parse(&text).or_else(|| {
+            tracing::warn!(path = %path.display(), "unreadable link mode; using connect");
+            None
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Scriere atomica (fisier temporar + rename) in directorul privat de stare.
+fn write_link_mode(path: &std::path::Path, mode: LinkMode) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{}\n", mode.as_str()))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Ruleaza toate componentele agentului.
 pub async fn run(agent: Arc<Agent>) -> Result<()> {
     fault::announce();
@@ -147,7 +210,29 @@ pub async fn run(agent: Arc<Agent>) -> Result<()> {
     if agent.cfg.usb_monitor {
         usb::spawn_monitor(Arc::clone(&agent));
     }
-    tracing::info!(device = %agent.device_id(), agent = %agent.cfg.name, "ready");
+    tracing::info!(device = %agent.device_id(), agent = %agent.cfg.name, link = agent.link_mode().as_str(), "ready");
     session::run(agent).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_mode_survives_a_restart_and_defaults_to_connect() {
+        let dir = std::env::temp_dir().join(format!("agent-link-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LINK_MODE_FILE);
+        assert_eq!(read_link_mode(&path).unwrap(), None);
+        write_link_mode(&path, LinkMode::Standby).unwrap();
+        assert_eq!(read_link_mode(&path).unwrap(), Some(LinkMode::Standby));
+        write_link_mode(&path, LinkMode::Connect).unwrap();
+        assert_eq!(read_link_mode(&path).unwrap(), Some(LinkMode::Connect));
+        assert!(!path.with_extension("tmp").exists());
+        // Un continut necunoscut nu blocheaza pornirea: se revine la `connect`.
+        std::fs::write(&path, "sideways\n").unwrap();
+        assert_eq!(read_link_mode(&path).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -2,9 +2,12 @@
 // unei tranzactii deja observate si trecerea la urmatorul moment ghidat.
 
 import { useEffect } from "react";
+import { FLOW_STEPS } from "@/domain/connection";
 import { useConsole } from "@/store/console";
 
 const STEP_MS = 1_150;
+/** Ritmul redarii unei conectari: un pas (mTLS, allowlist, un mesaj AHPQ, lease) pe interval. */
+const FLOW_STEP_MS = 750;
 const MOMENT_MS = 8_000;
 const AFTER_REPLAY_MS = 3_500;
 
@@ -16,6 +19,14 @@ export function usePresentation(): void {
   const replayDone = useConsole((s) => (s.replay ? s.replay.shown >= 7 : true));
   const currentKey = useConsole((s) => s.current?.key);
   const currentHasReplay = useConsole((s) => !!s.current?.transaction && s.replay?.transaction === s.current.transaction);
+  const flowing = useConsole((s) => Object.values(s.flows).some((f) => f.shown < FLOW_STEPS));
+
+  // Conectarile observate: cate un pas, pe toate dispozitivele care se conecteaza.
+  useEffect(() => {
+    if (!flowing || paused) return;
+    const t = setInterval(() => useConsole.getState().advanceFlows(), FLOW_STEP_MS / speed);
+    return () => clearInterval(t);
+  }, [flowing, paused, speed]);
 
   // Redarea: un mesaj observat la fiecare pas.
   useEffect(() => {

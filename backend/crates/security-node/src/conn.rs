@@ -34,14 +34,27 @@ pub struct DeviceAuth {
     pub device_id: Uuid,
     /// Amprenta certificatului.
     pub fingerprint: Hex32,
+    /// Handshake-ul mTLS 1.3 tocmai se incheiase (lantul CA verificat).
+    pub tls_at: DateTime<Utc>,
+    /// Allowlist-ul din baza de date a acceptat exact acest certificat.
+    pub admitted_at: DateTime<Utc>,
 }
 
 /// Autorizarea dupa mTLS si inainte de AHPQ: rol `agent` si allowlist activ.
 pub async fn authorize(db: PgPool, node: String, cert: CertificateDer<'static>) -> ahpq_transport::Result<DeviceAuth> {
+    // Apelata imediat dupa handshake-ul TLS reusit, inainte de orice octet AHPQ.
+    let tls_at = Utc::now();
     let fingerprint = identity::fingerprint(&cert);
     let reason = match identity::cert_role(&cert) {
         Ok(CertRole::Agent(device_id)) => match store::authorize_certificate(&db, device_id, &fingerprint).await {
-            Ok(()) => return Ok(DeviceAuth { device_id, fingerprint }),
+            Ok(()) => {
+                return Ok(DeviceAuth {
+                    device_id,
+                    fingerprint,
+                    tls_at,
+                    admitted_at: Utc::now(),
+                });
+            }
             Err(NodeError::Db(e)) => {
                 tracing::warn!(error = %e, "database unavailable: refusing connection");
                 return Err(TransportError::Unauthorized("database unavailable"));
@@ -247,6 +260,30 @@ pub async fn run(state: Arc<NodeState>, mut node: NodeHandle, auth: DeviceAuth) 
         node.tls_info().cipher_suite.clone(),
         node.tls_info().key_exchange_group.clone(),
     );
+    // Telemetrie pentru consola: etapele dinaintea AHPQ (mTLS si allowlist), cu
+    // momentele lor reale. Ca observatiile handshake-ului, se scrie dupa lease,
+    // corelata cu conexiunea (fara conexiune daca lease-ul nu a fost acordat).
+    let admission = json!({
+        "tls_at": auth.tls_at,
+        "tls_version": "TLS 1.3",
+        "tls_suite": tls.0,
+        "tls_group": tls.1,
+        "peer_addr": node.tls_info().peer_addr.map(|a| a.to_string()),
+        "identity": CertRole::Agent(device_id).uri(),
+        "fingerprint": auth.fingerprint,
+        "checks": ["ca_chain", "client_auth_eku", "role_agent", "allowlist_active"],
+    });
+    let record_admission = |connection: Option<Uuid>| {
+        store::telemetry(
+            &state.db,
+            Some(auth.admitted_at),
+            &state.name,
+            Some(device_id),
+            connection,
+            "peer_admitted",
+            admission.clone(),
+        )
+    };
     let mut conn = Conn {
         state: Arc::clone(&state),
         node,
@@ -255,13 +292,18 @@ pub async fn run(state: Arc<NodeState>, mut node: NodeHandle, auth: DeviceAuth) 
     };
     let fence = match establish(&mut conn, &auth).await {
         Ok(Some(f)) => f,
-        Ok(None) => return,
+        Ok(None) => {
+            record_admission(None).await;
+            return;
+        }
         Err(e) => {
             tracing::warn!(device = %device_id, error = %e, "session setup failed");
+            record_admission(None).await;
             return;
         }
     };
     let _ = established_tx.send(fence.connection_id);
+    record_admission(Some(fence.connection_id)).await;
     store::connection_meta(&state.db, fence.connection_id, &tls.0, &tls.1).await;
     store::prune_telemetry(&state.db).await;
     let kick = state.registry.register(device_id, fence.connection_id);
@@ -273,6 +315,16 @@ pub async fn run(state: Arc<NodeState>, mut node: NodeHandle, auth: DeviceAuth) 
     tracing::info!(device = %device_id, generation = fence.generation, reason, "session closed");
     state.registry.unregister(device_id, fence.connection_id);
     let _ = store::release_lease(&state.db, &fence, &reason).await;
+    store::telemetry(
+        &state.db,
+        None,
+        &state.name,
+        Some(device_id),
+        Some(fence.connection_id),
+        "session_closed",
+        json!({ "generation": fence.generation, "reason": reason }),
+    )
+    .await;
 }
 
 async fn establish(conn: &mut Conn, auth: &DeviceAuth) -> Result<Option<Fence>> {

@@ -8,12 +8,12 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-fg text-white hover:bg-fg-muted",
+        default: "bg-fg text-canvas hover:bg-fg-muted",
         secondary: "border border-line-strong bg-surface text-fg hover:bg-surface-3",
         ghost: "text-fg-muted hover:bg-fg/[0.06] hover:text-fg",
         outline: "border border-line-strong text-fg-muted hover:border-fg/40 hover:text-fg",
         danger: "border border-quarantined/50 bg-quarantined/5 text-quarantined hover:bg-quarantined/10",
-        go: "bg-trusted text-white hover:bg-trusted/90",
+        go: "bg-trusted text-canvas hover:bg-trusted/90",
       },
       size: {
         default: "h-8 px-3",

@@ -6,7 +6,7 @@
 
 import type { AdapterSink, SystemAdapter } from "@/api/adapter";
 import type { AuditDto, TelemetryDto } from "@/domain/feed";
-import type { ActionRequest, ActionResult } from "@/domain/scenarios";
+import { requestTarget, type ActionRequest, type ActionResult } from "@/domain/scenarios";
 import type { DeviceDetail, SystemSnapshot } from "@/domain/types";
 import { mapDetail, mapStatus, type BridgeDetailDto, type BridgeStatusDto } from "./mapping";
 
@@ -63,7 +63,7 @@ export class LiveAdapter implements SystemAdapter {
   }
 
   async act(request: ActionRequest): Promise<ActionResult> {
-    const target = "node" in request ? request.node : request.device;
+    const target = requestTarget(request);
     const fail = (message: string): ActionResult => ({ ok: false, action: request.action, target, message, at: new Date().toISOString() });
     try {
       for (let attempt = 0; attempt < 2; attempt++) {

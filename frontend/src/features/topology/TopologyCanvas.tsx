@@ -1,47 +1,68 @@
 // Vederea permanenta: cine vorbeste cu cine, in ce stare, prin ce canal.
-// Ramane vizibila in timpul oricarei operatii; inspectorul din dreapta
-// explica elementul selectat.
+// Ramane vizibila in timpul oricarei operatii; panoul lateral explica
+// elementul selectat.
 
-import { Background, BackgroundVariant, ReactFlow, ReactFlowProvider, useReactFlow, type EdgeTypes, type NodeTypes } from "@xyflow/react";
+import { ReactFlow, ReactFlowProvider, useReactFlow, type EdgeTypes, type NodeTypes } from "@xyflow/react";
 import { useEffect, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { findAttempt } from "@/domain/connection";
 import { RESOURCE_ID, STORE_ID } from "@/domain/types";
 import { useNow } from "@/lib/useNow";
 import { useConsole } from "@/store/console";
 import { LinkEdge } from "./edges/LinkEdge";
 import { buildEdges, buildNodes, type LinkData } from "./layout";
-import { Legend } from "./Legend";
 import { EndpointNode } from "./nodes/EndpointNode";
-import { ResourceNode, StoreNode } from "./nodes/InfraNodes";
+import { QuarantineNode, ResourceNode, StoreNode } from "./nodes/InfraNodes";
 import { SecurityNodeNode } from "./nodes/SecurityNodeNode";
+import { ZoneNode } from "./nodes/ZoneNode";
 
-const nodeTypes: NodeTypes = { endpoint: EndpointNode, securityNode: SecurityNodeNode, store: StoreNode, resource: ResourceNode };
+const nodeTypes: NodeTypes = {
+  endpoint: EndpointNode,
+  securityNode: SecurityNodeNode,
+  store: StoreNode,
+  resource: ResourceNode,
+  quarantine: QuarantineNode,
+  zone: ZoneNode,
+};
 const edgeTypes: EdgeTypes = { link: LinkEdge };
-const FIT = { padding: { top: 0.1, bottom: 0.06, left: 0.04, right: 0.04 }, maxZoom: 1.25 };
+const FIT = { padding: { x: "72px", y: "40px" }, maxZoom: 1.4 } as const;
 const NONE: string[] = [];
 
 function Canvas() {
   const deviceIds = useConsole(useShallow((s) => s.snapshot?.devices.map((d) => d.id) ?? NONE));
   const nodeIds = useConsole(useShallow((s) => s.snapshot?.nodes.map((n) => n.id) ?? NONE));
   const snapshot = useConsole((s) => s.snapshot);
-  const access = useConsole((s) => s.access);
+  const flows = useConsole((s) => s.flows);
+  const connections = useConsole((s) => s.connections);
+  const connectRequests = useConsole((s) => s.connectRequests);
+  const now = useNow(1_000);
   const select = useConsole((s) => s.select);
-  const now = useNow(2_000);
   const flow = useReactFlow();
   const box = useRef<HTMLDivElement>(null);
 
   const key = `${deviceIds.join(",")}|${nodeIds.join(",")}`;
   const nodes = useMemo(() => buildNodes(deviceIds, nodeIds), [key]);
-  const edges = useMemo(() => (snapshot ? buildEdges(snapshot, access, now) : []), [snapshot, access, now]);
+  const edges = useMemo(() => {
+    if (!snapshot) return [];
+    // Nodul fiecarei redari vine din incercarea observata, nu din starea curenta.
+    const withNode = Object.fromEntries(
+      Object.entries(flows).map(([id, f]) => [id, { ...f, node: findAttempt(connections, id, f.attempt)?.node }]),
+    );
+    return buildEdges(snapshot, { flows: withNode, connectRequests, now });
+  }, [snapshot, flows, connections, connectRequests, now]);
 
-  // Re-incadreaza la redimensionare si cand se schimba componenta topologiei.
+  // Re-incadreaza la redimensionare (inclusiv cand se deschide panoul lateral)
+  // si cand se schimba componenta topologiei.
   useEffect(() => {
     const el = box.current;
     if (!el) return;
-    const fit = () => void flow.fitView(FIT);
-    const ro = new ResizeObserver(() => requestAnimationFrame(fit));
+    let first = true;
+    const ro = new ResizeObserver(() => {
+      const duration = first ? 0 : 320;
+      first = false;
+      requestAnimationFrame(() => void flow.fitView({ ...FIT, duration }));
+    });
     ro.observe(el);
-    fit();
     return () => ro.disconnect();
   }, [flow, key]);
 
@@ -64,7 +85,11 @@ function Canvas() {
         zoomOnDoubleClick={false}
         preventScrolling={false}
         onNodeClick={(_, n) => {
-          if (n.type === "endpoint") select({ type: "device", id: n.id });
+          if (n.type === "endpoint") {
+            // Un endpoint fara sesiune se deschide direct pe conectare.
+            const d = snapshot?.devices.find((x) => x.id === n.id);
+            select({ type: "device", id: n.id }, d && !d.session.online ? "channel" : undefined);
+          }
           else if (n.type === "securityNode") select({ type: "node", id: n.id });
           else if (n.id === STORE_ID) select({ type: "store" });
           else if (n.id === RESOURCE_ID) select({ type: "resource" });
@@ -74,10 +99,7 @@ function Canvas() {
           if (d?.kind === "session" && d.deviceId) select({ type: "device", id: d.deviceId }, "channel");
         }}
         onPaneClick={() => select(null)}
-      >
-        <Background variant={BackgroundVariant.Dots} gap={26} size={1.4} color="rgb(15 23 42 / 0.1)" />
-      </ReactFlow>
-      <Legend />
+      />
     </div>
   );
 }

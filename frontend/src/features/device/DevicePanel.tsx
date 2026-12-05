@@ -20,7 +20,7 @@ const TAB = (icon: React.ReactNode, label: string, count = 0) => (
   <span className="flex items-center justify-center gap-1.5 whitespace-nowrap">
     {icon}
     {label}
-    {count > 0 && <span className="grid size-4 place-items-center rounded-full bg-suspicious text-[10px] font-bold text-white">{count}</span>}
+    {count > 0 && <span className="grid size-4 place-items-center rounded-full bg-suspicious text-[10px] font-bold text-canvas">{count}</span>}
   </span>
 );
 

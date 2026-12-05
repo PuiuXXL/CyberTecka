@@ -1,73 +1,163 @@
-// Asezarea fixa a topologiei: agenti (stanga), Security Nodes (centru),
-// PostgreSQL (dreapta), serviciul protejat (jos, in centru). Pozitiile depind
-// doar de identificatori, deci nu se recalculeaza la fiecare schimbare de stare.
+// Asezarea fixa a topologiei, pe trei coloane: agentii (stanga), zona
+// CyberTecka cu Security Nodes si carantina (centru), serviciile laboratorului
+// (dreapta). Pozitiile depind doar de identificatori, deci nu se recalculeaza
+// la fiecare schimbare de stare.
 
 import type { Edge, Node } from "@xyflow/react";
-import { RESOURCE_ID, STORE_ID, type AccessObservation, type SystemSnapshot } from "@/domain/types";
+import { FLOW_STEPS } from "@/domain/connection";
+import { RESOURCE_ID, STORE_ID, type EndpointDevice, type SystemSnapshot, type Tone } from "@/domain/types";
+import { CONNECT_REQUEST_MS, type Flow } from "@/store/console";
 
-export const SIZE = {
-  endpoint: { w: 280, h: 118 },
-  node: { w: 264, h: 118 },
-  infra: { w: 280, h: 112 },
-};
+export const QUARANTINE_ID = "quarantine";
+export const ZONE_OVERLAY = "zone:overlay";
+export const ZONE_SERVICES = "zone:services";
 
-const ROW = 172;
-const COL_NODES = 470;
-const COL_STORE = 930;
+/** Toate cardurile au aceeasi inaltime: liniile pleaca din mijlocul lor. */
+export const CARD = { w: 264, h: 68 };
+
+const ZONE = { pad: 18, head: 74 };
+const ENDPOINT_GAP = 40;
+const NODE_GAP = 60;
+const CARD_GAP = 26;
+const COL_GAP = 150;
+
+const ZONE_W = CARD.w + ZONE.pad * 2;
+const COL_OVERLAY = CARD.w + COL_GAP;
+const COL_SERVICES = COL_OVERLAY + ZONE_W + COL_GAP;
 
 export type TopologyNodeData = { id: string };
+export type ZoneData = { kind: "overlay" | "services"; width: number; height: number };
 export type LinkData = {
   a: string;
   b: string;
-  kind: "session" | "infra" | "access";
-  status: "active" | "down" | "idle";
-  label?: string;
-  granted?: boolean;
+  kind: "session" | "infra" | "quarantine" | "failover";
+  /** `connecting`: cerere sau handshake in curs (sau redarea lui). */
+  status: "active" | "down" | "idle" | "connecting";
+  /** Canalul unui dispozitiv blocat ramane deschis, dar nu mai este povestea principala. */
+  muted?: boolean;
+  tone?: Tone;
   deviceId?: string;
 };
 
-export function buildNodes(deviceIds: string[], nodeIds: string[]): Node<TopologyNodeData>[] {
-  const span = (deviceIds.length - 1) * ROW;
-  const mid = span / 2 + SIZE.endpoint.h / 2;
-  const nodeGap = 214;
-  const nodesTop = mid - ((nodeIds.length - 1) * nodeGap) / 2 - SIZE.node.h / 2;
-  const lastNodeBottom = nodesTop + (nodeIds.length - 1) * nodeGap + SIZE.node.h;
+const stack = (count: number, gap: number) => count * CARD.h + Math.max(0, count - 1) * gap;
+
+export function buildNodes(deviceIds: string[], nodeIds: string[]): Node[] {
+  const endpointsH = stack(deviceIds.length, ENDPOINT_GAP);
+  const overlayH = ZONE.head + stack(nodeIds.length, NODE_GAP) + CARD_GAP + CARD.h + ZONE.pad;
+  const servicesH = ZONE.head + stack(2, CARD_GAP) + ZONE.pad;
+  const mid = Math.max(endpointsH, overlayH, servicesH) / 2;
+
+  const endpointsTop = mid - endpointsH / 2;
+  const overlayTop = mid - overlayH / 2;
+  const servicesTop = mid - servicesH / 2;
+  const nodesTop = overlayTop + ZONE.head;
+  const quarantineTop = nodesTop + stack(nodeIds.length, NODE_GAP) + CARD_GAP;
+
+  const zone = (id: string, kind: ZoneData["kind"], x: number, y: number, height: number): Node<ZoneData> => ({
+    id,
+    type: "zone",
+    position: { x, y },
+    data: { kind, width: ZONE_W, height },
+    zIndex: -1,
+    selectable: false,
+    focusable: false,
+  });
+  const card = (id: string, type: string, x: number, y: number): Node<TopologyNodeData> => ({ id, type, position: { x, y }, data: { id } });
+
   return [
-    ...deviceIds.map((id, i) => ({ id, type: "endpoint", position: { x: 0, y: i * ROW }, data: { id } })),
-    ...nodeIds.map((id, i) => ({ id, type: "securityNode", position: { x: COL_NODES, y: nodesTop + i * nodeGap }, data: { id } })),
-    { id: STORE_ID, type: "store", position: { x: COL_STORE, y: mid - SIZE.infra.h / 2 }, data: { id: STORE_ID } },
-    {
-      id: RESOURCE_ID,
-      type: "resource",
-      position: { x: COL_NODES + (SIZE.node.w - SIZE.infra.w) / 2, y: Math.max(lastNodeBottom + 70, span + SIZE.endpoint.h + 30) },
-      data: { id: RESOURCE_ID },
-    },
+    zone(ZONE_OVERLAY, "overlay", COL_OVERLAY, overlayTop, overlayH),
+    zone(ZONE_SERVICES, "services", COL_SERVICES, servicesTop, servicesH),
+    ...deviceIds.map((id, i) => card(id, "endpoint", 0, endpointsTop + i * (CARD.h + ENDPOINT_GAP))),
+    ...nodeIds.map((id, i) => card(id, "securityNode", COL_OVERLAY + ZONE.pad, nodesTop + i * (CARD.h + NODE_GAP))),
+    card(QUARANTINE_ID, "quarantine", COL_OVERLAY + ZONE.pad, quarantineTop),
+    card(STORE_ID, "store", COL_SERVICES + ZONE.pad, servicesTop + ZONE.head),
+    card(RESOURCE_ID, "resource", COL_SERVICES + ZONE.pad, servicesTop + ZONE.head + CARD.h + CARD_GAP),
   ];
 }
 
-/** Cat timp ramane vizibila pe canvas o decizie de acces. */
-export const ACCESS_VISIBLE_MS = 12_000;
+/** Starile in care resursa protejata refuza dispozitivul pana la reintegrare. */
+export const isHeld = (state: string) => state === "quarantined" || state === "recovering";
 
-export function buildEdges(s: SystemSnapshot, access: Record<string, AccessObservation>, now: number): Edge<LinkData>[] {
+export interface LinkContext {
+  /** Redarile conectarilor, per dispozitiv, cu nodul fiecarei incercari. */
+  flows: Record<string, Flow & { node?: string }>;
+  /** Cererile `connect` din consola, inca fara admitere observata. */
+  connectRequests: Record<string, number>;
+  now: number;
+}
+
+/**
+ * Canalul unui endpoint, daca exista unul de desenat:
+ * - agent in `standby`: nicio linie (nu exista conexiune si nici nu se cere);
+ * - conectare ceruta sau handshake in curs (inclusiv redarea lui): `connecting`;
+ * - sesiune cu lease activ: `active`;
+ * - agent care nu raspunde, dar cu un lease vechi: `down` (ca inainte).
+ */
+function sessionLink(s: SystemSnapshot, d: EndpointDevice, ctx: LinkContext): { node: string; status: LinkData["status"] } | null {
   const nodeUp = (id: string) => s.nodes.find((n) => n.id === id)?.status === "online";
+  const flow = ctx.flows[d.id];
+  const replaying = flow !== undefined && flow.shown < FLOW_STEPS && flow.node !== undefined;
+  const requested = ctx.connectRequests[d.id] !== undefined && ctx.now - ctx.connectRequests[d.id] < CONNECT_REQUEST_MS;
+  const fallback = s.nodes[0]?.id;
+  // O redare (din istoric sau a conectarii abia observate) se deseneaza chiar si in standby.
+  if (replaying) return { node: flow.node!, status: "connecting" };
+  if (d.link?.mode === "standby" && !requested) return null;
+  const online = !!d.nodeId && nodeUp(d.nodeId) && d.session.online;
+  if (online) return { node: d.nodeId!, status: "active" };
+  if (d.link?.mode === "connect" || requested) {
+    const node = d.link?.connectingTo ?? d.nodeId ?? fallback;
+    return node ? { node, status: "connecting" } : null;
+  }
+  return d.nodeId ? { node: d.nodeId, status: "down" } : null;
+}
+
+export function buildEdges(s: SystemSnapshot, ctx: LinkContext): Edge<LinkData>[] {
   const edges: Edge<LinkData>[] = [];
+
   for (const d of s.devices) {
-    if (!d.nodeId) continue;
+    const link = sessionLink(s, d, ctx);
+    if (!link) continue;
     edges.push({
       id: `link:${d.id}`,
       source: d.id,
-      target: d.nodeId,
+      target: link.node,
       type: "link",
       className: "is-session",
       data: {
         a: d.id,
-        b: d.nodeId,
+        b: link.node,
         kind: "session",
-        status: nodeUp(d.nodeId) && d.session.online ? "active" : "down",
+        status: link.status,
+        muted: isHeld(d.state),
         deviceId: d.id,
       },
     });
   }
+
+  for (const d of s.devices) {
+    if (!isHeld(d.state)) continue;
+    edges.push({
+      id: `hold:${d.id}`,
+      source: d.id,
+      target: QUARANTINE_ID,
+      type: "link",
+      data: { a: d.id, b: QUARANTINE_ID, kind: "quarantine", status: "active", tone: d.state === "recovering" ? "recovering" : "quarantined" },
+    });
+  }
+
+  for (let i = 0; i + 1 < s.nodes.length; i++) {
+    const [a, b] = [s.nodes[i], s.nodes[i + 1]];
+    edges.push({
+      id: `failover:${a.id}:${b.id}`,
+      source: a.id,
+      target: b.id,
+      sourceHandle: "down",
+      targetHandle: "up",
+      type: "link",
+      data: { a: a.id, b: b.id, kind: "failover", status: a.status === "online" && b.status === "online" ? "idle" : "down" },
+    });
+  }
+
   for (const n of s.nodes)
     edges.push({
       id: `db:${n.id}`,
@@ -76,6 +166,7 @@ export function buildEdges(s: SystemSnapshot, access: Record<string, AccessObser
       type: "link",
       data: { a: n.id, b: STORE_ID, kind: "infra", status: n.status === "online" && s.database === "online" ? "idle" : "down" },
     });
+
   edges.push({
     id: "db:resource",
     source: RESOURCE_ID,
@@ -84,25 +175,6 @@ export function buildEdges(s: SystemSnapshot, access: Record<string, AccessObser
     type: "link",
     data: { a: RESOURCE_ID, b: STORE_ID, kind: "infra", status: s.database === "online" ? "idle" : "down" },
   });
-  for (const d of s.devices) {
-    const obs = access[d.id];
-    if (!obs || now - obs.at > ACCESS_VISIBLE_MS) continue;
-    edges.push({
-      id: `access:${d.id}`,
-      source: d.id,
-      target: RESOURCE_ID,
-      sourceHandle: "access",
-      type: "link",
-      data: {
-        a: d.id,
-        b: RESOURCE_ID,
-        kind: "access",
-        status: "active",
-        granted: obs.granted,
-        label: `${obs.httpCode ?? ""} ${obs.granted ? "granted" : "denied"}`.trim(),
-      },
-      zIndex: 0,
-    });
-  }
+
   return edges;
 }

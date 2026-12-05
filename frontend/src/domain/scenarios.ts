@@ -3,6 +3,8 @@
 // scenarii care se deruleaza singure si nimic nu aproba reintegrarea automat.
 
 export type DeviceActionId =
+  | "connect"
+  | "disconnect"
   | "reconnect"
   | "rekey"
   | "snapshot"
@@ -18,12 +20,17 @@ export type DeviceActionId =
   | "restart_agent";
 
 export type NodeActionId = "stop_node" | "start_node";
+export type LabActionId = "disconnect_all";
 
 export type ActionRequest =
   | { action: Exclude<DeviceActionId, "usb" | "url">; device: string }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
-  | { action: NodeActionId; node: string };
+  | { action: NodeActionId; node: string }
+  | { action: LabActionId };
+
+/** Tinta afisata a unei cereri: dispozitivul, nodul sau laboratorul intreg. */
+export const requestTarget = (r: ActionRequest) => ("node" in r ? r.node : "device" in r ? r.device : "lab");
 
 export interface ActionResult {
   ok: boolean;
@@ -43,7 +50,25 @@ export interface ActionInfo {
   group: "channel" | "inject" | "respond" | "process";
 }
 
-export const ACTIONS: Record<DeviceActionId | NodeActionId, ActionInfo> = {
+export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, ActionInfo> = {
+  connect: {
+    label: "Connect",
+    does: "The agent opens mutual TLS 1.3 to the first Security Node that answers; the node checks its allowlist, then the six-message AHPQ handshake runs.",
+    cli: "securityctl lab connect --agent {t}",
+    group: "channel",
+  },
+  disconnect: {
+    label: "Disconnect",
+    does: "The agent closes its session with an AHPQ CLOSE and stays in standby. Monitoring continues; events wait in its local queue.",
+    cli: "securityctl lab disconnect --agent {t}",
+    group: "channel",
+  },
+  disconnect_all: {
+    label: "Disconnect all",
+    does: "Every agent closes its session and stays in standby, ready for a new connection.",
+    cli: "securityctl lab disconnect --agent all",
+    group: "channel",
+  },
   reconnect: {
     label: "Start a fresh session",
     does: "The node asks the agent to close the session and open a new mTLS connection with a new AHPQ handshake.",

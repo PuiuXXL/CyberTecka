@@ -1,9 +1,9 @@
 //! Socket-ul local privat al agentului (0600, acelasi utilizator OS):
-//! verificare URL, eveniment USB simulat si stare.
+//! conectare / deconectare, verificare URL, eveniment USB simulat si stare.
 
 use std::sync::Arc;
 
-use security_common::admin::{self, AgentRequest, AgentResponse};
+use security_common::admin::{self, AgentRequest, AgentResponse, LinkMode};
 use security_common::msg::EventKind;
 use tokio::net::UnixListener;
 
@@ -12,6 +12,18 @@ use crate::{Agent, usb};
 async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
     let result: crate::Result<AgentResponse> = async {
         match req {
+            AgentRequest::Connect | AgentRequest::Disconnect => {
+                let mode = if matches!(req, AgentRequest::Connect) {
+                    LinkMode::Connect
+                } else {
+                    LinkMode::Standby
+                };
+                agent.set_link_mode(mode)?;
+                Ok(AgentResponse::Link {
+                    mode,
+                    node: agent.link_status().node,
+                })
+            }
             AgentRequest::UrlCheck { url } => {
                 let c = agent.blocklist.check(&url);
                 // Se logheaza numai URL-ul curatat (fara userinfo/query/fragment).
@@ -64,6 +76,9 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                     queue_depth,
                     dropped_events,
                     ahpq_epoch: link.ahpq_epoch,
+                    link_mode: agent.link_mode(),
+                    connecting_to: link.connecting_to,
+                    last_error: link.last_error,
                 })
             }
         }

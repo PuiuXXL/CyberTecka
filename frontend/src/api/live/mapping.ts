@@ -31,7 +31,13 @@ export interface DeviceStatusDto {
 export interface BridgeStatusDto {
   at: string;
   nodes: { name: string; listen: string; reachable: boolean; error?: string }[];
-  agents: { name: string; reachable: boolean }[];
+  agents: {
+    name: string;
+    reachable: boolean;
+    link_mode?: "connect" | "standby";
+    connecting_to?: string | null;
+    last_error?: string | null;
+  }[];
   devices: DeviceStatusDto[] | null;
   database: "online" | "offline" | "unknown";
   detail?: string;
@@ -71,6 +77,10 @@ function mapDevice(d: DeviceStatusDto, dto: BridgeStatusDto): EndpointDevice {
     openIncidents: d.open_incidents,
     restoreVerifiedAt: ts(d.restore_verified_at),
     agentProcess: proc ? (proc.reachable ? "running" : "stopped") : "unknown",
+    link:
+      proc?.reachable && (proc.link_mode === "connect" || proc.link_mode === "standby")
+        ? { mode: proc.link_mode, connectingTo: opt(proc.connecting_to), lastError: opt(proc.last_error) }
+        : undefined,
   };
 }
 

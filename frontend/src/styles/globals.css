@@ -4,39 +4,40 @@
 @import "@xyflow/react/dist/base.css";
 
 /*
- * Tema de prezentare: fundal deschis, contrast mare, lizibila pe proiector.
- * Culoarea are mereu sens: trusted = verde, suspicious = chihlimbar,
- * quarantined = rosu, recovering = turcoaz, criptografie = violet, offline = gri.
+ * Tema: cerneala calda, plata, fara gradiente si fara umbre. Interfata este
+ * monocroma (fildes pe negru cald); culoarea apare numai acolo unde inseamna
+ * o stare: trusted = verde, suspicious = chihlimbar, quarantined = rosu,
+ * recovering = albastru deschis, offline = gri. Canalul criptografic foloseste
+ * accentul fildes al marcii.
  */
 @theme {
   --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #eef0f4;
-  --color-surface: #ffffff;
-  --color-surface-2: #f6f7f9;
-  --color-surface-3: #e9ecf1;
-  --color-line: rgb(15 23 42 / 0.1);
-  --color-line-strong: rgb(15 23 42 / 0.2);
+  --color-canvas: #0b0b0a;
+  --color-surface: #121211;
+  --color-surface-2: #181817;
+  --color-surface-3: #20201e;
+  --color-line: rgb(236 233 226 / 0.09);
+  --color-line-strong: rgb(236 233 226 / 0.16);
 
-  --color-fg: #0f172a;
-  --color-fg-muted: #334155;
-  --color-fg-subtle: #5b6b80;
-  --color-fg-faint: #94a3b8;
+  --color-fg: #eceae4;
+  --color-fg-muted: #b3b1ab;
+  --color-fg-subtle: #7f7d77;
+  --color-fg-faint: #54534f;
 
-  --color-trusted: #15803d;
-  --color-suspicious: #b45309;
-  --color-quarantined: #dc2626;
-  --color-recovering: #0e7490;
-  --color-crypto: #6d28d9;
-  --color-offline: #64748b;
-  --color-neutral: #475569;
+  --color-trusted: #45d08a;
+  --color-suspicious: #f0a63a;
+  --color-quarantined: #ff5f57;
+  --color-recovering: #5cc3ea;
+  --color-crypto: #eceae4;
+  --color-offline: #6f6e69;
+  --color-neutral: #8f8d87;
 
   --text-2xs: 0.75rem;
   --text-2xs--line-height: 1.05rem;
 
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
-  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.06), 0 8px 24px -12px rgb(15 23 42 / 0.25);
 }
 
 @layer base {
@@ -51,15 +52,15 @@
     text-rendering: optimizeLegibility;
   }
   ::selection {
-    background: rgb(109 40 217 / 0.2);
+    background: rgb(236 233 226 / 0.22);
   }
   :focus-visible {
-    outline: 2px solid rgb(109 40 217 / 0.7);
+    outline: 1.5px solid rgb(236 233 226 / 0.7);
     outline-offset: 2px;
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgb(15 23 42 / 0.2) transparent;
+    scrollbar-color: rgb(236 233 226 / 0.16) transparent;
   }
   button:not(:disabled) {
     cursor: pointer;
@@ -96,13 +97,34 @@
 .react-flow__node {
   cursor: pointer;
 }
+.react-flow__attribution {
+  background: transparent;
+  padding: 4px 10px;
+  font-size: 10px;
+}
+.react-flow__attribution a {
+  color: var(--color-fg-faint);
+  text-decoration: none;
+}
 .react-flow__edge.is-session {
   cursor: pointer;
+}
+/* Zonele sunt decor: nu primesc click-uri si nu ascund muchiile. */
+.react-flow__node-zone {
+  pointer-events: none !important;
+  cursor: default;
+}
+.react-flow__node-quarantine {
+  cursor: default;
+}
+
+.edge-flow {
+  animation: dash-flow 1.1s linear infinite;
 }
 
 @keyframes dash-flow {
   to {
-    stroke-dashoffset: -16;
+    stroke-dashoffset: -20;
   }
 }
 

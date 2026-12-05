@@ -168,7 +168,11 @@ start_node() {
     wait_log "$n" "$from" "ready" 90
 }
 
+# Cu AHPQ_AGENT_STANDBY=1 agentul porneste neconectat (`--standby`) si asteapta
+# `connect` pe socket-ul local. Fara ea, reia modul retinut la ultima rulare
+# (implicit: se conecteaza singur).
 start_agent() {
-    local a="$1"
-    start_proc "agent-$a" "$BIN/endpoint-agent" --config "config/demo/agent-$a.json"
+    local a="$1" extra=()
+    [ "${AHPQ_AGENT_STANDBY:-0}" = "1" ] && extra=(--standby)
+    start_proc "agent-$a" "$BIN/endpoint-agent" --config "config/demo/agent-$a.json" "${extra[@]}"
 }

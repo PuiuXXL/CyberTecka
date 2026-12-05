@@ -5,9 +5,11 @@ Un singur ecran (Overview) peste laboratorul real din [`../backend`](../backend/
 ## Pornire
 
 ```bash
-cd ../backend && ./scripts/demo-up.sh     # laboratorul: PostgreSQL, 2 noduri, 3 agenți, resursa
+cd ../backend && ./scripts/demo-up.sh     # laboratorul: PostgreSQL, 2 noduri, 3 agenți neconectați, resursa
 cd ../frontend && npm install && npm run dev   # http://127.0.0.1:5173
 ```
+
+La pornire endpoint-urile nu au nicio legătură cu Security Nodes. Click pe un endpoint → **Connect**: agentul deschide mTLS 1.3, nodul verifică allowlist-ul în PostgreSQL, apoi rulează handshake-ul AHPQ în șase mesaje și nodul acordă lease-ul. Harta și panoul redau pas cu pas exact ce a înregistrat nodul (momente, suita și grupul TLS, identitatea, mesajele). **Disconnect** / **Disconnect all** închid sesiunile și readuc agenții în standby.
 
 Consola merge numai prin `npm run dev` sau `npm run preview`, ca același utilizator OS care a pornit laboratorul: puntea este un plugin Vite care vorbește cu socket-urile Unix (0600) ale nodurilor și agenților.
 
@@ -34,7 +36,7 @@ Schimbul în șase mesaje este redat pas cu pas din ce a înregistrat nodul (num
 
 Citirile cer aceeași origine pe o adresă locală. Acțiunile cer în plus token-ul sesiunii (generat la pornirea serverului, livrat numai aceleiași origini), JSON și o țintă din `backend/config/demo/lab.json`. Nu există execuție de comenzi arbitrare și nu se acceptă căi de fișiere: fiecare acțiune se traduce într-o operație administrativă existentă sau într-o etapă fixă a `securityctl lab` / `scripts/lab-proc.sh`.
 
-Sesiune nouă, Full Hybrid Rekey, probă de acces, modificarea unui fișier, fișier neașteptat, fixture USB, verificare URL, snapshot, restaurare, remedierea incidentelor, reintegrare, oprirea și pornirea unui nod, restaurare întreruptă (armare și repornirea agentului). Reintegrarea nu se aprobă niciodată automat; revocarea nu este disponibilă din consolă.
+Connect, disconnect, disconnect all, sesiune nouă, Full Hybrid Rekey, probă de acces, modificarea unui fișier, fișier neașteptat, fixture USB, verificare URL, snapshot, restaurare, remedierea incidentelor, reintegrare, oprirea și pornirea unui nod, restaurare întreruptă (armare și repornirea agentului). Reintegrarea nu se aprobă niciodată automat; revocarea nu este disponibilă din consolă.
 
 ## Prezentare
 

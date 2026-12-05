@@ -1,4 +1,4 @@
-//! `endpoint-agent --config config/demo/agent-a1.json`
+//! `endpoint-agent --config config/demo/agent-a1.json [--standby]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,7 +9,7 @@ use security_common::config::{self, AgentConfig};
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)) else {
-        eprintln!("usage: endpoint-agent --config <agent.json>");
+        eprintln!("usage: endpoint-agent --config <agent.json> [--standby]");
         return ExitCode::from(2);
     };
     security_common::init_logging("endpoint-agent");
@@ -20,7 +20,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let agent = match endpoint_agent::Agent::new(cfg).await {
+    // `--standby`: porneste fara conexiune; operatorul cere `connect` pe socket-ul local.
+    let standby = args.iter().any(|a| a == "--standby");
+    let agent = match endpoint_agent::Agent::new(cfg, standby).await {
         Ok(a) => a,
         Err(e) => {
             tracing::error!(error = %e, "agent cannot start");

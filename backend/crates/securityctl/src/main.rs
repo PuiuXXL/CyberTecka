@@ -6,7 +6,7 @@
 //!   enroll --agent a1 [--rotate]
 //!   admin status | snapshot|latest-snapshot|restore|reconnect|rekey|resolve|reintegrate|revoke|commands --device a1
 //!   access --agent a1
-//!   demo init | enroll-all | wait-ready [--timeout S] | approve-clean-baselines | status
+//!   demo init | enroll-all | wait-ready [--timeout S] [--standby] | approve-clean-baselines | status
 //!   demo integrity --agent a1
 //!   demo rekey --agent a1
 //!   demo restore-interrupted --agent a2 --phase crash|resume
@@ -16,6 +16,7 @@
 //!   demo failover --stop-node node-a
 //!   lab tamper|add-file|access --agent a1      (o singura etapa, raspuns JSON)
 //!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
+//!   lab connect|disconnect --agent a1|all      (modul legaturii agentului, raspuns JSON)
 //! ```
 
 mod client;
@@ -141,7 +142,7 @@ async fn run(args: Args) -> Result<()> {
         }
         ("demo", "wait-ready") => {
             let secs = args.opt("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120);
-            demo::wait_ready(&lab, Duration::from_secs(secs)).await
+            demo::wait_ready(&lab, Duration::from_secs(secs), args.flag("--standby")).await
         }
         ("demo", "approve-clean-baselines") => demo::approve_clean_baselines(&lab).await,
         ("demo", "status") => demo::status(&lab).await,
@@ -185,6 +186,11 @@ async fn run(args: Args) -> Result<()> {
             let (code, body) = client::access(&lab, &agent).await?;
             let body = serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::Value::String(body));
             println!("{}", serde_json::json!({ "agent": agent, "code": code, "body": body }));
+            Ok(())
+        }
+        ("lab", verb @ ("connect" | "disconnect")) => {
+            let agents = demo::link(&lab, &args.req("--agent")?, verb == "connect").await?;
+            println!("{}", serde_json::json!({ "agents": agents }));
             Ok(())
         }
         ("lab", "stop-node") => {

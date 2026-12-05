@@ -393,10 +393,47 @@ pub enum NodeResponse {
     },
 }
 
+/// Ce i s-a cerut agentului: sa tina o sesiune cu un nod sau sa ramana
+/// neconectat. Decizia apartine operatorului endpoint-ului (socket-ul local)
+/// si se pastreaza la repornirea procesului.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkMode {
+    /// Deschide si mentine o sesiune mTLS + AHPQ (cu failover intre noduri).
+    Connect,
+    /// Nicio conexiune; monitorizarea locala continua, evenimentele asteapta in coada.
+    Standby,
+}
+
+impl LinkMode {
+    /// Numele folosit in fisierul de stare si in raspunsuri.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkMode::Connect => "connect",
+            LinkMode::Standby => "standby",
+        }
+    }
+
+    /// Inversul lui [`LinkMode::as_str`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "connect" => Some(LinkMode::Connect),
+            "standby" => Some(LinkMode::Standby),
+            _ => None,
+        }
+    }
+}
+
 /// Cereri catre socket-ul local al agentului.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
+    /// Deschide sesiunea cu primul nod care raspunde (idempotent).
+    Connect,
+    /// Inchide sesiunea (CLOSE AHPQ) si ramane neconectat (idempotent).
+    Disconnect,
     /// Verificare locala a unui URL (fara DNS, fara descarcare).
     UrlCheck {
         /// URL-ul furnizat explicit.
@@ -449,6 +486,22 @@ pub enum AgentResponse {
         dropped_events: u64,
         /// Epoca AHPQ.
         ahpq_epoch: u64,
+        /// Ce i s-a cerut legaturii (`connect` / `standby`).
+        #[serde(default = "default_link_mode")]
+        link_mode: LinkMode,
+        /// Nodul la care incearca acum sa se conecteze (inainte de lease).
+        #[serde(default)]
+        connecting_to: Option<String>,
+        /// Ultima eroare de conectare, pana la urmatoarea sesiune stabilita.
+        #[serde(default)]
+        last_error: Option<String>,
+    },
+    /// Raspunsul la `Connect` / `Disconnect`: modul cerut si nodul curent.
+    Link {
+        /// Modul in vigoare.
+        mode: LinkMode,
+        /// Nodul conectat acum (o conectare noua apare abia dupa handshake).
+        node: Option<String>,
     },
     /// Manifestul observat.
     Manifest {
@@ -462,6 +515,10 @@ pub enum AgentResponse {
         /// Motivul.
         message: String,
     },
+}
+
+fn default_link_mode() -> LinkMode {
+    LinkMode::Connect
 }
 
 /// Leaga un socket privat: director 0700, socket 0600.
@@ -551,4 +608,38 @@ pub async fn call<Req: Serialize, Resp: DeserializeOwned>(path: &Path, req: &Req
     })
     .await
     .map_err(|_| Error::Timeout("admin request"))?
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn connect_and_disconnect_requests_and_link_mode_round_trip() {
+        let req: AgentRequest = serde_json::from_str(r#"{"op":"connect"}"#).unwrap();
+        assert!(matches!(req, AgentRequest::Connect));
+        let req: AgentRequest = serde_json::from_str(r#"{"op":"disconnect"}"#).unwrap();
+        assert!(matches!(req, AgentRequest::Disconnect));
+        // Fara tinta: agentul alege singur nodul din configuratia lui.
+        assert!(serde_json::from_str::<AgentRequest>(r#"{"op":"connect_to"}"#).is_err());
+        for m in [LinkMode::Connect, LinkMode::Standby] {
+            assert_eq!(LinkMode::parse(m.as_str()), Some(m));
+            assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{}\"", m.as_str()));
+        }
+        assert_eq!(LinkMode::parse("other"), None);
+        // Un raspuns `status` fara campurile noi ramane valid (agent mai vechi).
+        let old = r#"{"result":"status","device_id":"9e494770-92fc-45c2-901f-347e95338cda","node":null,"generation":null,
+            "observed_root":null,"queue_depth":0,"dropped_events":0,"ahpq_epoch":0}"#;
+        match serde_json::from_str::<AgentResponse>(old).unwrap() {
+            AgentResponse::Status {
+                link_mode,
+                connecting_to,
+                ..
+            } => {
+                assert_eq!(link_mode, LinkMode::Connect);
+                assert_eq!(connecting_to, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

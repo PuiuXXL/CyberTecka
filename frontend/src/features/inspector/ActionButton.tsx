@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
-import { ACTIONS, type ActionRequest } from "@/domain/scenarios";
+import { ACTIONS, requestTarget, type ActionRequest } from "@/domain/scenarios";
 import { actionKey, useConsole } from "@/store/console";
 
 export function ActionButton({
@@ -18,7 +18,7 @@ export function ActionButton({
   const busy = useConsole((s) => !!s.busy[actionKey(request)]);
   const act = useConsole((s) => s.act);
   const info = ACTIONS[request.action];
-  const target = "node" in request ? request.node : request.device;
+  const target = requestTarget(request);
   return (
     <Tip
       content={

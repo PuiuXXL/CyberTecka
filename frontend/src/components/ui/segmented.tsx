@@ -25,7 +25,7 @@ export function Segmented<T extends string>({
   const id = useId();
   return (
     <Tabs.Root value={value} onValueChange={(v) => onChange(v as T)} activationMode="manual">
-      <Tabs.List className={cn("relative inline-flex items-center gap-0.5 rounded-lg border border-line-strong bg-surface-3 p-0.5", className)}>
+      <Tabs.List className={cn("relative inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-2 p-0.5", className)}>
         {options.map((o) => (
           <Tabs.Trigger
             key={o.value}
@@ -38,7 +38,7 @@ export function Segmented<T extends string>({
             {value === o.value && (
               <motion.span
                 layoutId={`seg-${id}`}
-                className="absolute inset-0 -z-10 rounded-md border border-line-strong bg-surface shadow-sm"
+                className="absolute inset-0 -z-10 rounded-md border border-line-strong bg-surface"
                 transition={{ type: "spring", stiffness: 500, damping: 40 }}
               />
             )}

@@ -42,7 +42,7 @@ function Stage({
         className={cn(
           "relative grid size-7 shrink-0 place-items-center rounded-full border-2 bg-surface",
           state === "pending" ? "border-line-strong text-fg-faint" : cn(TONE[tone].border, TONE[tone].text),
-          state === "done" && "border-fg bg-fg text-white",
+          state === "done" && "border-fg bg-fg text-canvas",
         )}
       >
         <Icon className={cn("size-3.5", state === "active" && "animate-spin")} strokeWidth={2.5} />

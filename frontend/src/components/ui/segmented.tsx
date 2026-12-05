@@ -25,20 +25,20 @@ export function Segmented<T extends string>({
   const id = useId();
   return (
     <Tabs.Root value={value} onValueChange={(v) => onChange(v as T)} activationMode="manual">
-      <Tabs.List className={cn("relative inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface p-0.5", className)}>
+      <Tabs.List className={cn("relative inline-flex items-center gap-0.5 rounded-lg border border-line-strong bg-surface-3 p-0.5", className)}>
         {options.map((o) => (
           <Tabs.Trigger
             key={o.value}
             value={o.value}
             className={cn(
-              "relative z-0 rounded-md font-medium text-fg-subtle transition-colors duration-150 hover:text-fg-muted data-[state=active]:text-fg",
+              "relative z-0 rounded-md font-semibold text-fg-subtle transition-colors duration-150 hover:text-fg data-[state=active]:text-fg",
               size === "sm" ? "h-6 px-2 text-xs" : "h-7 px-3 text-[13px]",
             )}
           >
             {value === o.value && (
               <motion.span
                 layoutId={`seg-${id}`}
-                className="absolute inset-0 -z-10 rounded-md border border-line-strong bg-surface-3"
+                className="absolute inset-0 -z-10 rounded-md border border-line-strong bg-surface shadow-sm"
                 transition={{ type: "spring", stiffness: 500, damping: 40 }}
               />
             )}

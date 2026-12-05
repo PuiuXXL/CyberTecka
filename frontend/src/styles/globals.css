@@ -4,38 +4,39 @@
 @import "@xyflow/react/dist/base.css";
 
 /*
- * Tema: neutru inchis, o singura familie de font, culoare numai cu sens.
- * trusted = verde, suspicious = chihlimbar, quarantined = rosu,
- * offline = gri, criptografie = violet, recuperare = cyan.
+ * Tema de prezentare: fundal deschis, contrast mare, lizibila pe proiector.
+ * Culoarea are mereu sens: trusted = verde, suspicious = chihlimbar,
+ * quarantined = rosu, recovering = turcoaz, criptografie = violet, offline = gri.
  */
 @theme {
   --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #08090b;
-  --color-surface: #0e1013;
-  --color-surface-2: #13161a;
-  --color-surface-3: #1a1e23;
-  --color-line: rgb(255 255 255 / 0.065);
-  --color-line-strong: rgb(255 255 255 / 0.11);
+  --color-canvas: #eef0f4;
+  --color-surface: #ffffff;
+  --color-surface-2: #f6f7f9;
+  --color-surface-3: #e9ecf1;
+  --color-line: rgb(15 23 42 / 0.1);
+  --color-line-strong: rgb(15 23 42 / 0.2);
 
-  --color-fg: #e7e9ec;
-  --color-fg-muted: #a0a6ae;
-  --color-fg-subtle: #6e747c;
-  --color-fg-faint: #474c53;
+  --color-fg: #0f172a;
+  --color-fg-muted: #334155;
+  --color-fg-subtle: #5b6b80;
+  --color-fg-faint: #94a3b8;
 
-  --color-trusted: #3dd68c;
-  --color-suspicious: #f5a524;
-  --color-quarantined: #f2555a;
-  --color-recovering: #3fc6e0;
-  --color-crypto: #a593ff;
-  --color-offline: #7b828b;
-  --color-neutral: #a0a6ae;
+  --color-trusted: #15803d;
+  --color-suspicious: #b45309;
+  --color-quarantined: #dc2626;
+  --color-recovering: #0e7490;
+  --color-crypto: #6d28d9;
+  --color-offline: #64748b;
+  --color-neutral: #475569;
 
-  --text-2xs: 0.6875rem;
-  --text-2xs--line-height: 1rem;
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1.05rem;
 
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.06), 0 8px 24px -12px rgb(15 23 42 / 0.25);
 }
 
 @layer base {
@@ -50,15 +51,18 @@
     text-rendering: optimizeLegibility;
   }
   ::selection {
-    background: rgb(165 147 255 / 0.3);
+    background: rgb(109 40 217 / 0.2);
   }
   :focus-visible {
-    outline: 1.5px solid rgb(165 147 255 / 0.7);
+    outline: 2px solid rgb(109 40 217 / 0.7);
     outline-offset: 2px;
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgb(255 255 255 / 0.08) transparent;
+    scrollbar-color: rgb(15 23 42 / 0.2) transparent;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
   }
 }
 
@@ -67,11 +71,11 @@
 }
 
 @utility label-caps {
-  font-size: var(--text-2xs);
+  font-size: 0.6875rem;
   line-height: 1rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--color-fg-subtle);
 }
 
@@ -80,7 +84,8 @@
   --xy-background-color: transparent;
 }
 .react-flow__handle {
-  opacity: 0;
+  opacity: 0 !important;
+  background: transparent !important;
   width: 1px;
   height: 1px;
   min-width: 0;
@@ -89,24 +94,10 @@
   pointer-events: none;
 }
 .react-flow__node {
-  cursor: default;
-}
-.react-flow__node.is-clickable {
   cursor: pointer;
 }
-.react-flow__attribution {
-  display: none;
-}
-
-@keyframes ring-out {
-  from {
-    opacity: 0.55;
-    transform: scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: scale(1.06);
-  }
+.react-flow__edge.is-session {
+  cursor: pointer;
 }
 
 @keyframes dash-flow {

@@ -1,0 +1,46 @@
+# frontend — consola de prezentare
+
+Un singur ecran (Overview) peste laboratorul real din [`../backend`](../backend/README.md): topologia rămâne vizibilă, iar inspectorul din dreapta explică elementul selectat. Stack: React, TypeScript, Vite, Tailwind, React Flow, Motion, Zustand.
+
+## Pornire
+
+```bash
+cd ../backend && ./scripts/demo-up.sh     # laboratorul: PostgreSQL, 2 noduri, 3 agenți, resursa
+cd ../frontend && npm install && npm run dev   # http://127.0.0.1:5173
+```
+
+Consola merge numai prin `npm run dev` sau `npm run preview`, ca același utilizator OS care a pornit laboratorul: puntea este un plugin Vite care vorbește cu socket-urile Unix (0600) ale nodurilor și agenților.
+
+```bash
+npm run typecheck   # tsc -b
+npm test            # vitest: validarea acțiunilor, gărzile punții, tranzacțiile AHPQ, Merkle, maparea stării
+npm run build
+```
+
+## De unde vin datele
+
+| Canal | Ce aduce |
+|---|---|
+| `GET /api/live/status` (la 1,5 s) | starea curentă; sincronizare inițială și recuperare |
+| `GET /api/live/stream` (SSE) | jurnalul de audit și telemetria reală a nodurilor, cu reluare de la cursor |
+| `GET /api/live/detail?device=` | conexiune, baseline cu manifest, incidente, restaurare, manifestul observat de agent |
+| `POST /api/live/action` | o acțiune de laborator din lista închisă (`server/actions.ts`) |
+
+Fiecare lucru afișat spune de unde îl știm: **Observed** (înregistrat de un proces al laboratorului), **Inferred** (dedus de consolă din două citiri de stare, de exemplu un nod care nu mai răspunde), **Presenter** (cererea făcută din consolă și răspunsul primit) sau **Explanation** (text educațional). O valoare neraportată apare ca „not reported”, niciodată ca zero. Nu există simulare: sursa de date este mereu laboratorul real.
+
+Schimbul în șase mesaje este redat pas cu pas din ce a înregistrat nodul (nume, direcție, dimensiune, moment). Redarea este o animație explicativă peste date reale; pauza și viteza afectează numai explicațiile, nu laboratorul. Arborele Merkle este recalculat în browser din manifestul real și comparat cu rădăcina raportată de agent.
+
+## Acțiuni din consolă
+
+Citirile cer aceeași origine pe o adresă locală. Acțiunile cer în plus token-ul sesiunii (generat la pornirea serverului, livrat numai aceleiași origini), JSON și o țintă din `backend/config/demo/lab.json`. Nu există execuție de comenzi arbitrare și nu se acceptă căi de fișiere: fiecare acțiune se traduce într-o operație administrativă existentă sau într-o etapă fixă a `securityctl lab` / `scripts/lab-proc.sh`.
+
+Sesiune nouă, Full Hybrid Rekey, probă de acces, modificarea unui fișier, fișier neașteptat, fixture USB, verificare URL, snapshot, restaurare, remedierea incidentelor, reintegrare, oprirea și pornirea unui nod, restaurare întreruptă (armare și repornirea agentului). Reintegrarea nu se aprobă niciodată automat; revocarea nu este disponibilă din consolă.
+
+## Prezentare
+
+- **Guided**: fiecare operație observată este explicată pe rând în bara de jos; `Space` pauză, `→` următorul moment. Activitatea periodică (heartbeat-uri, rekey automat la 60 s) este grupată și nu mută atenția.
+- **Manual**: selectezi un endpoint, un canal sau un nod și declanșezi o singură acțiune din inspector. `G` / `M` schimbă modul, `Esc` închide selecția.
+
+## Limite afișate explicit
+
+AHPQ este experimental și neauditat. PostgreSQL este punct unic de eșec. Carantina blochează accesul la resursa demo, nu izolează endpoint-ul de rețea. Detecția USB raportează identificatori, nu scanează conținutul. Verificarea URL clasifică un URL trimis agentului, nu interceptează browserul.

@@ -1,47 +1,40 @@
-// Muchie cu "pulsuri": un punct care parcurge legatura cand trece un mesaj.
-// Culoarea pulsului spune ce fel de mesaj este (vezi `components/tone.ts`).
+// Muchie cu "pulsuri": un punct etichetat care parcurge legatura in directia
+// reala a mesajului. Culoarea spune ce fel de mesaj este (`components/tone.ts`).
 
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { memo, useLayoutEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { TONE } from "@/components/tone";
+import type { Pulse } from "@/domain/types";
 import { cn } from "@/lib/utils";
-import { PULSE_MS, useConsole, type Pulse } from "@/store/console";
+import { PULSE_MS, useConsole } from "@/store/console";
 import type { LinkData } from "../layout";
 
-function PulseDot({ path, pulse, reverse }: { path: string; pulse: Pulse; reverse: boolean }) {
-  const [visible, setVisible] = useState(pulse.delay === 0);
+function PulseDot({ path, pulse, reverse, dur }: { path: string; pulse: Pulse; reverse: boolean; dur: number }) {
   const motionRef = useRef<SVGAnimateMotionElement>(null);
   const fadeRef = useRef<SVGAnimateElement>(null);
-
+  // Elementele SMIL inserate dinamic pornesc numai explicit.
   useLayoutEffect(() => {
-    if (!visible) {
-      const t = setTimeout(() => setVisible(true), pulse.delay);
-      return () => clearTimeout(t);
-    }
-    // Elementele SMIL inserate dinamic pornesc numai explicit.
     motionRef.current?.beginElement();
     fadeRef.current?.beginElement();
-  }, [visible, pulse.delay]);
-
-  if (!visible) return null;
+  }, []);
   const color = TONE[pulse.tone].hex;
   return (
     <g opacity={0}>
-      <animate
-        ref={fadeRef}
-        attributeName="opacity"
-        values="0;1;1;0"
-        keyTimes="0;0.12;0.82;1"
-        dur={`${PULSE_MS}ms`}
-        begin="indefinite"
-        fill="freeze"
-      />
-      <circle r={7} fill={color} opacity={0.16} />
-      <circle r={2.6} fill={color} />
+      <animate ref={fadeRef} attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.85;1" dur={`${dur}ms`} begin="indefinite" fill="freeze" />
+      <circle r={11} fill={color} opacity={0.18} />
+      <circle r={5} fill={color} />
+      {pulse.label && (
+        <g transform="translate(0,-16)">
+          <rect x={-pulse.label.length * 3.6 - 7} y={-11} width={pulse.label.length * 7.2 + 14} height={20} rx={10} fill={color} />
+          <text textAnchor="middle" y={3.5} fontSize={11.5} fontWeight={700} fill="#fff" fontFamily="var(--font-mono)">
+            {pulse.label}
+          </text>
+        </g>
+      )}
       <animateMotion
         ref={motionRef}
-        dur={`${PULSE_MS}ms`}
+        dur={`${dur}ms`}
         begin="indefinite"
         fill="freeze"
         path={path}
@@ -58,35 +51,31 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
   const [path, labelX, labelY] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, curvature: 0.35 });
   const a = data?.a ?? "";
   const b = data?.b ?? "";
-  const pulses = useConsole(
-    useShallow((s) => s.pulses.filter((p) => (p.from === a && p.to === b) || (p.from === b && p.to === a))),
-  );
+  const pulses = useConsole(useShallow((s) => s.pulses.filter((p) => (p.from === a && p.to === b) || (p.from === b && p.to === a))));
+  const speed = useConsole((s) => s.speed);
+  const focused = useConsole((s) => !!data?.deviceId && ((s.selection?.type === "device" && s.selection.id === data.deviceId) || s.current?.deviceId === data.deviceId));
   const status = data?.status ?? "idle";
   const kind = data?.kind ?? "infra";
-  const active = pulses.length > 0;
-  const accent = active ? TONE[pulses[pulses.length - 1].tone].hex : undefined;
+  const accent = pulses.length > 0 ? TONE[pulses[pulses.length - 1].tone].hex : undefined;
 
-  let stroke = "rgb(255 255 255 / 0.12)";
+  let stroke = "rgb(15 23 42 / 0.22)";
   let dash: string | undefined;
-  let width = 1.25;
+  let width = 1.75;
   if (kind === "session") {
     if (status === "active") {
-      stroke = "rgb(165 147 255 / 0.38)";
-      width = 1.5;
-    } else if (status === "handshake") {
-      stroke = "rgb(165 147 255 / 0.75)";
-      dash = "4 4";
-      width = 1.5;
+      stroke = focused ? "rgb(109 40 217 / 0.95)" : "rgb(109 40 217 / 0.45)";
+      width = focused ? 3.5 : 2.25;
     } else {
-      stroke = "rgb(123 130 139 / 0.35)";
-      dash = "3 5";
+      stroke = "rgb(100 116 139 / 0.5)";
+      dash = "4 6";
     }
   } else if (kind === "access") {
-    stroke = data?.granted ? "rgb(61 214 140 / 0.6)" : "rgb(242 85 90 / 0.65)";
-    dash = "2 4";
-  } else if (status === "down") {
-    stroke = "rgb(123 130 139 / 0.22)";
+    stroke = data?.granted ? "rgb(21 128 61 / 0.8)" : "rgb(220 38 38 / 0.8)";
     dash = "3 5";
+    width = 2.25;
+  } else if (status === "down") {
+    stroke = "rgb(100 116 139 / 0.35)";
+    dash = "4 6";
   }
 
   return (
@@ -94,30 +83,23 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
       <BaseEdge
         id={id}
         path={path}
-        style={{
-          stroke,
-          strokeWidth: width,
-          strokeDasharray: dash,
-          transition: "stroke 400ms ease",
-          animation: status === "handshake" && kind === "session" ? "dash-flow 0.8s linear infinite" : undefined,
-        }}
+        interactionWidth={kind === "session" ? 28 : 0}
+        style={{ stroke, strokeWidth: width, strokeDasharray: dash, transition: "stroke 400ms ease, stroke-width 300ms ease" }}
       />
-      {accent && (
-        <path d={path} fill="none" stroke={accent} strokeOpacity={0.22} strokeWidth={4} style={{ filter: "blur(2px)" }} />
-      )}
+      {accent && <path d={path} fill="none" stroke={accent} strokeOpacity={0.25} strokeWidth={8} style={{ filter: "blur(3px)" }} />}
       {pulses.map((p) => (
-        <PulseDot key={p.id} path={path} pulse={p} reverse={p.from !== a} />
+        <PulseDot key={p.id} path={path} pulse={p} reverse={p.from !== a} dur={PULSE_MS / Math.min(1, speed)} />
       ))}
-      {kind === "access" && (
+      {kind === "access" && data?.label && (
         <EdgeLabelRenderer>
           <div
             className={cn(
-              "nodrag nopan pointer-events-none absolute rounded-full border px-2 py-0.5 font-mono text-2xs font-medium",
-              data?.granted ? "border-trusted/30 bg-surface text-trusted" : "border-quarantined/35 bg-surface text-quarantined",
+              "nodrag nopan pointer-events-none absolute rounded-full border-2 bg-surface px-2.5 py-0.5 font-mono text-xs font-bold",
+              data.granted ? "border-trusted/60 text-trusted" : "border-quarantined/60 text-quarantined",
             )}
             style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
           >
-            {data?.granted ? "200 granted" : "403 denied"}
+            {data.label}
           </div>
         </EdgeLabelRenderer>
       )}

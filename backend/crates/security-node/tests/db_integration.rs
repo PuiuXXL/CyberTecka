@@ -882,3 +882,229 @@ async fn oversized_message_closes_only_that_session() {
         matches!(reply, Incoming::Message(env) if matches!(env.body, Body::ProtectedStatus(ref s) if s.security_state == SecurityState::Pending))
     );
 }
+
+// --- Telemetrie si flux numai-citire pentru consola --------------------------
+
+async fn feed(
+    st: &Arc<NodeState>,
+    after_audit: Option<i64>,
+    after_telemetry: Option<i64>,
+    limit: Option<u32>,
+) -> NodeResponse {
+    admin::handle(
+        Arc::clone(st),
+        NodeRequest::Feed {
+            after_audit,
+            after_telemetry,
+            limit,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn feed_and_detail_expose_structured_read_only_data_with_cursors() {
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, creds) = enroll(&st, &ca).await;
+    let f = lease(&db, id, &creds, "node-a").await;
+
+    // Punctul de plecare: cursoarele dupa ultimele intrari existente.
+    let NodeResponse::Feed { audit, telemetry, .. } = feed(&st, None, None, Some(1)).await else {
+        panic!("feed");
+    };
+    let (a0, t0) = (audit.last().map(|a| a.id), telemetry.last().map_or(0, |t| t.id));
+    assert!(a0.is_some(), "the lease itself is audited");
+
+    let ev = usb_unknown();
+    assert!(store::record_event(&db, &f, chrono::Utc::now(), &ev).await.unwrap());
+    assert!(!store::record_event(&db, &f, chrono::Utc::now(), &ev).await.unwrap());
+
+    let NodeResponse::Feed { node, audit, telemetry } = feed(&st, a0, Some(t0), None).await else {
+        panic!("feed");
+    };
+    assert_eq!(node, "node-a");
+    let mine: Vec<_> = audit.iter().filter(|a| a.device_id == Some(id)).collect();
+    let actions: Vec<&str> = mine.iter().map(|a| a.action.as_str()).collect();
+    assert_eq!(actions, ["incident_opened", "state_changed"], "audit in recorded order");
+    assert!(audit.windows(2).all(|w| w[0].id < w[1].id));
+    assert_eq!(mine[1].detail["to"], "suspicious");
+    let events: Vec<_> = telemetry
+        .iter()
+        .filter(|t| t.device_id == Some(id) && t.kind == "security_event")
+        .collect();
+    assert_eq!(events.len(), 2, "both deliveries are observed");
+    assert_eq!(events[0].detail["duplicate"], false);
+    assert_eq!(
+        events[1].detail["duplicate"], true,
+        "the retransmission is marked, not hidden"
+    );
+    assert_eq!(events[0].detail["event"]["kind"], "usb");
+    assert_eq!(
+        events[0].connection_id,
+        Some(f.connection_id),
+        "correlated with the session"
+    );
+
+    // Cursoarele avanseaza: nimic nou dupa ultimele id-uri.
+    let last_t = telemetry.last().unwrap().id;
+    let NodeResponse::Feed { audit, telemetry, .. } = feed(&st, audit.last().map(|a| a.id), Some(last_t), None).await
+    else {
+        panic!("feed");
+    };
+    assert!(audit.iter().all(|a| a.device_id != Some(id)));
+    assert!(telemetry.iter().all(|t| t.device_id != Some(id)));
+    // Limita este respectata si plafonata.
+    let NodeResponse::Feed { audit, .. } = feed(&st, Some(0), Some(0), Some(2)).await else {
+        panic!("feed");
+    };
+    assert_eq!(audit.len(), 2);
+
+    // Detalii: incidentul cu evenimentul sursa, conexiunea si preconditiile reale.
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(&st), NodeRequest::Detail { device: name.clone() }).await
+    else {
+        panic!("detail");
+    };
+    assert_eq!(detail.device_id, id);
+    assert_eq!(detail.security_state, "suspicious");
+    assert_eq!(detail.incidents.len(), 1);
+    assert_eq!(detail.incidents[0].kind, "usb_unknown");
+    assert_eq!(detail.incidents[0].event["device"]["vendor_id"], "dead");
+    assert!(detail.incidents[0].resolved_at.is_none());
+    let conn = detail.connection.expect("active lease");
+    assert_eq!(conn.connection_id, f.connection_id);
+    assert_eq!(conn.generation, f.generation);
+    assert!(conn.gen_agent_to_node.is_none(), "unknown stays unknown, not zero");
+    assert!(detail.baseline.is_none());
+    assert!(detail.restore.is_none());
+    let blockers = detail.reintegration_blockers.expect("blocked device");
+    assert!(blockers.iter().any(|b| b.contains("unresolved incident")));
+    assert!(blockers.iter().any(|b| b.contains("no approved baseline")));
+    // `Detail` este numai-citire: nu a scris un refuz in audit.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'reintegration_refused'",
+            id
+        )
+        .await,
+        0
+    );
+    // Aceeasi evaluare ca operatia reala.
+    match admin::handle(Arc::clone(&st), NodeRequest::Reintegrate { device: name }).await {
+        NodeResponse::Refused { message } => {
+            for b in &blockers {
+                assert!(message.contains(b.as_str()), "{message} lacks {b}");
+            }
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn real_session_records_six_control_messages_and_public_metadata_only() {
+    let db = db().await;
+    let node = start_node(&db).await;
+    let (id, name, creds) = enroll(&node.st, &node.ca).await;
+    let (ok, h) = attempt(&node, creds.clone_credentials(), node.pin, id).await;
+    assert_eq!(ok, Outcome::Granted);
+    let h = h.unwrap();
+    // Full Hybrid Rekey initiat de Alice pe aceeasi conexiune.
+    h.request_rekey().await.unwrap();
+
+    type Row = (String, serde_json::Value, Option<Uuid>);
+    let mut rows: Vec<Row> = Vec::new();
+    for _ in 0..100 {
+        rows = sqlx::query_as("SELECT kind, detail, connection_id FROM telemetry WHERE device_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        if rows.iter().filter(|r| r.0 == "ahpq_epoch").count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let control: Vec<&Row> = rows.iter().filter(|r| r.0 == "ahpq_control").collect();
+    let names: Vec<&str> = control.iter().map(|r| r.1["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "INIT",
+            "RESPONSE",
+            "KEY_CONFIRM_A",
+            "KEY_CONFIRM_B",
+            "REKEY_COMMIT",
+            "COMMIT_ACK",
+            "REKEY_INIT",
+            "RESPONSE",
+            "KEY_CONFIRM_A",
+            "KEY_CONFIRM_B",
+            "REKEY_COMMIT",
+            "COMMIT_ACK",
+        ]
+    );
+    for (i, r) in control.iter().enumerate() {
+        let d = &r.1;
+        let step = (i % 6) as u64 + 1;
+        assert_eq!(d["step"], step);
+        assert_eq!(d["op"], if i < 6 { "init" } else { "rekey" });
+        // Nodul este Bob: pasii impari vin de la agent.
+        assert_eq!(
+            d["direction"],
+            if step % 2 == 1 {
+                "agent_to_node"
+            } else {
+                "node_to_agent"
+            }
+        );
+        assert_eq!(d["accepted"], true);
+        assert_eq!(
+            (d["base_epoch"].as_u64(), d["target_epoch"].as_u64()),
+            if i < 6 { (Some(0), Some(0)) } else { (Some(0), Some(1)) }
+        );
+        // Numai campurile publice ale antetului: nici corp, nici MAC, nici chei.
+        let mut keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "accepted",
+                "base_epoch",
+                "direction",
+                "frame_len",
+                "name",
+                "op",
+                "session",
+                "step",
+                "target_epoch",
+                "transaction"
+            ]
+        );
+        assert_eq!(d["session"].as_str().unwrap().len(), 16);
+        assert_eq!(d["transaction"].as_str().unwrap().len(), 32);
+    }
+    assert_eq!(control[0].1["transaction"], control[5].1["transaction"]);
+    assert_ne!(control[0].1["transaction"], control[6].1["transaction"]);
+    // Toate observatiile, inclusiv handshake-ul dinaintea lease-ului, sunt corelate cu conexiunea.
+    let conn = control[0].2.expect("correlated with the connection");
+    assert!(rows.iter().all(|r| r.2 == Some(conn)));
+
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(&node.st), NodeRequest::Detail { device: name }).await
+    else {
+        panic!("detail");
+    };
+    let c = detail.connection.expect("active lease");
+    assert_eq!(c.connection_id, conn);
+    assert!(c.tls_suite.as_deref().is_some_and(|s| s.contains("TLS13")));
+    assert!(c.tls_group.is_some());
+    assert_eq!(c.ahpq_session.as_deref(), control[0].1["session"].as_str());
+    // Dupa activarea epocii 1 generatiile ratchet-ului pornesc de la 0, separat pe directii.
+    assert_eq!((c.gen_agent_to_node, c.gen_node_to_agent), (Some(0), Some(0)));
+    drop(h);
+}

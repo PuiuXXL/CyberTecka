@@ -1,79 +1,97 @@
+// Doua dimensiuni independente, mereu vizibile: sursa datelor (laboratorul
+// real) si comportamentul prezentarii (ghidat / manual, viteza explicatiilor).
+
+import { FlaskConical } from "lucide-react";
+import { Dot } from "@/components/status";
 import { Segmented } from "@/components/ui/segmented";
 import { Tip } from "@/components/ui/tooltip";
-import { Dot } from "@/components/status";
 import { clock } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
-import { useConsole, type View } from "@/store/console";
+import { useConsole, type Mode, type Speed } from "@/store/console";
 
 function Mark() {
   return (
-    <svg viewBox="0 0 32 32" className="size-6" aria-hidden>
-      <rect width="32" height="32" rx="8" fill="#13161a" stroke="rgb(255 255 255 / 0.1)" />
-      <path
-        d="M16 7.5 23.5 11v6.2c0 4-3.1 6.9-7.5 7.8-4.4-.9-7.5-3.8-7.5-7.8V11z"
-        fill="none"
-        stroke="#e7e9ec"
-        strokeWidth="1.6"
-        strokeLinejoin="round"
-      />
-      <circle cx="16" cy="16" r="2.3" fill="#a593ff" />
+    <svg viewBox="0 0 32 32" className="size-7" aria-hidden>
+      <rect width="32" height="32" rx="8" fill="#0f172a" />
+      <path d="M16 7.5 23.5 11v6.2c0 4-3.1 6.9-7.5 7.8-4.4-.9-7.5-3.8-7.5-7.8V11z" fill="none" stroke="#fff" strokeWidth="1.7" strokeLinejoin="round" />
+      <circle cx="16" cy="16" r="2.4" fill="#a78bfa" />
     </svg>
   );
 }
 
+const Label = ({ children }: { children: string }) => <span className="label-caps">{children}</span>;
+
 export function TopBar() {
-  const view = useConsole((s) => s.view);
-  const setView = useConsole((s) => s.setView);
   const connection = useConsole((s) => s.connection);
-  const openIncidents = useConsole((s) => s.snapshot?.devices.reduce((n, d) => n + d.openIncidents, 0) ?? 0);
+  const mode = useConsole((s) => s.mode);
+  const setMode = useConsole((s) => s.setMode);
+  const speed = useConsole((s) => s.speed);
+  const setSpeed = useConsole((s) => s.setSpeed);
   const now = useNow(1_000);
 
-  const status =
+  const live =
     connection.state === "ok"
-      ? { tone: "trusted" as const, text: "Live lab" }
+      ? connection.stream === "live"
+        ? { tone: "trusted" as const, text: "Live laboratory" }
+        : { tone: "suspicious" as const, text: "Live laboratory · event stream reconnecting" }
       : connection.state === "connecting"
-        ? { tone: "offline" as const, text: "Connecting" }
-        : { tone: "quarantined" as const, text: "Unavailable" };
+        ? { tone: "offline" as const, text: "Connecting to the laboratory" }
+        : { tone: "quarantined" as const, text: "Laboratory unavailable" };
 
   return (
-    <header className="grid h-[52px] shrink-0 grid-cols-[1fr_auto_1fr] items-center border-b border-line px-5">
-      <div className="flex items-center gap-3">
+    <header className="flex h-14 shrink-0 items-center gap-6 border-b border-line-strong bg-surface px-5">
+      <div className="flex items-center gap-2.5">
         <Mark />
-        <div className="flex items-baseline gap-2">
-          <span className="text-sm font-semibold tracking-tight">CyberTecka</span>
-          <span className="text-[13px] text-fg-subtle">Security Overlay</span>
-        </div>
+        <span className="text-[17px] font-bold tracking-tight">CyberTecka</span>
+        <span className="text-sm text-fg-subtle">Security Overlay</span>
       </div>
-      <Segmented<View>
-        value={view}
-        onChange={setView}
-        options={[
-          { value: "overview", label: "Overview" },
-          { value: "crypto", label: "Cryptography" },
-          {
-            value: "incidents",
-            label: (
-              <span className="flex items-center gap-1.5">
-                Incidents
-                {openIncidents > 0 && (
-                  <span className="grid h-4 min-w-4 place-items-center rounded-full bg-suspicious/15 px-1 text-[10px] font-semibold text-suspicious tabular">
-                    {openIncidents}
-                  </span>
-                )}
-              </span>
-            ),
-          },
-        ]}
-      />
-      <div className="flex items-center justify-end gap-4">
-        <Tip content={connection.state === "connecting" ? undefined : connection.detail}>
-          <span className="flex items-center gap-2 text-xs text-fg-muted">
-            <Dot tone={status.tone} pulse={connection.state === "ok"} />
-            {status.text}
+
+      <div className="flex items-center gap-2">
+        <Label>Data</Label>
+        <Tip content={connection.state === "connecting" ? "Waiting for the bridge." : connection.detail}>
+          <span className="flex h-8 items-center gap-2 rounded-lg border border-line-strong bg-surface-2 px-3 text-[13px] font-semibold">
+            <Dot tone={live.tone} pulse={connection.state === "ok" && connection.stream === "live"} />
+            {live.text}
           </span>
         </Tip>
-        <span className="w-[4.5rem] text-right font-mono text-xs text-fg-subtle tabular">{clock(now)}</span>
+        <Tip content="An educational simulation is not implemented. This console only shows real lab processes and never substitutes simulated data.">
+          <span className="flex h-8 cursor-not-allowed items-center rounded-lg border border-dashed border-line-strong px-3 text-[13px] text-fg-faint">Simulation · n/a</span>
+        </Tip>
       </div>
+
+      <span className="flex-1" />
+
+      <div className="flex items-center gap-2">
+        <Label>Presentation</Label>
+        <Segmented<Mode>
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: "guided", label: "Guided" },
+            { value: "manual", label: "Manual" },
+          ]}
+        />
+        <Tip content="Speed of explanations and animations only. Real security operations are never slowed, paused or sped up.">
+          <span>
+            <Segmented<`${Speed}`>
+              value={`${speed}`}
+              onChange={(v) => setSpeed(Number(v) as Speed)}
+              options={[
+                { value: "0.5", label: "0.5×" },
+                { value: "1", label: "1×" },
+                { value: "2", label: "2×" },
+              ]}
+            />
+          </span>
+        </Tip>
+      </div>
+
+      <Tip content="AHPQ2-LAB-2 is an experimental, unaudited research protocol. See the limits in the inspector with nothing selected.">
+        <span className="flex h-8 items-center gap-1.5 rounded-lg border border-suspicious/50 bg-suspicious/8 px-2.5 text-xs font-bold text-suspicious">
+          <FlaskConical className="size-3.5" /> Experimental
+        </span>
+      </Tip>
+      <span className="w-[4.6rem] text-right font-mono text-[13px] text-fg-subtle tabular">{clock(now)}</span>
     </header>
   );
 }

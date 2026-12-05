@@ -297,3 +297,90 @@ async fn serve_bob_rejects_unauthorized_and_serves_authorized() {
     );
     good.close().await;
 }
+
+/// Telemetria numai-citire: fiecare capat vede cele sase mesaje de control
+/// ale initializarii si ale unui Full Hybrid Rekey, cu directia, pasul si
+/// epocile din antetul public; nimic din corp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire_tap_reports_the_six_control_messages_without_blocking() {
+    use ahpq::{Op, Step};
+    use ahpq_transport::WireEvent;
+
+    let cfg = SessionConfig {
+        ratchet_interval: Duration::from_secs(3600),
+        rekey_interval: Duration::from_secs(3600),
+        ..SessionConfig::default()
+    };
+    let (mut alice, mut bob) = pair(cfg).await;
+    let mut tap_a = alice.take_tap().expect("tap available once");
+    let mut tap_b = bob.take_tap().expect("tap available once");
+    assert!(alice.take_tap().is_none());
+    wait_for(&mut alice, |e| matches!(e, SessionEvent::EpochActivated { epoch: 0 })).await;
+    wait_for(&mut bob, |e| matches!(e, SessionEvent::EpochActivated { epoch: 0 })).await;
+    alice.request_rekey().await.unwrap();
+    wait_for(&mut alice, |e| matches!(e, SessionEvent::EpochActivated { epoch: 1 })).await;
+    wait_for(&mut bob, |e| matches!(e, SessionEvent::EpochActivated { epoch: 1 })).await;
+
+    async fn controls(tap: &mut mpsc::Receiver<WireEvent>) -> Vec<(Op, Step, bool, u64, u64, [u8; 16], [u8; 32])> {
+        let mut out = Vec::new();
+        let mut epochs = 0;
+        while epochs < 2 {
+            match tokio::time::timeout(Duration::from_secs(10), tap.recv())
+                .await
+                .expect("tap event before timeout")
+                .expect("tap open")
+            {
+                WireEvent::Control {
+                    sent,
+                    accepted,
+                    op,
+                    step,
+                    base_epoch,
+                    target_epoch,
+                    session_id,
+                    transaction_id,
+                    frame_len,
+                    ..
+                } => {
+                    assert!(accepted);
+                    assert!(frame_len > 0);
+                    out.push((op, step, sent, base_epoch, target_epoch, transaction_id, session_id));
+                }
+                WireEvent::EpochActivated { .. } => epochs += 1,
+                _ => {}
+            }
+        }
+        out
+    }
+    let a = controls(&mut tap_a).await;
+    let b = controls(&mut tap_b).await;
+    let steps = [
+        Step::Init,
+        Step::Response,
+        Step::KeyConfirmA,
+        Step::KeyConfirmB,
+        Step::Commit,
+        Step::CommitAck,
+    ];
+    for (side, seen, alice_side) in [("alice", &a, true), ("bob", &b, false)] {
+        assert_eq!(seen.len(), 12, "{side}: six init + six rekey messages");
+        for (i, (op, step, sent, base, target, ..)) in seen.iter().enumerate() {
+            let rekey = i >= 6;
+            assert_eq!(*op, if rekey { Op::Rekey } else { Op::Init }, "{side} #{i}");
+            assert_eq!(*step, steps[i % 6], "{side} #{i}");
+            assert_eq!(*sent, (step.sender() == ahpq::Role::Alice) == alice_side, "{side} #{i}");
+            assert_eq!((*base, *target), if rekey { (0, 1) } else { (0, 0) }, "{side} #{i}");
+        }
+        // O tranzactie are un singur identificator; rekey-ul are altul.
+        assert!(seen[..6].iter().all(|m| m.5 == seen[0].5));
+        assert!(seen[6..].iter().all(|m| m.5 == seen[6].5));
+        assert_ne!(seen[0].5, seen[6].5);
+    }
+    // Ambele capete vad aceeasi sesiune si aceleasi tranzactii.
+    assert_eq!(a[0].6, b[0].6);
+    assert_eq!(a[0].5, b[0].5);
+    assert_eq!(a[6].5, b[6].5);
+
+    assert_eq!(alice.close().await, CloseReason::Local);
+    assert_eq!(bob.wait().await, CloseReason::Peer);
+}

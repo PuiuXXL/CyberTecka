@@ -247,20 +247,34 @@ async fn starts_trusted(lab: &Lab, agent: &str) -> Result<()> {
     expect_access(lab, agent, 200).await
 }
 
-/// Modificare neaprobata (si, optional, un fisier in plus) -> carantina si acces refuzat.
-async fn tamper(lab: &Lab, agent: &str, add_extra: bool) -> Result<()> {
-    let cfg = lab.agent(agent)?;
-    let target = cfg.monitored_dir.join(TAMPER_PATH);
+/// Etapa individuala: modificare neaprobata, inofensiva, a fisierului fixture
+/// din directorul demo al agentului. Calea este fixa; nu se accepta cai externe.
+pub fn inject_tamper(lab: &Lab, agent: &str) -> Result<&'static str> {
+    let target = lab.agent(agent)?.monitored_dir.join(TAMPER_PATH);
     let mut content = std::fs::read(&target)?;
     content.extend_from_slice(b"\n# unauthorized change injected by the demo\n");
     std::fs::write(&target, content)?;
-    pass(format!("tampered {}", target.display()));
+    Ok(TAMPER_PATH)
+}
+
+/// Etapa individuala: un fisier neaprobat, inert, in directorul demo al agentului.
+pub fn inject_extra_file(lab: &Lab, agent: &str) -> Result<&'static str> {
+    std::fs::write(
+        lab.agent(agent)?.monitored_dir.join(EXTRA_PATH),
+        b"#!/bin/sh\necho inert demo payload\n",
+    )?;
+    Ok(EXTRA_PATH)
+}
+
+/// Modificare neaprobata (si, optional, un fisier in plus) -> carantina si acces refuzat.
+async fn tamper(lab: &Lab, agent: &str, add_extra: bool) -> Result<()> {
+    let path = inject_tamper(lab, agent)?;
+    pass(format!(
+        "tampered {}",
+        lab.agent(agent)?.monitored_dir.join(path).display()
+    ));
     if add_extra {
-        std::fs::write(
-            cfg.monitored_dir.join(EXTRA_PATH),
-            b"#!/bin/sh\necho inert demo payload\n",
-        )?;
-        pass(format!("added unapproved file {EXTRA_PATH}"));
+        pass(format!("added unapproved file {}", inject_extra_file(lab, agent)?));
     }
     let q = wait_state(lab, agent, "quarantined", Duration::from_secs(40)).await?;
     check(
@@ -522,21 +536,27 @@ fn verified_pid(lab: &Lab, node: &str, config_path: &Path) -> Result<rustix::pro
     rustix::process::Pid::from_raw(raw).ok_or_else(|| Error::Failed("bad pid".into()))
 }
 
+/// Etapa individuala: opreste brusc (SIGKILL) numai nodul dat al acestui
+/// laborator, dupa verificarea PID-ului si a liniei de comanda.
+pub fn kill_node(lab: &Lab, node: &str) -> Result<()> {
+    let (config_path, _) = lab.node(node)?;
+    let pid = verified_pid(lab, node, config_path)?;
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).map_err(|e| Error::Failed(format!("kill: {e}")))
+}
+
 /// `demo failover --stop-node node-a`: opreste brusc (SIGKILL) numai nodul dat.
 pub async fn failover(lab: &Lab, stop: &str) -> Result<()> {
-    let (config_path, _) = lab.node(stop)?;
+    lab.node(stop)?;
     let survivor = lab
         .nodes
         .iter()
         .map(|(_, n)| n.name.clone())
         .find(|n| n != stop)
         .ok_or_else(|| Error::Usage("need two nodes".into()))?;
-    let pid = verified_pid(lab, stop, config_path)?;
     let (_, before) = client::status(lab).await?;
     print_status("before failover", &before);
     let snapshot: BTreeMap<String, DeviceStatus> = before.into_iter().map(|d| (d.name.clone(), d)).collect();
-    rustix::process::kill_process(pid, rustix::process::Signal::KILL)
-        .map_err(|e| Error::Failed(format!("kill: {e}")))?;
+    kill_node(lab, stop)?;
     let start = Instant::now();
     pass(format!("{stop} stopped (SIGKILL, crash simulation)"));
     let mut slowest = Duration::ZERO;

@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use security_common::admin::{CommandInfo, DeviceStatus, NodeRequest, NodeResponse};
+use security_common::admin::{
+    AuditEntry, BaselineInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus, IncidentInfo, MAX_FEED,
+    NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
+};
 use security_common::limits::OFFLINE_AFTER;
 use security_common::merkle::Manifest;
 use security_common::msg::{CommandAction, Hex32, SecurityState};
@@ -150,7 +153,267 @@ async fn dispatch(state: &NodeState, req: NodeRequest) -> Result<NodeResponse> {
                 .collect();
             Ok(NodeResponse::Commands { commands })
         }
+        NodeRequest::Feed {
+            after_audit,
+            after_telemetry,
+            limit,
+        } => feed(state, after_audit, after_telemetry, limit).await,
+        NodeRequest::Detail { device } => detail(state, &device).await,
     }
+}
+
+type FeedAudit = (i64, DateTime<Utc>, String, Option<Uuid>, String, serde_json::Value);
+type FeedTelemetry = (
+    i64,
+    DateTime<Utc>,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    serde_json::Value,
+);
+
+/// Fluxul numai-citire. Cu cursor: intrarile mai noi, crescator. Fara cursor:
+/// cele mai recente `limit` intrari, tot crescator.
+async fn feed(
+    state: &NodeState,
+    after_audit: Option<i64>,
+    after_telemetry: Option<i64>,
+    limit: Option<u32>,
+) -> Result<NodeResponse> {
+    let limit = i64::from(limit.unwrap_or(MAX_FEED).clamp(1, MAX_FEED));
+    let audit: Vec<FeedAudit> = sqlx::query_as(
+        "SELECT id, at, actor, device_id, action, detail FROM ( \
+             SELECT * FROM audit_log WHERE $1::bigint IS NULL ORDER BY id DESC LIMIT $2 \
+         ) recent \
+         UNION ALL \
+         SELECT id, at, actor, device_id, action, detail FROM ( \
+             SELECT * FROM audit_log WHERE id > $1 ORDER BY id LIMIT $2 \
+         ) newer \
+         ORDER BY id",
+    )
+    .bind(after_audit)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    let telemetry: Vec<FeedTelemetry> = sqlx::query_as(
+        "SELECT id, at, node, device_id, connection_id, kind, detail FROM ( \
+             SELECT * FROM telemetry WHERE $1::bigint IS NULL ORDER BY id DESC LIMIT $2 \
+         ) recent \
+         UNION ALL \
+         SELECT id, at, node, device_id, connection_id, kind, detail FROM ( \
+             SELECT * FROM telemetry WHERE id > $1 ORDER BY id LIMIT $2 \
+         ) newer \
+         ORDER BY id",
+    )
+    .bind(after_telemetry)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(NodeResponse::Feed {
+        node: state.name.clone(),
+        audit: audit
+            .into_iter()
+            .map(|(id, at, actor, device_id, action, detail)| AuditEntry {
+                id,
+                at,
+                actor,
+                device_id,
+                action,
+                detail,
+            })
+            .collect(),
+        telemetry: telemetry
+            .into_iter()
+            .map(
+                |(id, at, node, device_id, connection_id, kind, detail)| TelemetryEntry {
+                    id,
+                    at,
+                    node,
+                    device_id,
+                    connection_id,
+                    kind,
+                    detail,
+                },
+            )
+            .collect(),
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct ConnectionRow {
+    connection_id: Uuid,
+    node: String,
+    generation: i64,
+    started_at: DateTime<Utc>,
+    peer_addr: Option<String>,
+    ahpq_epoch: i64,
+    ahpq_session: Option<String>,
+    tls_suite: Option<String>,
+    tls_group: Option<String>,
+    gen_agent_to_node: Option<i64>,
+    gen_node_to_agent: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct IncidentRow {
+    incident_id: Uuid,
+    kind: String,
+    created_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
+    resolved_by: Option<String>,
+    event_id: Uuid,
+    occurred_at: DateTime<Utc>,
+    payload: serde_json::Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct RestoreRow {
+    command_id: Uuid,
+    action: Json<CommandAction>,
+    status: String,
+    detail: Option<String>,
+    created_at: DateTime<Utc>,
+    sent_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+}
+
+/// Detaliile unui dispozitiv (numai citire; fara blocarea randului).
+async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let (id, name) = store::resolve_device(&state.db, device).await?;
+    let mut tx = state.db.begin().await?;
+    let (security_state, state_changed_at): (String, DateTime<Utc>) =
+        sqlx::query_as("SELECT security_state, state_changed_at FROM devices WHERE device_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let current = SecurityState::parse(&security_state)?;
+    let connection: Option<ConnectionRow> = sqlx::query_as(
+        "SELECT c.connection_id, c.node, c.generation, c.started_at, c.peer_addr, c.ahpq_epoch, c.ahpq_session, \
+                c.tls_suite, c.tls_group, c.gen_agent_to_node, c.gen_node_to_agent \
+         FROM device_leases l JOIN connections c ON c.connection_id = l.connection_id \
+         WHERE l.device_id = $1 AND l.expires_at > now()",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    type BaseRow = (i32, Uuid, Vec<u8>, DateTime<Utc>, String, i64);
+    let base: Option<BaseRow> = sqlx::query_as(
+        "SELECT b.version, b.snapshot_id, b.root, b.approved_at, b.approved_by, s.total_size \
+         FROM baselines b JOIN snapshots s ON s.snapshot_id = b.snapshot_id \
+         WHERE b.device_id = $1 ORDER BY b.version DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let baseline = match base {
+        Some((version, snapshot_id, root, approved_at, approved_by, total_size)) => Some(BaselineInfo {
+            version,
+            snapshot_id,
+            root: Hex32(<[u8; 32]>::try_from(root.as_slice()).map_err(|_| NodeError::Refused("stored root".into()))?),
+            approved_at,
+            approved_by,
+            total_size,
+            entries: store::snapshot_entries(&state.db, snapshot_id).await?,
+        }),
+        None => None,
+    };
+    let incidents: Vec<IncidentRow> = sqlx::query_as(
+        "SELECT i.incident_id, i.kind, i.created_at, i.resolved_at, i.resolved_by, i.event_id, e.occurred_at, e.payload \
+         FROM incidents i JOIN events e ON e.device_id = i.device_id AND e.event_id = i.event_id \
+         WHERE i.device_id = $1 ORDER BY i.created_at DESC LIMIT 20",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let restore_row: Option<RestoreRow> = sqlx::query_as(
+        "SELECT command_id, action, status, detail, created_at, sent_at, completed_at FROM commands \
+         WHERE device_id = $1 AND action->>'action' = 'restore' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let restore = match restore_row {
+        Some(r) => {
+            let CommandAction::Restore {
+                version,
+                file_count,
+                total_size,
+                ..
+            } = r.action.0
+            else {
+                return Err(NodeError::Refused("stored restore command".into()));
+            };
+            let removed: Vec<String> = sqlx::query_scalar(
+                "SELECT detail->>'path' FROM audit_log \
+                 WHERE device_id = $1 AND action = 'restore_removed_file' AND detail->>'command_id' = $2 ORDER BY id",
+            )
+            .bind(id)
+            .bind(r.command_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            Some(RestoreInfo {
+                command_id: r.command_id,
+                status: r.status,
+                detail: r.detail,
+                version,
+                file_count,
+                total_size,
+                created_at: r.created_at,
+                sent_at: r.sent_at,
+                completed_at: r.completed_at,
+                removed,
+            })
+        }
+        None => None,
+    };
+    let blocked = matches!(
+        current,
+        SecurityState::Suspicious | SecurityState::Quarantined | SecurityState::Recovering
+    );
+    let reintegration_blockers = if blocked {
+        Some(blockers(&mut tx, id, current).await?)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(NodeResponse::Detail {
+        detail: Box::new(DeviceDetail {
+            device_id: id,
+            name,
+            security_state,
+            state_changed_at,
+            connection: connection.map(|c| ConnectionInfo {
+                connection_id: c.connection_id,
+                node: c.node,
+                generation: c.generation,
+                started_at: c.started_at,
+                peer_addr: c.peer_addr,
+                ahpq_epoch: c.ahpq_epoch,
+                ahpq_session: c.ahpq_session,
+                tls_suite: c.tls_suite,
+                tls_group: c.tls_group,
+                gen_agent_to_node: c.gen_agent_to_node,
+                gen_node_to_agent: c.gen_node_to_agent,
+            }),
+            baseline,
+            incidents: incidents
+                .into_iter()
+                .map(|i| IncidentInfo {
+                    incident_id: i.incident_id,
+                    kind: i.kind,
+                    created_at: i.created_at,
+                    resolved_at: i.resolved_at,
+                    resolved_by: i.resolved_by,
+                    event_id: i.event_id,
+                    occurred_at: i.occurred_at,
+                    event: i.payload,
+                })
+                .collect(),
+            restore,
+            reintegration_blockers,
+        }),
+    })
 }
 
 async fn enroll(state: &NodeState, device_id: Uuid, name: &str, fp: Hex32, rotate: bool) -> Result<NodeResponse> {
@@ -236,6 +499,10 @@ struct StatusRow {
     restore_verified_at: Option<DateTime<Utc>>,
     queue_depth: Option<i64>,
     ahpq_epoch: Option<i64>,
+    state_changed_at: DateTime<Utc>,
+    connection_id: Option<Uuid>,
+    gen_agent_to_node: Option<i64>,
+    gen_node_to_agent: Option<i64>,
     online: bool,
 }
 
@@ -248,7 +515,10 @@ async fn status(state: &NodeState) -> Result<NodeResponse> {
                 CASE WHEN l.expires_at > now() THEN c.peer_addr END AS peer_addr, \
                 d.last_heartbeat_at, d.observed_root, b.version AS baseline_version, b.root AS baseline_root, \
                 (SELECT count(*) FROM incidents i WHERE i.device_id = d.device_id AND i.resolved_at IS NULL) AS open_incidents, \
-                d.restore_verified_at, d.queue_depth, c.ahpq_epoch, \
+                d.restore_verified_at, d.queue_depth, c.ahpq_epoch, d.state_changed_at, \
+                CASE WHEN l.expires_at > now() THEN c.connection_id END AS connection_id, \
+                CASE WHEN l.expires_at > now() THEN c.gen_agent_to_node END AS gen_agent_to_node, \
+                CASE WHEN l.expires_at > now() THEN c.gen_node_to_agent END AS gen_node_to_agent, \
                 (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $1)) IS TRUE AS online \
          FROM devices d \
          LEFT JOIN device_leases l ON l.device_id = d.device_id \
@@ -280,6 +550,10 @@ async fn status(state: &NodeState) -> Result<NodeResponse> {
             restore_verified_at: r.restore_verified_at,
             queue_depth: r.queue_depth,
             ahpq_epoch: r.ahpq_epoch,
+            state_changed_at: r.state_changed_at,
+            connection_id: r.connection_id,
+            gen_agent_to_node: r.gen_agent_to_node,
+            gen_node_to_agent: r.gen_node_to_agent,
         })
         .collect();
     Ok(NodeResponse::Status {
@@ -434,9 +708,9 @@ async fn restore(state: &NodeState, device: &str) -> Result<NodeResponse> {
     ))
 }
 
-async fn reintegrate(state: &NodeState, device: &str) -> Result<NodeResponse> {
-    let actor = actor(state);
-    let (mut tx, id, name, current) = locked(state, device).await?;
+/// Preconditiile de reintegrare neindeplinite (aceeasi evaluare pentru
+/// operatia `Reintegrate` si pentru afisarea numai-citire din `Detail`).
+async fn blockers(tx: &mut Tx, id: Uuid, current: SecurityState) -> Result<Vec<String>> {
     type Pre = (
         Option<Vec<u8>>,
         Option<Vec<u8>>,
@@ -459,7 +733,7 @@ async fn reintegrate(state: &NodeState, device: &str) -> Result<NodeResponse> {
     )
     .bind(id)
     .bind(OFFLINE_AFTER.as_secs_f64())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let mut missing = Vec::new();
     if !matches!(
@@ -499,6 +773,13 @@ async fn reintegrate(state: &NodeState, device: &str) -> Result<NodeResponse> {
     if !online || !after(session_at) {
         missing.push("no online mTLS+AHPQ session started after the incident".to_string());
     }
+    Ok(missing)
+}
+
+async fn reintegrate(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, current) = locked(state, device).await?;
+    let missing = blockers(&mut tx, id, current).await?;
     if !missing.is_empty() {
         store::audit(
             &mut tx,

@@ -27,7 +27,7 @@ pub mod tls;
 pub use error::{Result, TransportError};
 pub use limits::AcceptLimiter;
 pub use node::{
-    NodeHandle, accept_bob, accept_bob_authorized, accept_bob_stream, connect_alice, connect_alice_from, serve_bob,
-    serve_bob_authorized,
+    NodeHandle, WireEvent, accept_bob, accept_bob_authorized, accept_bob_stream, connect_alice, connect_alice_from,
+    serve_bob, serve_bob_authorized,
 };
 pub use tls::{AuthorizedPeer, TlsInfo, TlsSettings};

@@ -1,215 +1,240 @@
-// Vederea criptografica: ciclul fiecarei sesiuni, schimbul in sase mesaje
-// si straturile care protejeaza un mesaj. Fara material de cheie.
+// Inspectorul canalului: cele trei contoare distincte ale sesiunii si schimbul
+// in sase mesaje, asa cum l-a observat nodul. Redarea pas cu pas este o
+// animatie explicativa peste date reale: ordinea, directia, dimensiunile si
+// momentele sunt cele inregistrate. Fara material de cheie.
 
-import { ArrowRight, Lock } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, KeyRound, Play, RefreshCw, ShieldQuestion } from "lucide-react";
 import { motion } from "motion/react";
 import { useState } from "react";
-import { Mono, StatePill } from "@/components/status";
-import { AHPQ_MESSAGES, PROTECTION_LAYERS } from "@/domain/ahpq";
-import type { EndpointDevice } from "@/domain/types";
-import { ago, clock } from "@/lib/format";
-import { useNow } from "@/lib/useNow";
+import { KV, Note, Section } from "@/components/section";
+import { Mono, Source, Unknown } from "@/components/status";
+import { Button } from "@/components/ui/button";
+import { AHPQ_STEPS, PROTECTION_LAYERS } from "@/domain/ahpq";
+import { exchangeComplete, latestExchange } from "@/domain/feed";
+import type { DeviceDetail, EndpointDevice, Exchange } from "@/domain/types";
+import { clock, clockMs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
-import { SessionTrack } from "./SessionTrack";
+import { ActionButton, LastResult } from "../inspector/ActionButton";
 
-// Referinta stabila: un `[]` nou la fiecare citire face store-ul sa randeze la infinit.
-const NO_DEVICES: EndpointDevice[] = [];
-const kib = (b: number) => (b >= 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${b} B`);
-
-function SessionRow({ d, focused, onFocus }: { d: EndpointDevice; focused: boolean; onFocus: () => void }) {
-  const now = useNow(1_000);
-  const tls = useConsole((s) => s.snapshot?.coverage.tls);
+function Counter({ label, value, hint }: { label: string; value: React.ReactNode; hint: string }) {
   return (
-    <li>
-      <button
-        type="button"
-        onClick={onFocus}
-        className={cn(
-          "w-full px-5 py-4 text-left transition-colors",
-          focused ? "bg-white/[0.03]" : "hover:bg-white/[0.02]",
-        )}
-      >
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span className="text-[15px] font-semibold tracking-tight">{d.name}</span>
-            <StatePill device={d} />
-          </div>
-          <span className="text-xs text-fg-subtle tabular">
-            {d.nodeId ?? "no node"} · generation {d.generation ?? "—"}
-          </span>
-        </div>
-        <SessionTrack device={d} />
-        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-subtle tabular">
-          <span>Started {clock(d.session.startedAt)}</span>
-          <span>
-            {d.session.rekeys} rekey{d.session.rekeys === 1 ? "" : "s"} this session
-            {d.session.lastRekeyAt ? ` · last ${ago(d.session.lastRekeyAt, now)}` : ""}
-          </span>
-          {tls && d.session.cipherSuite && (
-            <Mono className="text-2xs text-fg-faint">
-              {d.session.cipherSuite} · {d.session.keyExchange}
-            </Mono>
-          )}
-        </div>
-      </button>
-    </li>
+    <div className="rounded-xl border border-line bg-surface-2 px-3 py-2.5" title={hint}>
+      <div className="label-caps">{label}</div>
+      <div className="mt-1 text-xl font-bold tracking-tight tabular">{value}</div>
+      <div className="mt-0.5 text-xs leading-snug text-fg-subtle">{hint}</div>
+    </div>
   );
 }
 
-function Exchange({ d }: { d?: EndpointDevice }) {
-  const phase = d?.session.phase;
-  const inFlight = phase === "handshake" || phase === "rekeying";
-  const step = inFlight ? (d?.session.step ?? 0) : phase === "active" ? 6 : 0;
-  const rekey = phase === "rekeying" || (!inFlight && (d?.session.epoch ?? 0) > 0);
-  const title = phase === "rekeying" ? "Full Hybrid Rekey" : phase === "handshake" ? "Session handshake" : "Last exchange";
+const num = (v: number | undefined) => (v === undefined ? <Unknown>n/a</Unknown> : v);
 
+function Ladder({ ex, shown, agent }: { ex: Exchange; shown: number; agent: string }) {
+  const t0 = ex.messages.find(Boolean)?.at ?? ex.firstAt;
+  const active = Math.min(shown, 6);
+  const explain = active >= 1 ? AHPQ_STEPS[active - 1] : undefined;
   return (
-    <div className="px-6 py-5">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold tracking-tight">{title}</h3>
-        {d && (
-          <span className="text-xs text-fg-subtle">
-            {d.name} ↔ {d.nodeId ?? "—"}
-          </span>
-        )}
+    <div>
+      {explain && shown <= 6 && (
+        <div className="mb-3 min-h-[92px] rounded-lg bg-surface-2 px-3 py-2.5">
+          <div className="mb-1 flex items-center gap-2">
+            <Source kind="explained" />
+            <span className="text-xs font-semibold text-fg-muted">Carries: {explain.carries}</span>
+          </div>
+          <p className="text-[13px] leading-relaxed text-fg-muted">{explain.explains}</p>
+        </div>
+      )}
+      <div className="grid grid-cols-[5.5rem_1fr_5.5rem] items-center text-center text-xs font-bold">
+        <span className="rounded-md bg-surface-3 py-1">{agent} · Alice</span>
+        <span className="text-fg-subtle">inside the mTLS channel</span>
+        <span className="rounded-md bg-crypto py-1 text-white">{ex.node} · Bob</span>
       </div>
-      <p className="mt-1 text-xs leading-relaxed text-fg-subtle">
-        The initial handshake and every rekey run the same authenticated six-message transaction.
-      </p>
-      <div className="mt-5 grid grid-cols-[4.5rem_1fr_4.5rem] items-center text-2xs text-fg-subtle">
-        <span>Agent · A</span>
-        <span />
-        <span className="text-right">Node · B</span>
-      </div>
-      <ol className="relative mt-2">
-        <span className="absolute top-0 bottom-0 left-[2.25rem] w-px bg-line" aria-hidden />
-        <span className="absolute top-0 right-[2.25rem] bottom-0 w-px bg-line" aria-hidden />
-        {AHPQ_MESSAGES.map((m) => {
-          const done = m.step < step || (!inFlight && m.step <= step);
-          const current = inFlight && m.step === step;
-          const toNode = m.from === "agent";
+      <ol className="relative mt-1">
+        <span className="absolute inset-y-0 left-[2.75rem] w-px bg-line-strong" />
+        <span className="absolute inset-y-0 right-[2.75rem] w-px bg-line-strong" />
+        {ex.messages.map((m, i) => {
+          const revealed = i < shown;
+          const toNode = (m?.direction ?? (AHPQ_STEPS[i].from === "agent" ? "agent_to_node" : "node_to_agent")) === "agent_to_node";
+          const current = revealed && i === active - 1 && shown <= 6;
           return (
-            <li key={m.step} className="relative grid h-12 grid-cols-[2.25rem_1fr_2.25rem] items-center">
+            <li key={i} className="relative grid h-[42px] grid-cols-[2.75rem_1fr_2.75rem] items-center">
               <span />
               <div className="relative px-1">
-                <div
-                  className={cn(
-                    "mb-1 flex items-baseline justify-between gap-2 text-2xs transition-colors duration-300",
-                    current ? "text-crypto" : done ? "text-fg-muted" : "text-fg-faint",
-                    !toNode && "flex-row-reverse",
-                  )}
-                >
-                  <span className="font-mono font-medium">{rekey ? m.rekey : m.init}</span>
-                  <span className="truncate">
-                    {m.carries} · {kib(m.bytes)}
-                  </span>
-                </div>
-                <div className="relative h-px">
-                  <span className={cn("absolute inset-0", done || current ? "bg-crypto/50" : "bg-fg-faint/50")} />
-                  {current && (
-                    <motion.span
-                      key={`${d?.id}-${m.step}-${phase}`}
-                      className="absolute top-1/2 size-1.5 -translate-y-1/2 rounded-full bg-crypto"
-                      initial={{ left: toNode ? "0%" : "100%" }}
-                      animate={{ left: toNode ? "100%" : "0%" }}
-                      transition={{ duration: 0.6, ease: [0.45, 0, 0.25, 1] }}
-                    />
-                  )}
-                  <ArrowRight
+                {revealed && m ? (
+                  <motion.div
+                    initial={{ opacity: 0, x: toNode ? -24 : 24 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
                     className={cn(
-                      "absolute top-1/2 size-3 -translate-y-1/2",
-                      toNode ? "-right-1" : "-left-1 rotate-180",
-                      done || current ? "text-crypto/70" : "text-fg-faint",
+                      "flex items-center gap-2 rounded-lg border-2 px-2.5 py-1",
+                      toNode ? "flex-row" : "flex-row-reverse",
+                      !m.accepted ? "border-quarantined/60 bg-quarantined/5" : current ? "border-crypto bg-crypto/10" : "border-crypto/30 bg-surface",
                     )}
-                  />
-                </div>
+                  >
+                    <span className="grid size-5 shrink-0 place-items-center rounded-full bg-crypto text-[11px] font-bold text-white">{m.step}</span>
+                    <span className="font-mono text-[13px] font-bold text-fg">{m.name}</span>
+                    <span className="flex-1" />
+                    <span className="font-mono text-[11px] text-fg-subtle tabular">
+                      {m.frameLen.toLocaleString("en-US")} B · +{m.at - t0} ms{m.accepted ? "" : " · rejected"}
+                    </span>
+                    {toNode ? <ArrowRight className="size-4 shrink-0 text-crypto" /> : <ArrowLeft className="size-4 shrink-0 text-crypto" />}
+                  </motion.div>
+                ) : (
+                  <div className="flex items-center gap-2 rounded-lg border border-dashed border-line-strong px-2.5 py-1.5 text-xs text-fg-faint">
+                    <span className="grid size-5 place-items-center rounded-full border border-line-strong text-[11px]">{i + 1}</span>
+                    {m ? "…" : "not observed"}
+                  </div>
+                )}
               </div>
               <span />
             </li>
           );
         })}
       </ol>
-      <p className="mt-3 text-xs leading-relaxed text-fg-subtle">
-        {phase === "rekeying"
-          ? "Current keys stay in use until REKEY_COMMIT; then the old epoch is retired (Matrix Ruin v2)."
-          : phase === "handshake"
-            ? "Identities come from the TLS certificates and cannot change inside the exchange."
-            : `Epoch ${d?.session.epoch ?? 0} is active. Each rekey uses fresh LWE and X25519 secrets; the old traffic secret is never an input.`}
-      </p>
-    </div>
-  );
-}
-
-function Layers({ epoch }: { epoch?: number }) {
-  return (
-    <div className="px-6 py-5">
-      <h3 className="text-sm font-semibold tracking-tight">How a message is protected</h3>
-      <div className="mt-4 rounded-xl border border-line-strong p-2.5">
-        <div className="mb-2 flex items-center gap-1.5 px-1 text-2xs text-fg-muted">
-          <Lock className="size-3" /> {PROTECTION_LAYERS[0].name}
-        </div>
-        <div className="rounded-lg border border-crypto/30 bg-crypto/[0.04] p-2.5">
-          <div className="mb-2 px-1 text-2xs text-crypto">
-            {PROTECTION_LAYERS[1].name}
-            {epoch !== undefined ? ` · epoch ${epoch}` : ""}
-          </div>
-          <div className="rounded-md border border-line-strong bg-surface p-2.5">
-            <div className="mb-2 px-1 text-2xs text-fg-muted">{PROTECTION_LAYERS[2].name}</div>
-            <div className="rounded border border-dashed border-line-strong px-2.5 py-2 text-center text-xs text-fg-muted">
-              Heartbeat · event · command
-            </div>
-          </div>
-        </div>
+      <div
+        className={cn(
+          "mt-2 flex items-center gap-2 rounded-lg border-2 px-3 py-2 text-[13px] font-semibold",
+          shown >= 7 && ex.activatedAt ? "border-trusted/50 bg-trusted/5 text-trusted" : "border-dashed border-line-strong text-fg-faint",
+        )}
+      >
+        <Check className="size-4" />
+        {shown >= 7 && ex.activatedAt
+          ? `Epoch ${ex.targetEpoch} active on ${ex.node} · ${clockMs(ex.activatedAt)}`
+          : ex.activatedAt
+            ? `Epoch ${ex.targetEpoch} activation`
+            : `Epoch ${ex.targetEpoch} activation not observed`}
       </div>
-      <dl className="mt-4 space-y-3">
-        {PROTECTION_LAYERS.map((l) => (
-          <div key={l.name}>
-            <dt className="text-xs font-medium text-fg-muted">{l.name}</dt>
-            <dd className="mt-0.5 text-xs leading-relaxed text-fg-subtle">{l.detail}</dd>
-          </div>
-        ))}
-      </dl>
-      <p className="mt-4 border-t border-line pt-3 text-2xs leading-relaxed text-fg-faint">
-        AHPQ2-LAB-2 is an experimental lab profile without independent cryptanalysis. The console shows session
-        metadata only, never keys.
-      </p>
     </div>
   );
 }
 
-export function CryptoMonitor() {
-  const devices = useConsole((s) => s.snapshot?.devices ?? NO_DEVICES);
-  const selectedId = useConsole((s) => s.selectedId);
-  const [pinned, setPinned] = useState<string | null>(null);
-  const busy = devices.find((d) => d.session.phase === "rekeying" || d.session.phase === "handshake");
-  const focus = busy ?? devices.find((d) => d.id === (pinned ?? selectedId)) ?? devices[0];
-  const active = devices.filter((d) => d.session.phase !== "none").length;
+export function CryptoMonitor({ device, detail }: { device: EndpointDevice; detail?: DeviceDetail }) {
+  const exchanges = useConsole((s) => s.exchanges);
+  const replay = useConsole((s) => s.replay);
+  const startReplay = useConsole((s) => s.startReplay);
+  const [picked, setPicked] = useState<string | null>(null);
+
+  const mine = exchanges.order.map((t) => exchanges.byTransaction[t]).filter((e) => e.deviceId === device.id);
+  const replaying = replay ? exchanges.byTransaction[replay.transaction] : undefined;
+  const ex =
+    (replaying?.deviceId === device.id ? replaying : undefined) ??
+    (picked ? exchanges.byTransaction[picked] : undefined) ??
+    latestExchange(exchanges, device.id);
+  const shown = ex && replay?.transaction === ex.transaction ? replay.shown : 7;
+  const c = detail?.connection;
+  const recent = mine.slice(-6).reverse();
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)_400px]">
-      <div className="min-h-0 overflow-y-auto px-6 py-5">
-        <div className="mb-4 flex items-end justify-between">
-          <div>
-            <h2 className="text-base font-semibold tracking-tight">Secure sessions</h2>
-            <p className="mt-1 text-[13px] text-fg-subtle">
-              Every management channel is mutual TLS 1.3 with an AHPQ hybrid session inside it.
+    <>
+      <Section title="Three separate counters" aside={<Source kind="observed" />}>
+        <div className="grid grid-cols-3 gap-2">
+          <Counter label="Lease" value={device.leaseGeneration !== undefined ? `#${device.leaseGeneration}` : <Unknown>none</Unknown>} hint="New mTLS session" />
+          <Counter label="AHPQ epoch" value={num(device.session.epoch)} hint="Full Hybrid Rekey" />
+          <Counter
+            label="Ratchet"
+            value={
+              <span className="text-base">
+                ↑{num(device.session.genAgentToNode)} <span className="text-fg-faint">·</span> ↓{num(device.session.genNodeToAgent)}
+              </span>
+            }
+            hint="Per direction · 5 s"
+          />
+        </div>
+      </Section>
+
+      <Section
+        title={ex ? (ex.op === "init" ? "Handshake · six messages" : `Full Hybrid Rekey · epoch ${ex.baseEpoch} → ${ex.targetEpoch}`) : "Six-message exchange"}
+        aside={
+          ex && (
+            <>
+              <Source kind="observed" />
+              <Button variant="outline" size="sm" onClick={() => startReplay(ex.transaction)}>
+                <Play /> Replay
+              </Button>
+            </>
+          )
+        }
+        className="border-t border-line"
+      >
+        {ex ? (
+          <>
+            <p className="mb-3 text-xs text-fg-subtle">
+              Recorded by {ex.node} at {clockMs(ex.firstAt)} · transaction <Mono>{ex.transaction.slice(0, 12)}…</Mono> ·{" "}
+              {ex.op === "init" ? "new session" : ex.requested ? "requested rekey" : "automatic rekey (60 s)"}
+              {!exchangeComplete(ex) && " · incomplete"}
             </p>
+            <Ladder ex={ex} shown={shown} agent={device.name} />
+          </>
+        ) : (
+          <div className="flex items-start gap-3 rounded-lg border border-dashed border-line-strong px-3 py-3 text-[13px] text-fg-subtle">
+            <ShieldQuestion className="mt-0.5 size-4 shrink-0" />
+            No exchange has been recorded for this device since telemetry was enabled. Start a fresh session or request a rekey.
           </div>
-          <span className="text-xs text-fg-subtle tabular">
-            {active}/{devices.length} active
-          </span>
+        )}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <ActionButton request={{ action: "rekey", device: device.name }} icon={<KeyRound />} variant="default" />
+          <ActionButton request={{ action: "reconnect", device: device.name }} icon={<RefreshCw />} />
         </div>
-        <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line-strong bg-surface">
-          {devices.map((d) => (
-            <SessionRow key={d.id} d={d} focused={focus?.id === d.id} onFocus={() => setPinned(d.id)} />
+        <LastResult target={device.name} />
+      </Section>
+
+      {recent.length > 1 && (
+        <Section title="Recorded exchanges" className="border-t border-line">
+          <ul className="space-y-1">
+            {recent.map((e) => (
+              <li key={e.transaction}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPicked(e.transaction);
+                    startReplay(e.transaction);
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-surface-3",
+                    e.transaction === ex?.transaction && "bg-surface-3 font-semibold",
+                  )}
+                >
+                  <span className="font-mono text-xs text-fg-subtle tabular">{clock(e.firstAt)}</span>
+                  <span>{e.op === "init" ? "Handshake" : `Rekey ${e.baseEpoch} → ${e.targetEpoch}`}</span>
+                  <span className="flex-1" />
+                  <span className="text-xs text-fg-subtle">{e.op === "init" ? "new session" : e.requested ? "requested" : "automatic"}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
+      <Section title="This connection" aside={<Source kind="observed" />} className="border-t border-line">
+        {c ? (
+          <KV
+            items={[
+              ["TLS cipher suite", c.tlsSuite ? <Mono>{c.tlsSuite}</Mono> : <Unknown />],
+              ["TLS key exchange", c.tlsGroup ? <Mono>{c.tlsGroup}</Mono> : <Unknown />],
+              ["AHPQ session id", c.ahpqSession ? <Mono>{c.ahpqSession}…</Mono> : <Unknown />],
+              ["Agent address", c.peerAddr ? <Mono>{c.peerAddr}</Mono> : <Unknown />],
+              ["Session started", clock(c.startedAt)],
+              ["Owner node", c.node],
+            ]}
+          />
+        ) : (
+          <Note>No active lease: this device has no session right now.</Note>
+        )}
+      </Section>
+
+      <Section title="What protects a management message" aside={<Source kind="explained" />} className="border-t border-line">
+        <ol className="space-y-2">
+          {PROTECTION_LAYERS.map((l, i) => (
+            <li key={l.name} className="flex gap-3 text-[13px]">
+              <span className="grid size-5 shrink-0 place-items-center rounded-full bg-surface-3 text-[11px] font-bold">{i + 1}</span>
+              <span>
+                <span className="font-semibold">{l.name}.</span> <span className="text-fg-subtle">{l.detail}</span>
+              </span>
+            </li>
           ))}
-        </ul>
-      </div>
-      <aside className="min-h-0 divide-y divide-line overflow-y-auto border-l border-line">
-        <Exchange d={focus} />
-        <Layers epoch={focus?.session.epoch} />
-      </aside>
-    </div>
+        </ol>
+        <Note className="mt-3">AHPQ is an experimental research protocol and has not been audited. No key material is ever shown here.</Note>
+      </Section>
+    </>
   );
 }

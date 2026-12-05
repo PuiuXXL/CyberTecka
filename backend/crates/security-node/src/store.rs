@@ -71,6 +71,51 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
+/// Observatie de telemetrie (numai metadate publice). Nu face parte din
+/// deciziile de securitate: un esec aici nu trebuie sa opreasca nimic.
+pub async fn telemetry(
+    db: &PgPool,
+    at: Option<DateTime<Utc>>,
+    node: &str,
+    device: Option<Uuid>,
+    connection: Option<Uuid>,
+    kind: &str,
+    detail: Value,
+) {
+    let r = sqlx::query(
+        "INSERT INTO telemetry (at, node, device_id, connection_id, kind, detail) \
+         VALUES (COALESCE($1, now()), $2, $3, $4, $5, $6)",
+    )
+    .bind(at)
+    .bind(node)
+    .bind(device)
+    .bind(connection)
+    .bind(kind)
+    .bind(detail)
+    .execute(db)
+    .await;
+    if let Err(e) = r {
+        tracing::debug!(error = %e, kind, "telemetry not recorded");
+    }
+}
+
+/// Sterge telemetria veche (laborator: se pastreaza cateva ore).
+pub async fn prune_telemetry(db: &PgPool) {
+    let _ = sqlx::query("DELETE FROM telemetry WHERE at < now() - interval '6 hours'")
+        .execute(db)
+        .await;
+}
+
+/// Metadate publice ale conexiunii (suita TLS, grupul, sesiunea AHPQ).
+pub async fn connection_meta(db: &PgPool, connection: Uuid, tls_suite: &str, tls_group: &str) {
+    let _ = sqlx::query("UPDATE connections SET tls_suite = $2, tls_group = $3 WHERE connection_id = $1")
+        .bind(connection)
+        .bind(tls_suite)
+        .bind(tls_group)
+        .execute(db)
+        .await;
+}
+
 /// Intrare in jurnalul de audit.
 pub async fn audit(tx: &mut Tx, actor: &str, device: Option<Uuid>, action: &str, detail: Value) -> Result<()> {
     sqlx::query("INSERT INTO audit_log (actor, device_id, action, detail) VALUES ($1, $2, $3, $4)")
@@ -442,6 +487,16 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
         }
     }
     tx.commit().await?;
+    telemetry(
+        db,
+        None,
+        &f.node,
+        Some(f.device_id),
+        Some(f.connection_id),
+        "security_event",
+        json!({ "event_id": ev.event_id, "occurred_at": occurred_at, "duplicate": !inserted, "event": &ev.event }),
+    )
+    .await;
     Ok(inserted)
 }
 

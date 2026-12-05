@@ -1,83 +1,230 @@
-// Starea UI-ului: ce a trimis adaptorul + selectia si vederea curenta.
+// Starea consolei: ce a trimis adaptorul (stare, flux, detalii) plus
+// selectia si comportamentul prezentarii. Sursa datelor si modul de
+// prezentare sunt dimensiuni independente; pauza si viteza afecteaza numai
+// explicatiile si animatiile, niciodata laboratorul.
 
 import { create } from "zustand";
 import { createAdapter, type AdapterSink, type SystemAdapter } from "@/api";
-import type { ScenarioProgress } from "@/domain/scenarios";
-import type { ConnectionStatus, SystemEvent, SystemSnapshot, Tone } from "@/domain/types";
+import {
+  accessFromTelemetry,
+  auditToItem,
+  emptyExchanges,
+  exchangeToItem,
+  reduceExchanges,
+  telemetryToItem,
+  type ExchangeState,
+} from "@/domain/feed";
+import { momentForExchange, momentForItem, type Moment } from "@/domain/guide";
+import { infer } from "@/domain/infer";
+import type { ActionRequest, ActionResult } from "@/domain/scenarios";
+import {
+  RESOURCE_ID,
+  STORE_ID,
+  type AccessObservation,
+  type ConnectionStatus,
+  type DeviceDetail,
+  type FeedItem,
+  type InspectorTab,
+  type Pulse,
+  type Selection,
+  type SystemSnapshot,
+} from "@/domain/types";
 
-export type View = "overview" | "crypto" | "incidents";
+export type Mode = "guided" | "manual";
+export type Speed = 0.5 | 1 | 2;
 
-export interface Pulse {
-  id: number;
-  from: string;
-  to: string;
-  tone: Tone;
-  delay: number;
-}
-
-export interface AccessFlash {
-  id: number;
-  deviceId: string;
-  granted: boolean;
+/** Redarea explicativa a unei tranzactii observate: cate mesaje sunt dezvaluite (0..6, 7 = epoca activa). */
+export interface Replay {
+  transaction: string;
+  shown: number;
 }
 
 interface ConsoleState {
   adapter: SystemAdapter;
   snapshot: SystemSnapshot | null;
-  events: SystemEvent[];
   connection: ConnectionStatus;
-  scenario: ScenarioProgress | null;
+  feed: FeedItem[];
+  exchanges: ExchangeState;
+  access: Record<string, AccessObservation>;
+  details: Record<string, DeviceDetail>;
+  detailErrors: Record<string, string>;
   pulses: Pulse[];
-  access: AccessFlash[];
-  view: View;
-  selectedId: string | null;
+  selection: Selection;
+  tab: InspectorTab;
+  mode: Mode;
+  paused: boolean;
+  speed: Speed;
+  queue: Moment[];
+  current: Moment | null;
+  replay: Replay | null;
+  busy: Record<string, boolean>;
+  results: ActionResult[];
+  /** Pana cand modul ghidat nu muta selectia sau fila alese de prezentator. */
+  focusPinnedUntil: number;
   connect(): () => void;
-  setView(view: View): void;
-  select(deviceId: string | null): void;
+  select(selection: Selection, tab?: InspectorTab): void;
+  setTab(tab: InspectorTab): void;
+  setMode(mode: Mode): void;
+  setSpeed(speed: Speed): void;
+  togglePause(): void;
+  /** Trece la urmatorul moment din coada (sau inchide momentul curent). */
+  next(): void;
+  startReplay(transaction: string): void;
+  advanceReplay(): void;
+  act(request: ActionRequest): Promise<ActionResult>;
+  refreshDetail(deviceId: string): Promise<void>;
+  pulse(p: Omit<Pulse, "id">): void;
 }
 
-const MAX_EVENTS = 250;
+const MAX_FEED = 400;
+const MAX_QUEUE = 12;
+const FOCUS_PIN_MS = 25_000;
 export const PULSE_MS = 1_300;
-const ACCESS_MS = 3_200;
 let nextId = 1;
 
+/**
+ * Intrarile unui flux sosesc in ordinea inregistrarii. Daca ceasul bazei de
+ * date a fost candva inaintea ceasului consolei, o intrare veche nu trebuie
+ * sa urce deasupra celor de dupa ea: pozitia ei nu depaseste intrarea urmatoare.
+ */
+function inOrder(items: FeedItem[]): FeedItem[] {
+  let ceil = Date.now();
+  const out = [...items];
+  for (let i = out.length - 1; i >= 0; i--) {
+    ceil = Math.min(out[i].at, ceil);
+    out[i] = { ...out[i], rank: ceil - (out.length - 1 - i) * 0.0001 };
+  }
+  return out;
+}
+
+export const actionKey = (r: ActionRequest) => `${r.action}:${"node" in r ? r.node : r.device}`;
+
 export const useConsole = create<ConsoleState>((set, get) => {
+  const addItems = (items: FeedItem[]) => {
+    if (!items.length) return;
+    // Ceasul bazei de date poate fi inaintea ceasului consolei: ordinea nu
+    // lasa o intrare veche sa stea deasupra celor noi.
+    const now = Date.now();
+    set((s) => {
+      const old = new Map(s.feed.map((i) => [i.key, i]));
+      const ranked = items.map((i) => ({ ...i, rank: old.get(i.key)?.rank ?? i.rank ?? Math.min(i.at, now) }));
+      const seen = new Set(items.map((i) => i.key));
+      return {
+        feed: [...ranked, ...s.feed.filter((i) => !seen.has(i.key))].sort((a, b) => (b.rank ?? b.at) - (a.rank ?? a.at)).slice(0, MAX_FEED),
+      };
+    });
+  };
+
+  const enqueue = (moments: Moment[]) => {
+    if (!moments.length || get().mode !== "guided") return;
+    set((s) => {
+      const known = new Set([s.current?.key, ...s.queue.map((m) => m.key)]);
+      const queue = [...s.queue];
+      // Aceeasi explicatie nu se repeta in coada pentru fiecare dispozitiv (de exemplu la failover).
+      for (const m of moments) if (!known.has(m.key) && !queue.some((q) => q.title === m.title)) queue.push(m);
+      return { queue: queue.slice(-MAX_QUEUE) };
+    });
+    if (!get().current && !get().paused) get().next();
+  };
+
+  /** Schimba selectia fara a o "fixa" (folosit de modul ghidat). */
+  const focus = (selection: Selection, tab?: InspectorTab) => {
+    set({ selection, ...(tab ? { tab } : {}) });
+    if (selection?.type === "device") void get().refreshDetail(selection.id);
+  };
+
+  const nodeOf = (deviceId?: string) => get().snapshot?.devices.find((d) => d.id === deviceId)?.nodeId;
+
+  /** Efecte vizuale pentru intrari noi (nu pentru istoric). */
+  const animate = (item: FeedItem) => {
+    const { pulse } = get();
+    const node = item.nodeId ?? nodeOf(item.deviceId);
+    if (item.kind.startsWith("event_") && item.deviceId && node) pulse({ from: item.deviceId, to: node, tone: item.tone });
+    else if ((item.kind === "state_changed" || item.kind === "incident_opened") && node) pulse({ from: node, to: STORE_ID, tone: item.tone });
+    else if (item.kind === "access_decision" && item.deviceId) {
+      pulse({ from: item.deviceId, to: RESOURCE_ID, tone: item.tone, label: item.tone === "trusted" ? "granted" : "denied" });
+      pulse({ from: RESOURCE_ID, to: STORE_ID, tone: "neutral" });
+    } else if (item.kind === "restore_streamed" && item.deviceId && node)
+      pulse({ from: node, to: item.deviceId, tone: "recovering", label: "baseline files" });
+  };
+
+  const detailTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+  const scheduleDetail = (deviceId: string) => {
+    clearTimeout(detailTimers[deviceId]);
+    detailTimers[deviceId] = setTimeout(() => void get().refreshDetail(deviceId), 250);
+  };
+
   const sink = (adapter: SystemAdapter): AdapterSink => {
     // Ignora mesajele unui adaptor oprit intre timp.
     const live = () => get().adapter === adapter;
     return {
-      snapshot: (snapshot) => live() && set({ snapshot }),
-      events: (incoming, replace) =>
-        live() &&
-        set((s) => ({
-          events: incoming
-            .concat(replace ? [] : s.events)
-            .sort((a, b) => b.at - a.at)
-            .slice(0, MAX_EVENTS),
-        })),
-      scenario: (scenario) => live() && set({ scenario }),
       connection: (connection) => live() && set({ connection }),
-      signal: (sig) => {
+      snapshot: (snapshot) => {
         if (!live()) return;
-        if (sig.kind === "pulse") {
-          const created = Array.from({ length: sig.count ?? 1 }, (_, i) => ({
-            id: nextId++,
-            from: sig.from,
-            to: sig.to,
-            tone: sig.tone,
-            delay: i * 220,
-          }));
-          set((s) => ({ pulses: [...s.pulses, ...created] }));
-          const ids = new Set(created.map((p) => p.id));
-          setTimeout(
-            () => set((s) => ({ pulses: s.pulses.filter((p) => !ids.has(p.id)) })),
-            PULSE_MS + created.length * 220 + 100,
-          );
-        } else {
-          const flash = { id: nextId++, deviceId: sig.deviceId, granted: sig.granted };
-          set((s) => ({ access: [...s.access.filter((a) => a.deviceId !== sig.deviceId), flash] }));
-          setTimeout(() => set((s) => ({ access: s.access.filter((a) => a.id !== flash.id) })), ACCESS_MS);
+        const prev = get().snapshot;
+        set({ snapshot });
+        if (!prev) return;
+        const { items, pulses } = infer(prev, snapshot);
+        const made = items.map((i) => ({
+          ...i,
+          key: `i${nextId++}`,
+          at: snapshot.at,
+          provenance: "inferred" as const,
+          source: "console",
+        }));
+        addItems(made);
+        for (const p of pulses) get().pulse(p);
+        enqueue(made.map(momentForItem).filter((m): m is Moment => !!m));
+      },
+      feed: (audit, telemetry, backlog) => {
+        if (!live()) return;
+        const before = get().exchanges;
+        const exchanges = reduceExchanges(before, audit, telemetry);
+        const access = { ...get().access };
+        for (const t of telemetry) {
+          const obs = accessFromTelemetry(t);
+          if (!obs || !t.device_id) continue;
+          // Decizia inregistrata de resursa si proba facuta din consola descriu aceeasi cerere.
+          const prev = access[t.device_id];
+          const same = prev?.httpCode !== undefined && Math.abs(prev.at - obs.at) < 5_000 && prev.granted === obs.granted;
+          access[t.device_id] = { ...obs, httpCode: same ? prev.httpCode : undefined };
         }
+        set({ exchanges, access });
+
+        const items = [
+          ...inOrder(audit.map(auditToItem)),
+          ...inOrder(telemetry.map(telemetryToItem).filter((i): i is FeedItem => !!i)),
+          // O intrare per tranzactie atinsa de acest lot (cheia ei ramane stabila).
+          ...exchanges.order
+            .filter((tx) => exchanges.byTransaction[tx] !== before.byTransaction[tx])
+            .map((tx) => exchangeToItem(exchanges.byTransaction[tx])),
+        ];
+        addItems(items);
+        if (backlog) return;
+        if (audit.length) adapter.refresh();
+
+        const moments: Moment[] = [];
+        for (const tx of exchanges.order) {
+          const ex = exchanges.byTransaction[tx];
+          if (!before.byTransaction[tx] && ex.requested) moments.push(momentForExchange(ex));
+        }
+        for (const item of items) {
+          if (item.kind.startsWith("exchange_")) continue;
+          animate(item);
+          const m = momentForItem(item);
+          if (m) moments.push(m);
+        }
+        enqueue(moments);
+
+        // In modul manual, o tranzactie ceruta pentru dispozitivul selectat se reda imediat.
+        const sel = get().selection;
+        if (get().mode === "manual" && sel?.type === "device")
+          for (const tx of exchanges.order) {
+            const ex = exchanges.byTransaction[tx];
+            if (!before.byTransaction[tx] && ex.requested && ex.deviceId === sel.id) get().startReplay(tx);
+          }
+        const touched = new Set([...audit.map((a) => a.device_id), ...telemetry.filter((t) => t.kind !== "ahpq_control").map((t) => t.device_id)]);
+        for (const id of touched) if (id && (get().details[id] || (sel?.type === "device" && sel.id === id))) scheduleDetail(id);
       },
     };
   };
@@ -85,13 +232,24 @@ export const useConsole = create<ConsoleState>((set, get) => {
   return {
     adapter: createAdapter(),
     snapshot: null,
-    events: [],
     connection: { state: "connecting" },
-    scenario: null,
+    feed: [],
+    exchanges: emptyExchanges(),
+    access: {},
+    details: {},
+    detailErrors: {},
     pulses: [],
-    access: [],
-    view: "overview",
-    selectedId: null,
+    selection: null,
+    tab: "channel",
+    mode: "guided",
+    paused: false,
+    speed: 1,
+    queue: [],
+    current: null,
+    replay: null,
+    busy: {},
+    results: [],
+    focusPinnedUntil: 0,
 
     connect() {
       const adapter = get().adapter;
@@ -99,13 +257,101 @@ export const useConsole = create<ConsoleState>((set, get) => {
       return () => adapter.stop();
     },
 
+    select(selection, tab) {
+      focus(selection, tab);
+      set({ focusPinnedUntil: selection ? Date.now() + FOCUS_PIN_MS : 0 });
+    },
+    setTab: (tab) => set({ tab, focusPinnedUntil: Date.now() + FOCUS_PIN_MS }),
+    setMode: (mode) => set({ mode, queue: [], current: null, paused: false }),
+    setSpeed: (speed) => set({ speed }),
+    togglePause: () => {
+      set((s) => ({ paused: !s.paused }));
+      if (!get().paused && !get().current) get().next();
+    },
 
-    setView: (view) => set({ view }),
-    select: (selectedId) => {
-      set({ selectedId });
-      const { adapter, snapshot } = get();
-      const name = snapshot?.devices.find((d) => d.id === selectedId)?.name;
-      if (name) void adapter.loadCommands?.(name);
+    next() {
+      const [current, ...queue] = get().queue;
+      set({ current: current ?? null, queue });
+      if (!current) return;
+      // Momentul curent muta atentia (selectie, fila), dar nu peste prezentatorul
+      // care tocmai lucreaza in inspector: atunci se schimba doar naratiunea.
+      if (Date.now() >= get().focusPinnedUntil) {
+        if (current.deviceId) focus({ type: "device", id: current.deviceId }, current.tab);
+        else if (current.nodeId) focus({ type: "node", id: current.nodeId });
+      }
+      if (current.transaction) get().startReplay(current.transaction);
+    },
+
+    startReplay: (transaction) => set({ replay: { transaction, shown: 0 } }),
+    advanceReplay() {
+      const { replay, exchanges, pulse } = get();
+      if (!replay) return;
+      const ex = exchanges.byTransaction[replay.transaction];
+      if (!ex || replay.shown >= 7) return;
+      const msg = ex.messages[replay.shown];
+      // Nu se dezvaluie un mesaj care nu a fost (inca) observat.
+      if (replay.shown < 6 && !msg) return;
+      if (replay.shown === 6 && !ex.activatedAt) return;
+      if (msg)
+        pulse({
+          from: msg.direction === "agent_to_node" ? ex.deviceId : ex.node,
+          to: msg.direction === "agent_to_node" ? ex.node : ex.deviceId,
+          tone: "crypto",
+          label: msg.name,
+        });
+      set({ replay: { transaction: replay.transaction, shown: replay.shown + 1 } });
+    },
+
+    async act(request) {
+      const key = actionKey(request);
+      set((s) => ({ busy: { ...s.busy, [key]: true }, focusPinnedUntil: Date.now() + FOCUS_PIN_MS }));
+      const result = await get().adapter.act(request);
+      const device = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
+      // Proba de acces: codul HTTP vazut de consola completeaza decizia inregistrata de resursa.
+      if (request.action === "access" && result.ok && device) {
+        const data = result.data as { code: number; body: { reasons?: string[] } };
+        set((s) => ({
+          access: {
+            ...s.access,
+            [device.id]: { at: Date.parse(result.at), granted: data.code === 200, reasons: data.body?.reasons ?? [], httpCode: data.code },
+          },
+        }));
+      }
+      addItems([
+        {
+          key: `r${nextId++}`,
+          at: Date.parse(result.at),
+          provenance: "action",
+          source: "presenter",
+          deviceId: device?.id,
+          nodeId: "node" in request ? request.node : undefined,
+          kind: `action_${request.action}`,
+          tone: result.ok ? "neutral" : "suspicious",
+          title: `${result.ok ? "Requested" : "Refused"}: ${request.action.replaceAll("_", " ")} · ${result.target}`,
+          detail: result.message,
+        },
+      ]);
+      set((s) => ({ busy: { ...s.busy, [key]: false }, results: [result, ...s.results].slice(0, 8) }));
+      if (device) scheduleDetail(device.id);
+      return result;
+    },
+
+    async refreshDetail(deviceId) {
+      const device = get().snapshot?.devices.find((d) => d.id === deviceId);
+      if (!device) return;
+      const r = await get().adapter.detail(device.name, deviceId);
+      if ("error" in r) set((s) => ({ detailErrors: { ...s.detailErrors, [deviceId]: r.error } }));
+      else
+        set((s) => {
+          const { [deviceId]: _gone, ...detailErrors } = s.detailErrors;
+          return { details: { ...s.details, [deviceId]: r }, detailErrors };
+        });
+    },
+
+    pulse(p) {
+      const made = { ...p, id: nextId++ };
+      set((s) => ({ pulses: [...s.pulses, made] }));
+      setTimeout(() => set((s) => ({ pulses: s.pulses.filter((x) => x.id !== made.id) })), PULSE_MS / Math.min(1, get().speed) + 200);
     },
   };
 });
@@ -113,3 +359,6 @@ export const useConsole = create<ConsoleState>((set, get) => {
 /** Dispozitivul dupa id (selector stabil). */
 export const useDevice = (id: string | null | undefined) =>
   useConsole((s) => (id ? s.snapshot?.devices.find((d) => d.id === id) : undefined));
+
+export const useSelectedDevice = () =>
+  useConsole((s) => (s.selection?.type === "device" ? s.snapshot?.devices.find((d) => d.id === (s.selection as { id: string }).id) : undefined));

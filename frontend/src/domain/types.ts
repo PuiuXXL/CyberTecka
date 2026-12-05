@@ -1,5 +1,6 @@
 // Modelul de date al consolei. Oglindeste ce expune backend-ul
-// (`security_common::admin::DeviceStatus`, tabelele din `migrations/`).
+// (`security_common::admin`, tabelele din `migrations/`). Un camp optional
+// lipsa inseamna "neraportat": UI-ul il afiseaza ca atare, niciodata ca zero.
 
 /** Starea de securitate (coloana `devices.security_state`). */
 export type SecurityState = "pending" | "trusted" | "suspicious" | "quarantined" | "recovering";
@@ -8,14 +9,7 @@ export type SecurityState = "pending" | "trusted" | "suspicious" | "quarantined"
 export type Connectivity = "online" | "reconnecting" | "offline";
 
 /** Paleta semantica: fiecare culoare din UI inseamna ceva. */
-export type Tone =
-  | "neutral"
-  | "trusted"
-  | "suspicious"
-  | "quarantined"
-  | "recovering"
-  | "crypto"
-  | "offline";
+export type Tone = "neutral" | "trusted" | "suspicious" | "quarantined" | "recovering" | "crypto" | "offline";
 
 export interface SecurityNode {
   id: string;
@@ -23,46 +17,21 @@ export interface SecurityNode {
   status: "online" | "offline";
 }
 
-export interface StateStore {
-  id: "postgres";
-  status: "online" | "offline";
-}
-
-/** Faza canalului de management (mTLS 1.3 + sesiune AHPQ in interior). */
-export type SessionPhase = "none" | "mtls" | "handshake" | "active" | "rekeying";
-
-/** Rezumat sigur al sesiunii: fara chei, fara secrete. */
-export interface CryptoSessionSummary {
-  phase: SessionPhase;
-  /** Suita si grupul TLS negociate, cand sunt cunoscute. */
-  cipherSuite?: string;
-  keyExchange?: string;
-  profile: "AHPQ2-LAB-2";
-  epoch: number;
+/**
+ * Canalul de management. Trei contoare distincte, care nu se confunda:
+ * generatia lease-ului (o sesiune noua), epoca AHPQ (un Full Hybrid Rekey)
+ * si generatia ratchet-ului simetric, separata pe directii.
+ */
+export interface SessionSummary {
+  online: boolean;
+  connectionId?: string;
   startedAt?: number;
-  lastRekeyAt?: number;
-  rekeys: number;
-  /** Pasul 1..6 al tranzactiei in curs (handshake sau Full Hybrid Rekey). */
-  step?: number;
-}
-
-export interface Baseline {
-  version: number;
-  root: string;
-  files: number;
-  approvedAt: number;
-}
-
-export interface RestoreJob {
-  commandId: string;
-  baselineVersion: number;
-  status: "running" | "interrupted" | "verified" | "failed";
-  filesTotal: number;
-  filesDone: number;
-  removed: string[];
-  resumed: boolean;
-  startedAt: number;
-  verifiedAt?: number;
+  /** `connections.ahpq_epoch`, raportata de agent in heartbeat. */
+  epoch?: number;
+  /** Ratchet agent -> nod, in epoca curenta (observat de nod). */
+  genAgentToNode?: number;
+  /** Ratchet nod -> agent, in epoca curenta (observat de nod). */
+  genNodeToAgent?: number;
 }
 
 export interface EndpointDevice {
@@ -70,130 +39,184 @@ export interface EndpointDevice {
   name: string;
   enrollment: "active" | "revoked";
   state: SecurityState;
+  stateChangedAt?: number;
   connectivity: Connectivity;
   /** Nodul care detine lease-ul (`device_leases.owner_node`). */
   nodeId?: string;
   /** Generatia lease-ului; creste la fiecare sesiune noua. */
-  generation?: number;
+  leaseGeneration?: number;
   peerAddr?: string;
   lastHeartbeatAt?: number;
   queueDepth?: number;
-  session: CryptoSessionSummary;
-  baseline?: Baseline;
+  session: SessionSummary;
+  baseline?: { version: number; root: string };
   observedRoot?: string;
   openIncidents: number;
-  restore?: RestoreJob;
-  reintegratedAt?: number;
-  stateChangedAt?: number;
-}
-
-export type IncidentKind = "file_integrity" | "usb_unknown" | "url_blocked";
-
-export interface Incident {
-  id: string;
-  deviceId: string;
-  kind: IncidentKind;
-  summary: string;
-  openedAt: number;
-  resolvedAt?: number;
-}
-
-export interface CommandRecord {
-  id: string;
-  deviceId: string;
-  action: string;
-  status: "pending" | "sent" | "acked" | "failed" | "expired";
-  createdAt: number;
-  detail?: string;
-}
-
-export interface AccessDecision {
-  deviceId: string;
-  granted: boolean;
-  reasons: string[];
-  at: number;
-}
-
-export interface ProtectedResourceState {
-  path: string;
-  status: "online" | "offline" | "unknown";
-  last?: AccessDecision;
-}
-
-/** Preluarea lease-ului dupa caderea unui nod (TTL in timpul bazei de date). */
-export interface FailoverState {
-  from: string;
-  to: string;
-  startedAt: number;
-  leaseExpiresAt: number;
-  status: "waiting" | "done";
+  restoreVerifiedAt?: number;
+  /** Procesul agentului raspunde pe socket-ul local? */
+  agentProcess: "running" | "stopped" | "unknown";
 }
 
 export interface SystemSnapshot {
   at: number;
   nodes: SecurityNode[];
   devices: EndpointDevice[];
-  store: StateStore;
-  resource: ProtectedResourceState;
-  incidents: Incident[];
-  commands: CommandRecord[];
-  failover?: FailoverState;
-  /** Ce campuri sunt reale; in modul live unele nu sunt expuse de API. */
-  coverage: { incidents: boolean; commands: boolean; restore: boolean; tls: boolean; access: boolean };
+  database: "online" | "offline" | "unknown";
+  databaseDetail?: string;
 }
 
-export type EventKind =
-  | "lab"
-  | "enrolled"
-  | "baseline_approved"
-  | "heartbeat"
-  | "session_established"
-  | "session_lost"
-  | "rekey_started"
-  | "rekey_completed"
-  | "file_modified"
-  | "usb_unknown"
-  | "usb_allowed"
-  | "url_checked"
-  | "url_blocked"
-  | "incident_opened"
-  | "incident_resolved"
-  | "state_changed"
-  | "quarantined"
-  | "suspicious"
-  | "restore_started"
-  | "restore_interrupted"
-  | "restore_resumed"
-  | "restore_verified"
-  | "reintegrated"
-  | "access_granted"
-  | "access_denied"
-  | "node_down"
-  | "node_up"
-  | "failover"
-  | "queue_drained";
-
-export interface SystemEvent {
-  id: string;
-  at: number;
-  kind: EventKind;
-  tone: Tone;
-  title: string;
-  detail?: string;
-  deviceId?: string;
-  nodeId?: string;
-}
-
-/** Identificatorii elementelor din topologie (pentru animatii). */
+/** Identificatorii elementelor fixe din topologie. */
 export const STORE_ID = "postgres";
 export const RESOURCE_ID = "resource";
 
+// --- Detalii la cerere (`GET /api/live/detail`) ---
+
+export interface ManifestEntry {
+  path: string;
+  size: number;
+  file_hash: string;
+}
+
+export interface FileChange {
+  path: string;
+  change: "added" | "modified" | "removed";
+}
+
+export interface IncidentView {
+  id: string;
+  kind: string;
+  openedAt: number;
+  resolvedAt?: number;
+  resolvedBy?: string;
+  occurredAt: number;
+  /** `EventKind` asa cum l-a trimis agentul. */
+  event: Record<string, unknown>;
+}
+
+export interface RestoreView {
+  commandId: string;
+  status: "pending" | "sent" | "acked" | "failed" | "expired";
+  detail?: string;
+  version: number;
+  fileCount: number;
+  totalSize: number;
+  createdAt: number;
+  sentAt?: number;
+  completedAt?: number;
+  removed: string[];
+}
+
+export interface DeviceDetail {
+  deviceId: string;
+  fetchedAt: number;
+  connection?: {
+    connectionId: string;
+    node: string;
+    generation: number;
+    startedAt: number;
+    peerAddr?: string;
+    epoch: number;
+    ahpqSession?: string;
+    tlsSuite?: string;
+    tlsGroup?: string;
+    genAgentToNode?: number;
+    genNodeToAgent?: number;
+  };
+  baseline?: {
+    version: number;
+    root: string;
+    approvedAt: number;
+    approvedBy: string;
+    totalSize: number;
+    entries: ManifestEntry[];
+  };
+  /** Manifestul ultimei scanari reusite a agentului; lipsa = agentul nu a raspuns. */
+  observed?: { root?: string; entries: ManifestEntry[] };
+  incidents: IncidentView[];
+  restore?: RestoreView;
+  /** Preconditiile de reintegrare neindeplinite; lipsa = dispozitivul nu este blocat. */
+  reintegrationBlockers?: string[];
+}
+
+// --- Fluxul de evenimente ---
+
+/**
+ * De unde stim: `observed` = inregistrat de un proces al laboratorului
+ * (audit sau telemetrie); `inferred` = dedus de consola din doua citiri de
+ * stare; `action` = cererea prezentatorului si raspunsul primit.
+ */
+export type Provenance = "observed" | "inferred" | "action";
+
+export interface FeedItem {
+  key: string;
+  at: number;
+  /** Pozitia in cronologie: `at`, dar niciodata in viitorul ceasului consolei. */
+  rank?: number;
+  provenance: Provenance;
+  /** Procesul sau actorul care a inregistrat intrarea. */
+  source: string;
+  deviceId?: string;
+  nodeId?: string;
+  kind: string;
+  tone: Tone;
+  title: string;
+  detail?: string;
+  /** Activitate periodica (rekey automat): grupata, nu fura atentia. */
+  background?: boolean;
+  /** Identificator de corelare (tranzactie AHPQ, comanda, incident). */
+  correlation?: string;
+}
+
+export interface ExchangeMessage {
+  step: number;
+  name: string;
+  direction: "agent_to_node" | "node_to_agent";
+  at: number;
+  frameLen: number;
+  accepted: boolean;
+}
+
+/** O tranzactie AHPQ in sase mesaje, asa cum a observat-o nodul (Bob). */
+export interface Exchange {
+  transaction: string;
+  deviceId: string;
+  node: string;
+  connectionId?: string;
+  session: string;
+  op: "init" | "rekey";
+  baseEpoch: number;
+  targetEpoch: number;
+  /** Indexat dupa `step - 1`; `undefined` = neobservat. */
+  messages: (ExchangeMessage | undefined)[];
+  /** Momentul `EpochActivated` observat de nod pentru epoca tinta. */
+  activatedAt?: number;
+  /** A fost ceruta explicit (comanda `rekey` sau sesiune noua)? */
+  requested: boolean;
+  firstAt: number;
+}
+
+export interface AccessObservation {
+  at: number;
+  granted: boolean;
+  reasons: string[];
+  /** Codul HTTP, cand proba a fost facuta din consola. */
+  httpCode?: number;
+}
+
 /** Efecte vizuale trecatoare: nu modifica starea. */
-export type Signal =
-  | { kind: "pulse"; from: string; to: string; tone: Tone; count?: number }
-  | { kind: "access"; deviceId: string; granted: boolean };
+export interface Pulse {
+  id: number;
+  from: string;
+  to: string;
+  tone: Tone;
+  label?: string;
+}
 
 export type ConnectionStatus =
   | { state: "connecting" }
-  | { state: "ok"; detail: string }
+  | { state: "ok"; detail: string; stream: "live" | "reconnecting" }
   | { state: "error"; detail: string };
+
+export type Selection = { type: "device" | "node"; id: string } | { type: "store" | "resource" } | null;
+
+export type InspectorTab = "channel" | "integrity" | "response" | "actions";

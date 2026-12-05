@@ -4,14 +4,16 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md text-[13px] font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-40 [&_svg]:size-[15px] [&_svg]:shrink-0",
+  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md text-[13px] font-semibold transition-colors duration-150 disabled:pointer-events-none disabled:opacity-40 [&_svg]:size-[15px] [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        default: "bg-fg text-canvas hover:bg-white",
-        secondary: "border border-line-strong bg-surface-2 text-fg hover:bg-surface-3",
-        ghost: "text-fg-muted hover:bg-white/[0.05] hover:text-fg",
-        outline: "border border-line-strong text-fg-muted hover:border-white/20 hover:text-fg",
+        default: "bg-fg text-white hover:bg-fg-muted",
+        secondary: "border border-line-strong bg-surface text-fg hover:bg-surface-3",
+        ghost: "text-fg-muted hover:bg-fg/[0.06] hover:text-fg",
+        outline: "border border-line-strong text-fg-muted hover:border-fg/40 hover:text-fg",
+        danger: "border border-quarantined/50 bg-quarantined/5 text-quarantined hover:bg-quarantined/10",
+        go: "bg-trusted text-white hover:bg-trusted/90",
       },
       size: {
         default: "h-8 px-3",

@@ -1,101 +1,57 @@
-// Postura flotei dintr-o privire: cate endpoint-uri in fiecare stare, care
-// anume, si sanatatea infrastructurii. Tine loc si de panoul de recuperare.
+// Postura flotei dintr-o privire: cate endpoint-uri in fiecare stare si care.
 
-import { AnimatePresence, motion } from "motion/react";
 import { Dot } from "@/components/status";
 import { TONE } from "@/components/tone";
 import { STATE_META } from "@/domain/policy";
-import type { EndpointDevice, SecurityState } from "@/domain/types";
+import type { SecurityState } from "@/domain/types";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
 
-const ORDER: SecurityState[] = ["trusted", "suspicious", "quarantined", "recovering"];
-const RECENT_MS = 90_000;
-
-function Chip({ d, onClick }: { d: EndpointDevice; onClick: () => void }) {
-  return (
-    <motion.button
-      layout
-      initial={{ opacity: 0, scale: 0.9 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.9 }}
-      transition={{ duration: 0.25 }}
-      type="button"
-      onClick={onClick}
-      className="rounded-md border border-line bg-white/[0.03] px-1.5 py-0.5 font-mono text-2xs text-fg-muted hover:border-line-strong hover:text-fg"
-    >
-      {d.name}
-    </motion.button>
-  );
-}
-
-function Metric({ label, value, tone }: { label: string; value: string; tone?: "warn" }) {
-  return (
-    <div className="flex flex-col items-end leading-tight">
-      <span className={cn("text-sm font-semibold tabular", tone === "warn" ? "text-suspicious" : "text-fg")}>{value}</span>
-      <span className="text-2xs text-fg-subtle">{label}</span>
-    </div>
-  );
-}
+const ORDER: SecurityState[] = ["trusted", "suspicious", "quarantined", "recovering", "pending"];
 
 export function PostureStrip() {
   const snapshot = useConsole((s) => s.snapshot);
   const select = useConsole((s) => s.select);
-  if (!snapshot) return <div className="h-[68px] border-b border-line" />;
+  if (!snapshot) return <div className="h-12 shrink-0 border-b border-line" />;
   const { devices, nodes } = snapshot;
-  const now = snapshot.at;
-  const reintegrated = devices.filter((d) => d.state === "trusted" && d.reintegratedAt && now - d.reintegratedAt < RECENT_MS);
-  const sessions = devices.filter((d) => d.session.phase !== "none").length;
-  const openIncidents = devices.reduce((n, d) => n + d.openIncidents, 0);
+  const sessions = devices.filter((d) => d.session.online).length;
+  const incidents = devices.reduce((n, d) => n + d.openIncidents, 0);
   const nodesUp = nodes.filter((n) => n.status === "online").length;
-
+  const stat = (label: string, value: string, warn = false) => (
+    <span className="text-[13px] text-fg-subtle">
+      {label} <b className={cn("tabular", warn ? "text-suspicious" : "text-fg")}>{value}</b>
+    </span>
+  );
   return (
-    <div className="flex h-[68px] shrink-0 items-center gap-6 border-b border-line px-6">
-      <div className="flex min-w-0 flex-1 items-center">
-        {ORDER.map((state, i) => {
-          const list = devices.filter((d) => d.state === state);
-          const meta = STATE_META[state];
-          const empty = list.length === 0;
-          return (
-            <div key={state} className={cn("flex min-w-0 items-center gap-3 pr-6", i > 0 && "border-l border-line pl-6")}>
-              <div className="flex items-baseline gap-2">
-                <span className={cn("text-xl font-semibold tabular transition-colors", empty ? "text-fg-faint" : TONE[meta.tone].text)}>
-                  {list.length}
-                </span>
-                <span className={cn("flex items-center gap-1.5 text-xs", empty ? "text-fg-faint" : "text-fg-muted")}>
-                  {!empty && <Dot tone={meta.tone} />}
-                  {meta.label}
-                </span>
-              </div>
-              <div className="flex gap-1">
-                <AnimatePresence mode="popLayout">
-                  {list.map((d) => (
-                    <Chip key={d.id} d={d} onClick={() => select(d.id)} />
-                  ))}
-                </AnimatePresence>
-              </div>
-            </div>
-          );
-        })}
-        <AnimatePresence>
-          {reintegrated.length > 0 && (
-            <motion.div
-              initial={{ opacity: 0, x: -6 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0 }}
-              className="flex items-center gap-2 border-l border-line pl-6 text-xs text-trusted"
-            >
-              <Dot tone="trusted" pulse />
-              Reintegrated {reintegrated.map((d) => d.name).join(", ")}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </div>
-      <div className="flex shrink-0 items-center gap-6">
-        <Metric label="Open incidents" value={String(openIncidents)} tone={openIncidents ? "warn" : undefined} />
-        <Metric label="Secure sessions" value={`${sessions}/${devices.length}`} />
-        <Metric label="Security Nodes" value={`${nodesUp}/${nodes.length}`} tone={nodesUp < nodes.length ? "warn" : undefined} />
-      </div>
+    <div className="flex h-12 shrink-0 items-center gap-5 border-b border-line bg-surface px-6">
+      {ORDER.map((state) => {
+        const list = devices.filter((d) => d.state === state);
+        if (state === "pending" && list.length === 0) return null;
+        const meta = STATE_META[state];
+        return (
+          <div key={state} className={cn("flex items-center gap-2", list.length === 0 && "opacity-45")}>
+            <span className={cn("text-xl font-bold tabular", list.length ? TONE[meta.tone].text : "text-fg-faint")}>{list.length}</span>
+            <span className="flex items-center gap-1.5 text-[13px] font-semibold text-fg-muted">
+              {list.length > 0 && <Dot tone={meta.tone} />}
+              {meta.label}
+            </span>
+            {list.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => select({ type: "device", id: d.id })}
+                className={cn("rounded-md border px-1.5 py-0.5 font-mono text-xs font-bold", TONE[meta.tone].border, TONE[meta.tone].text, "hover:bg-surface-3")}
+              >
+                {d.name}
+              </button>
+            ))}
+          </div>
+        );
+      })}
+      <span className="flex-1" />
+      {stat("open incidents", String(incidents), incidents > 0)}
+      {stat("sessions", `${sessions}/${devices.length}`, sessions < devices.length)}
+      {stat("nodes", `${nodesUp}/${nodes.length}`, nodesUp < nodes.length)}
     </div>
   );
 }

@@ -7,7 +7,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ahpq_transport::{NodeHandle, TransportError};
+use ahpq_transport::{NodeHandle, TransportError, WireEvent};
+use chrono::{DateTime, Utc};
 use rustls::pki_types::CertificateDer;
 use security_common::identity::{self, CertRole};
 use security_common::limits::{LEASE_RENEW, LEASE_TTL, MAX_CHUNK, OFFLINE_AFTER, REQUEST_TIMEOUT};
@@ -102,9 +103,150 @@ impl Conn {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Numele exact al mesajului de control (README §8): pasul 1 este `INIT` la
+/// initializare si `REKEY_INIT` la Full Hybrid Rekey.
+#[must_use]
+pub fn control_name(op: ahpq::Op, step: ahpq::Step) -> &'static str {
+    use ahpq::{Op, Step};
+    match (step, op) {
+        (Step::Init, Op::Init) => "INIT",
+        (Step::Init, Op::Rekey) => "REKEY_INIT",
+        (Step::Response, _) => "RESPONSE",
+        (Step::KeyConfirmA, _) => "KEY_CONFIRM_A",
+        (Step::KeyConfirmB, _) => "KEY_CONFIRM_B",
+        (Step::Commit, _) => "REKEY_COMMIT",
+        (Step::CommitAck, _) => "COMMIT_ACK",
+    }
+}
+
+/// Scrie in PostgreSQL ce a observat driverul AHPQ al acestui nod (Bob).
+/// Asteapta intai rezultatul stabilirii sesiunii, ca observatiile handshake-ului
+/// initial sa poata fi corelate cu conexiunea. Numai metadate publice.
+async fn record_wire(
+    state: Arc<NodeState>,
+    device_id: Uuid,
+    mut tap: tokio::sync::mpsc::Receiver<WireEvent>,
+    established: tokio::sync::oneshot::Receiver<Uuid>,
+) {
+    let connection = established.await.ok();
+    let db = &state.db;
+    let mut session_known = false;
+    while let Some(ev) = tap.recv().await {
+        match ev {
+            WireEvent::Control {
+                at,
+                sent,
+                accepted,
+                op,
+                step,
+                base_epoch,
+                target_epoch,
+                session_id,
+                transaction_id,
+                frame_len,
+            } => {
+                let session = hex(&session_id[..8]);
+                if !session_known && let Some(c) = connection {
+                    session_known = true;
+                    let _ = sqlx::query("UPDATE connections SET ahpq_session = $2 WHERE connection_id = $1")
+                        .bind(c)
+                        .bind(&session)
+                        .execute(db)
+                        .await;
+                }
+                store::telemetry(
+                    db,
+                    Some(DateTime::<Utc>::from(at)),
+                    &state.name,
+                    Some(device_id),
+                    connection,
+                    "ahpq_control",
+                    json!({
+                        "op": if op == ahpq::Op::Init { "init" } else { "rekey" },
+                        "step": step.byte(),
+                        "name": control_name(op, step),
+                        // Nodul este Bob: ce trimite el merge spre agent.
+                        "direction": if sent { "node_to_agent" } else { "agent_to_node" },
+                        "accepted": accepted,
+                        "base_epoch": base_epoch,
+                        "target_epoch": target_epoch,
+                        "session": session,
+                        "transaction": hex(&transaction_id),
+                        "frame_len": frame_len,
+                    }),
+                )
+                .await;
+            }
+            WireEvent::EpochActivated { at, epoch } => {
+                if let Some(c) = connection {
+                    // O epoca noua porneste cu generatia 0 in ambele directii.
+                    let _ = sqlx::query(
+                        "UPDATE connections SET gen_agent_to_node = 0, gen_node_to_agent = 0 WHERE connection_id = $1",
+                    )
+                    .bind(c)
+                    .execute(db)
+                    .await;
+                }
+                store::telemetry(
+                    db,
+                    Some(DateTime::<Utc>::from(at)),
+                    &state.name,
+                    Some(device_id),
+                    connection,
+                    "ahpq_epoch",
+                    json!({ "epoch": epoch }),
+                )
+                .await;
+            }
+            WireEvent::TxGeneration { generation } => {
+                if let Some(c) = connection {
+                    let _ = sqlx::query("UPDATE connections SET gen_node_to_agent = $2 WHERE connection_id = $1")
+                        .bind(c)
+                        .bind(i64::from(generation))
+                        .execute(db)
+                        .await;
+                }
+            }
+            WireEvent::RxGeneration { generation } => {
+                if let Some(c) = connection {
+                    let _ = sqlx::query("UPDATE connections SET gen_agent_to_node = $2 WHERE connection_id = $1")
+                        .bind(c)
+                        .bind(i64::from(generation))
+                        .execute(db)
+                        .await;
+                }
+            }
+            WireEvent::RecordRejected { total } => {
+                store::telemetry(
+                    db,
+                    None,
+                    &state.name,
+                    Some(device_id),
+                    connection,
+                    "ahpq_record_rejected",
+                    json!({ "total": total }),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// Ruleaza o conexiune pana la inchidere.
-pub async fn run(state: Arc<NodeState>, node: NodeHandle, auth: DeviceAuth) {
+pub async fn run(state: Arc<NodeState>, mut node: NodeHandle, auth: DeviceAuth) {
     let device_id = auth.device_id;
+    let (established_tx, established_rx) = tokio::sync::oneshot::channel();
+    if let Some(tap) = node.take_tap() {
+        tokio::spawn(record_wire(Arc::clone(&state), device_id, tap, established_rx));
+    }
+    let tls = (
+        node.tls_info().cipher_suite.clone(),
+        node.tls_info().key_exchange_group.clone(),
+    );
     let mut conn = Conn {
         state: Arc::clone(&state),
         node,
@@ -119,6 +261,9 @@ pub async fn run(state: Arc<NodeState>, node: NodeHandle, auth: DeviceAuth) {
             return;
         }
     };
+    let _ = established_tx.send(fence.connection_id);
+    store::connection_meta(&state.db, fence.connection_id, &tls.0, &tls.1).await;
+    store::prune_telemetry(&state.db).await;
     let kick = state.registry.register(device_id, fence.connection_id);
     tracing::info!(device = %device_id, generation = fence.generation, "session active");
     let reason = match serve(&mut conn, &fence, &kick).await {
@@ -262,7 +407,10 @@ async fn dispatch_commands(conn: &mut Conn, fence: &Fence) -> Result<()> {
 }
 
 async fn stream_restore(conn: &mut Conn, command_id: Uuid, snapshot_id: Uuid) -> Result<()> {
+    let (mut files, mut total) = (0u32, 0u64);
     for entry in store::snapshot_entries(&conn.state.db, snapshot_id).await? {
+        files += 1;
+        total += entry.size;
         let content = store::blob(&conn.state.db, &entry.file_hash).await?;
         let mut offset = 0usize;
         loop {
@@ -282,5 +430,15 @@ async fn stream_restore(conn: &mut Conn, command_id: Uuid, snapshot_id: Uuid) ->
             }
         }
     }
+    store::telemetry(
+        &conn.state.db,
+        None,
+        &conn.state.name,
+        Some(conn.device_id),
+        None,
+        "restore_streamed",
+        json!({ "command_id": command_id, "snapshot_id": snapshot_id, "files": files, "bytes": total }),
+    )
+    .await;
     Ok(())
 }

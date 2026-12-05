@@ -1,6 +1,6 @@
 # backend — Enterprise Security Overlay (MVP)
 
-Strat de securitate peste infrastructura existentă: agenți Rust permanenți, două Security Nodes, identitate stabilă, comunicații reale mTLS + AHPQ, integritatea fișierelor cu arbore Merkle, backup și restore verificat, plus controlul accesului la un serviciu demonstrativ. Nu există frontend.
+Strat de securitate peste infrastructura existentă: agenți Rust permanenți, două Security Nodes, identitate stabilă, comunicații reale mTLS + AHPQ, integritatea fișierelor cu arbore Merkle, backup și restore verificat, plus controlul accesului la un serviciu demonstrativ. Consola de prezentare este în [`../frontend`](../frontend/README.md).
 
 - Specificația implementată: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md)
 - Starea reală, comenzile rulate, probele și limitele: [`REPORT.md`](REPORT.md)
@@ -27,7 +27,7 @@ backend/
 │   └── demo-resource/         resursa protejată /protected (mTLS, decizie din DB la fiecare cerere)
 ├── migrations/                schema PostgreSQL (sqlx)
 ├── config/demo/               configurații demo fără secrete, fixture-ul curat, blocklist-ul URL
-├── scripts/                   check-prereqs, demo-up, demo-down, test-mvp (+ lib.sh comun)
+├── scripts/                   check-prereqs, demo-up, demo-down, test-mvp, lab-proc (+ lib.sh comun)
 └── docs/MVP-BACKEND.md
 ```
 
@@ -78,6 +78,15 @@ securityctl demo address-change --agent a3 --source-ip 127.0.0.2       # agent c
 ```
 
 Configurația unui agent poate avea `"source_ip"` (adresa sursă locală, opțional). Variabila `AHPQ_FAULT_INJECT=restore-after-first-file` oprește brusc agentul după primul fișier restaurat; e folosită doar de harness ca să simuleze o cădere.
+
+## Telemetrie și interfața pentru consolă
+
+Consola nu deduce operațiile din diferențe de stare: nodurile înregistrează ce au observat, iar consola citește.
+
+- **Telemetrie (migrația `0003_telemetry.sql`).** Driverul `ahpq-transport` are un „tap” numai-citire (`NodeHandle::take_tap`): pentru fiecare mesaj de control raportează antetul public (operație, pas, epoci, identificatorii sesiunii și tranzacției, `frame_len`, direcția), plus activarea epocii și avansul ratchet-ului. Trimiterea nu blochează sesiunea; dacă nimeni nu citește, observația se pierde. Nodul le scrie în tabelul `telemetry`, corelate cu conexiunea. Nu se înregistrează niciodată corpul mesajelor, MAC-uri, chei sau secrete de trafic. Matematica, formatul pe fir și semantica AHPQ sunt neschimbate.
+- **Operații administrative noi** (același socket Unix 0600): `feed` (jurnalul de audit și telemetria, cu cursoare) și `detail` (conexiune, baseline cu manifest, incidente cu evenimentul sursă, ultima restaurare, precondițiile de reintegrare neîndeplinite). `detail` nu scrie nimic. Socket-ul agentului are în plus `manifest` (ultima scanare reușită).
+- **Etape individuale pentru consolă.** `securityctl lab tamper|add-file|access --agent aN` și `securityctl lab stop-node --node X` fac o singură acțiune și răspund JSON; refolosesc logica scenariilor `demo`. `scripts/lab-proc.sh start-node|restart-agent|start-agent` pornește procese numai pentru nodurile și agenții cunoscuți.
+- **Generații distincte.** `connections.gen_agent_to_node` și `gen_node_to_agent` (ratchet simetric, pe direcții) sunt separate de generația lease-ului și de epoca AHPQ.
 
 ## Decizii de securitate, pe scurt
 

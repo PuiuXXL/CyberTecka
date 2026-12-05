@@ -1,23 +1,22 @@
-// Legenda culorilor, discreta, in coltul canvas-ului.
+// Legenda: tipuri de noduri si sensul culorilor, discret, in coltul canvas-ului.
 
 import { TONE } from "@/components/tone";
 import type { Tone } from "@/domain/types";
 
 const ITEMS: { tone: Tone; label: string }[] = [
-  { tone: "crypto", label: "Secure channel" },
-  { tone: "neutral", label: "Heartbeat" },
+  { tone: "crypto", label: "mTLS + AHPQ channel" },
   { tone: "suspicious", label: "Alert" },
   { tone: "quarantined", label: "Containment" },
   { tone: "recovering", label: "Restore" },
-  { tone: "trusted", label: "Reintegration" },
+  { tone: "trusted", label: "Trusted / granted" },
 ];
 
 export function Legend() {
   return (
-    <div className="pointer-events-none absolute top-3 right-4 flex items-center gap-3.5 text-2xs text-fg-subtle">
+    <div className="pointer-events-none absolute top-3 left-5 flex items-center gap-4 text-xs font-medium text-fg-subtle">
       {ITEMS.map((i) => (
         <span key={i.label} className="flex items-center gap-1.5">
-          <span className="size-1.5 rounded-full" style={{ background: TONE[i.tone].hex }} />
+          <span className="size-2.5 rounded-full" style={{ background: TONE[i.tone].hex }} />
           {i.label}
         </span>
       ))}

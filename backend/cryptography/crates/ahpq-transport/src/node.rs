@@ -9,12 +9,14 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use ahpq::Role;
-use ahpq::frame::Frame;
+use ahpq::frame::{Frame, FrameClass};
+use ahpq::handshake::control;
+use ahpq::params::HASH_LEN;
 use ahpq::params::{FRAME_PREFIX_LEN, GCM_TAG_LEN, MAX_APP_PAYLOAD, MAX_PLAINTEXT, RECORD_HEADER_LEN};
 use ahpq::protocol::{CloseReason, PreparedInit, Session, SessionConfig, SessionEvent};
+use ahpq::{Op, Role, Step};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,16 +50,135 @@ enum Event {
     Timer,
 }
 
+/// Capacitatea cozii de observatii (telemetrie numai-citire).
+pub const TAP_QUEUE: usize = 256;
+
+/// Ce a observat driverul pe fir. Numai metadate publice din antetul de
+/// control (deja vizibile oricarui capat al canalului mTLS): niciodata corpul
+/// mesajului, MAC-ul, chei sau secrete de trafic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireEvent {
+    /// Un mesaj de control al tranzactiei in sase pasi.
+    Control {
+        /// Momentul observarii (ceasul local al procesului).
+        at: SystemTime,
+        /// `true` daca acest capat l-a trimis; `false` daca l-a primit.
+        sent: bool,
+        /// Pentru mesajele primite: acceptat de masina de stari. Cele trimise sunt mereu `true`.
+        accepted: bool,
+        /// `Init` sau `Rekey`.
+        op: Op,
+        /// Pasul 1..6.
+        step: Step,
+        /// Epoca de baza.
+        base_epoch: u64,
+        /// Epoca tinta.
+        target_epoch: u64,
+        /// Identificatorul public al sesiunii AHPQ.
+        session_id: [u8; ahpq::params::SESSION_ID_LEN],
+        /// Identificatorul public al tranzactiei.
+        transaction_id: [u8; ahpq::params::TRANSACTION_ID_LEN],
+        /// `frame_len` de pe fir.
+        frame_len: u32,
+    },
+    /// O epoca a fost confirmata si promovata.
+    EpochActivated {
+        /// Momentul observarii.
+        at: SystemTime,
+        /// Epoca noua.
+        epoch: u64,
+    },
+    /// Ratchet simetric: generatia de transmisie a acestui capat a avansat.
+    TxGeneration {
+        /// Generatia noua.
+        generation: u32,
+    },
+    /// Ratchet simetric: generatia de receptie a acestui capat a avansat.
+    RxGeneration {
+        /// Generatia noua.
+        generation: u32,
+    },
+    /// Un record bine format a fost respins.
+    RecordRejected {
+        /// Total pe conexiune.
+        total: u32,
+    },
+}
+
+/// Trimiterea observatiilor nu blocheaza si nu poate opri sesiunea: daca
+/// nimeni nu citeste sau coada e plina, observatia se pierde.
+#[derive(Clone)]
+struct Tap(mpsc::Sender<WireEvent>);
+
+impl Tap {
+    fn emit(&self, ev: WireEvent) {
+        let _ = self.0.try_send(ev);
+    }
+
+    /// Antetul public al unui payload de control `E || auth_tag`.
+    fn control(&self, payload: &[u8], frame_len: u32, sent: bool, accepted: bool) {
+        let Some(e_len) = payload.len().checked_sub(HASH_LEN) else {
+            return;
+        };
+        if let Ok(env) = control::parse_envelope(&payload[..e_len]) {
+            self.emit(WireEvent::Control {
+                at: SystemTime::now(),
+                sent,
+                accepted,
+                op: env.header.op,
+                step: env.step,
+                base_epoch: env.header.base_epoch,
+                target_epoch: env.header.target_epoch,
+                session_id: env.header.session_id,
+                transaction_id: env.header.transaction_id,
+                frame_len,
+            });
+        }
+    }
+
+    /// Un frame serializat de sesiune: `BE32(frame_len) || class || payload`.
+    fn outbound(&self, bytes: &[u8]) {
+        if bytes.len() > FRAME_PREFIX_LEN && bytes[FRAME_PREFIX_LEN] == FrameClass::Control.byte() {
+            let frame_len = (bytes.len() - FRAME_PREFIX_LEN) as u32;
+            self.control(&bytes[FRAME_PREFIX_LEN + 1..], frame_len, true, true);
+        }
+    }
+
+    fn session(&self, ev: &SessionEvent) {
+        match ev {
+            SessionEvent::EpochActivated { epoch } => self.emit(WireEvent::EpochActivated {
+                at: SystemTime::now(),
+                epoch: *epoch,
+            }),
+            SessionEvent::TxGenerationAdvanced { generation } => self.emit(WireEvent::TxGeneration {
+                generation: *generation,
+            }),
+            SessionEvent::RxGenerationAdvanced { generation } => self.emit(WireEvent::RxGeneration {
+                generation: *generation,
+            }),
+            SessionEvent::RecordRejected { total } => self.emit(WireEvent::RecordRejected { total: *total }),
+            SessionEvent::Application(_) | SessionEvent::Closed(_) => {}
+        }
+    }
+}
+
 /// Manerul aplicatiei catre un nod care ruleaza.
 pub struct NodeHandle {
     app_tx: mpsc::Sender<Vec<u8>>,
     cmd_tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<SessionEvent>,
+    tap: Option<mpsc::Receiver<WireEvent>>,
     task: JoinHandle<CloseReason>,
     tls: TlsInfo,
 }
 
 impl NodeHandle {
+    /// Preia fluxul de observatii numai-citire (o singura data). Driverul nu
+    /// asteapta niciodata dupa cititor.
+    pub fn take_tap(&mut self) -> Option<mpsc::Receiver<WireEvent>> {
+        self.tap.take()
+    }
+
     /// Informatii publice despre TLS si identitati.
     #[must_use]
     pub fn tls_info(&self) -> &TlsInfo {
@@ -112,11 +233,13 @@ where
     let (app_tx, app_rx) = mpsc::channel(APP_QUEUE);
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let (ev_tx, events) = mpsc::channel(EVENT_QUEUE);
-    let task = tokio::spawn(drive(stream, session, app_rx, cmd_rx, ev_tx));
+    let (tap_tx, tap_rx) = mpsc::channel(TAP_QUEUE);
+    let task = tokio::spawn(drive(stream, session, app_rx, cmd_rx, ev_tx, Tap(tap_tx)));
     NodeHandle {
         app_tx,
         cmd_tx,
         events,
+        tap: Some(tap_rx),
         task,
         tls,
     }
@@ -271,6 +394,7 @@ async fn drive<S>(
     mut app_rx: mpsc::Receiver<Vec<u8>>,
     mut cmd_rx: mpsc::Receiver<Command>,
     ev_tx: mpsc::Sender<SessionEvent>,
+    tap: Tap,
 ) -> CloseReason
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -294,12 +418,14 @@ where
 
     loop {
         while let Some(bytes) = session.poll_transmit() {
+            tap.outbound(&bytes);
             if let Err(e) = writer.try_push(bytes) {
                 session.abort(e.into());
                 break;
             }
         }
         while let Some(ev) = session.poll_event() {
+            tap.session(&ev);
             let _ = ev_tx.send(ev).await;
         }
         if session.is_closed() {
@@ -332,7 +458,10 @@ where
         };
         match event {
             Event::Frame(Some(Ok(Some(frame)))) => {
-                let _ = session.handle_frame(&frame);
+                let accepted = session.handle_frame(&frame).is_ok();
+                if frame.class() == FrameClass::Control {
+                    tap.control(frame.payload(), frame.frame_len(), false, accepted);
+                }
             }
             Event::Frame(Some(Ok(None))) => session.abort(ahpq::Error::Transport("peer closed the transport".into())),
             Event::Frame(Some(Err(e))) => session.abort(e.into()),

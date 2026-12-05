@@ -40,6 +40,19 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 let event_id = agent.raise(event).await?;
                 Ok(AgentResponse::Usb { verdict, event_id })
             }
+            AgentRequest::Manifest => {
+                let entries = agent
+                    .store
+                    .last_manifest()
+                    .await?
+                    .and_then(|j| serde_json::from_str::<security_common::merkle::Manifest>(&j).ok())
+                    .map(|m| m.entries().to_vec())
+                    .unwrap_or_default();
+                Ok(AgentResponse::Manifest {
+                    root: agent.root(),
+                    entries,
+                })
+            }
             AgentRequest::Status => {
                 let (queue_depth, dropped_events) = agent.store.depth().await?;
                 let link = agent.link_status();

@@ -14,6 +14,8 @@
 //!   demo usb --agent a2 --fixture unknown|allowed
 //!   demo url-check --agent a3 --url URL
 //!   demo failover --stop-node node-a
+//!   lab tamper|add-file|access --agent a1      (o singura etapa, raspuns JSON)
+//!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
 //! ```
 
 mod client;
@@ -158,6 +160,39 @@ async fn run(args: Args) -> Result<()> {
         ("demo", "usb") => demo::usb(&lab, &args.req("--agent")?, &args.req("--fixture")?).await,
         ("demo", "url-check") => demo::url_check(&lab, &args.req("--agent")?, &args.req("--url")?).await,
         ("demo", "failover") => demo::failover(&lab, &args.req("--stop-node")?).await,
+        // Etape individuale pentru consola: o singura actiune, fara asteptari,
+        // cu raspuns JSON pe o linie. Tintele sunt numai cele din `lab.json`.
+        ("lab", "tamper") => {
+            let agent = args.req("--agent")?;
+            let path = demo::inject_tamper(&lab, &agent)?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "path": path, "change": "modified" })
+            );
+            Ok(())
+        }
+        ("lab", "add-file") => {
+            let agent = args.req("--agent")?;
+            let path = demo::inject_extra_file(&lab, &agent)?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "path": path, "change": "added" })
+            );
+            Ok(())
+        }
+        ("lab", "access") => {
+            let agent = args.req("--agent")?;
+            let (code, body) = client::access(&lab, &agent).await?;
+            let body = serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::Value::String(body));
+            println!("{}", serde_json::json!({ "agent": agent, "code": code, "body": body }));
+            Ok(())
+        }
+        ("lab", "stop-node") => {
+            let node = args.req("--node")?;
+            demo::kill_node(&lab, &node)?;
+            println!("{}", serde_json::json!({ "node": node, "signal": "SIGKILL" }));
+            Ok(())
+        }
         (a, b) => Err(Error::Usage(format!(
             "unknown command '{a} {b}' (see securityctl --help)"
         ))),

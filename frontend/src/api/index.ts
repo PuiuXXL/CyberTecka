@@ -1,4 +1,4 @@
-// Consola citeste numai laboratorul real (Security Nodes + PostgreSQL).
+// Consola citeste numai laboratorul real (Security Nodes + PostgreSQL + agenti).
 
 import type { SystemAdapter } from "./adapter";
 import { LiveAdapter } from "./live/liveAdapter";

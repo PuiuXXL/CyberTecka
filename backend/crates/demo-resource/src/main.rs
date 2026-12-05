@@ -103,6 +103,14 @@ async fn serve_one(db: PgPool, settings: Arc<TlsSettings>, tcp: TcpStream) -> se
     };
     let (granted, reasons) = decide(&db, device, &fingerprint).await;
     tracing::info!(%device, granted, ?reasons, "access decision");
+    // Telemetrie numai-citire pentru consola; un esec aici nu schimba decizia.
+    let _ = sqlx::query(
+        "INSERT INTO telemetry (node, device_id, kind, detail) VALUES ('demo-resource', $1, 'access_decision', $2)",
+    )
+    .bind(device)
+    .bind(json!({ "granted": granted, "reasons": reasons, "path": "/protected" }))
+    .execute(&db)
+    .await;
     let body = json!({ "access": if granted { "granted" } else { "denied" }, "device_id": device, "reasons": reasons })
         .to_string();
     if granted {

@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import { parseAction } from "./actions.ts";
+import { sameOrigin, tokenMatches } from "./adminBridge.ts";
+
+const lab = {
+  agents: [
+    { name: "a1", socket: "/x/a1.sock" },
+    { name: "a2", socket: "/x/a2.sock" },
+  ],
+  nodes: [{ name: "node-a", listen: "127.0.0.1:7401", socket: "/x/node-a.sock" }],
+};
+
+describe("parseAction: closed list, lab targets only", () => {
+  it("accepts device actions for enrolled lab agents", () => {
+    expect(parseAction({ action: "rekey", device: "a1" }, lab)).toEqual({ ok: true, value: { action: "rekey", device: "a1" } });
+    expect(parseAction({ action: "usb", device: "a2", fixture: "unknown" }, lab)).toEqual({
+      ok: true,
+      value: { action: "usb", device: "a2", fixture: "unknown" },
+    });
+    expect(parseAction({ action: "url", device: "a1", url: "https://login-demo.invalid/" }, lab).ok).toBe(true);
+    expect(parseAction({ action: "stop_node", node: "node-a" }, lab)).toEqual({ ok: true, value: { action: "stop_node", node: "node-a" } });
+  });
+
+  it("refuses unknown actions, including shell-like ones", () => {
+    for (const action of ["exec", "shell", "revoke", "approve_baseline", "", null, 7, "rekey; rm -rf /"])
+      expect(parseAction({ action, device: "a1" }, lab).ok).toBe(false);
+  });
+
+  it("refuses targets outside lab.json and path-like targets", () => {
+    for (const device of ["a9", "../a1", "/etc/passwd", "a1 --lab /tmp/x", "", null, ["a1"]])
+      expect(parseAction({ action: "tamper", device }, lab)).toEqual({ ok: false, error: "unknown device" });
+    expect(parseAction({ action: "stop_node", node: "node-z" }, lab)).toEqual({ ok: false, error: "unknown node" });
+    expect(parseAction({ action: "stop_node", node: "a1" }, lab).ok).toBe(false);
+  });
+
+  it("refuses extra or misplaced fields (no path, no command, no arguments)", () => {
+    expect(parseAction({ action: "tamper", device: "a1", path: "/etc/hosts" }, lab)).toEqual({ ok: false, error: "unknown field 'path'" });
+    expect(parseAction({ action: "access", device: "a1", args: ["--lab", "x"] }, lab).ok).toBe(false);
+    expect(parseAction({ action: "tamper", device: "a1", url: "x" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "rekey", device: "a1", node: "node-a" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "stop_node", node: "node-a", device: "a1" }, lab).ok).toBe(false);
+  });
+
+  it("validates USB fixtures and URL size and characters", () => {
+    expect(parseAction({ action: "usb", device: "a1", fixture: "evil" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "url", device: "a1", url: "" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "url", device: "a1", url: "x".repeat(2049) }, lab).ok).toBe(false);
+    expect(parseAction({ action: "url", device: "a1", url: "https://a.example/\n--flag" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "url", device: "a1", url: 42 }, lab).ok).toBe(false);
+    // Un URL malformat este o intrare valida: agentul il clasifica `malformed`.
+    expect(parseAction({ action: "url", device: "a1", url: "not a url" }, lab).ok).toBe(true);
+  });
+
+  it("refuses non-object bodies", () => {
+    for (const body of [null, "rekey", 3, ["rekey"], undefined]) expect(parseAction(body, lab).ok).toBe(false);
+  });
+});
+
+describe("bridge request guards", () => {
+  it("accepts same-origin loopback requests only", () => {
+    expect(sameOrigin({ host: "127.0.0.1:5173" })).toBe(true);
+    expect(sameOrigin({ host: "localhost:5173", "sec-fetch-site": "same-origin", origin: "http://localhost:5173" })).toBe(true);
+    expect(sameOrigin({ host: "127.0.0.1:5173", "sec-fetch-site": "cross-site" })).toBe(false);
+    expect(sameOrigin({ host: "127.0.0.1:5173", "sec-fetch-site": "same-site" })).toBe(false);
+    expect(sameOrigin({ host: "127.0.0.1:5173", origin: "http://evil.example" })).toBe(false);
+    // DNS rebinding: numele de gazda nu este local.
+    expect(sameOrigin({ host: "evil.example:5173" })).toBe(false);
+    expect(sameOrigin({ host: "127.0.0.1.evil.example" })).toBe(false);
+    expect(sameOrigin({})).toBe(false);
+  });
+
+  it("compares the session token exactly", () => {
+    expect(tokenMatches("abc123", "abc123")).toBe(true);
+    expect(tokenMatches("abc123", "abc124")).toBe(false);
+    expect(tokenMatches("abc123", "abc12")).toBe(false);
+    expect(tokenMatches("abc123", undefined)).toBe(false);
+    expect(tokenMatches("abc123", ["abc123"])).toBe(false);
+  });
+});

@@ -93,6 +93,183 @@ pub enum NodeRequest {
         /// Dispozitivul.
         device: String,
     },
+    /// Fluxul numai-citire: jurnalul de audit si telemetria, dupa cursoare.
+    /// Fara cursor se intorc cele mai recente intrari.
+    Feed {
+        /// Ultimul `audit_log.id` vazut.
+        after_audit: Option<i64>,
+        /// Ultimul `telemetry.id` vazut.
+        after_telemetry: Option<i64>,
+        /// Numarul maxim de intrari per flux (cel mult [`MAX_FEED`]).
+        limit: Option<u32>,
+    },
+    /// Detaliile unui dispozitiv: conexiune, baseline, incidente, restaurare.
+    Detail {
+        /// Dispozitivul.
+        device: String,
+    },
+}
+
+/// Limita unui raspuns `Feed`, per flux.
+pub const MAX_FEED: u32 = 500;
+
+/// O intrare din `audit_log` (decizii si tranzitii persistate).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditEntry {
+    /// Identificator monoton.
+    pub id: i64,
+    /// Timpul bazei de date.
+    pub at: DateTime<Utc>,
+    /// Cine a produs intrarea (nod sau administrator).
+    pub actor: String,
+    /// Dispozitivul, daca exista.
+    pub device_id: Option<Uuid>,
+    /// Actiunea.
+    pub action: String,
+    /// Detalii structurate.
+    pub detail: serde_json::Value,
+}
+
+/// O observatie din `telemetry` (operatii reale, metadate publice).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryEntry {
+    /// Identificator monoton.
+    pub id: i64,
+    /// Momentul observarii.
+    pub at: DateTime<Utc>,
+    /// Procesul care a observat.
+    pub node: String,
+    /// Dispozitivul.
+    pub device_id: Option<Uuid>,
+    /// Conexiunea (corelare cu sesiunea).
+    pub connection_id: Option<Uuid>,
+    /// Tipul observatiei.
+    pub kind: String,
+    /// Detalii structurate.
+    pub detail: serde_json::Value,
+}
+
+/// Conexiunea care detine lease-ul activ.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionInfo {
+    /// Identificator.
+    pub connection_id: Uuid,
+    /// Nodul.
+    pub node: String,
+    /// Generatia lease-ului.
+    pub generation: i64,
+    /// Inceputul.
+    pub started_at: DateTime<Utc>,
+    /// Adresa agentului.
+    pub peer_addr: Option<String>,
+    /// Epoca AHPQ raportata.
+    pub ahpq_epoch: i64,
+    /// Prefixul identificatorului public al sesiunii AHPQ.
+    pub ahpq_session: Option<String>,
+    /// Suita TLS negociata.
+    pub tls_suite: Option<String>,
+    /// Grupul de schimb de chei TLS negociat.
+    pub tls_group: Option<String>,
+    /// Generatia ratchet-ului agent -> nod, in epoca curenta.
+    pub gen_agent_to_node: Option<i64>,
+    /// Generatia ratchet-ului nod -> agent, in epoca curenta.
+    pub gen_node_to_agent: Option<i64>,
+}
+
+/// Baseline-ul aprobat curent, cu manifestul complet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineInfo {
+    /// Versiunea.
+    pub version: i32,
+    /// Snapshot-ul aprobat.
+    pub snapshot_id: Uuid,
+    /// Radacina aprobata.
+    pub root: Hex32,
+    /// Aprobarea.
+    pub approved_at: DateTime<Utc>,
+    /// Cine a aprobat.
+    pub approved_by: String,
+    /// Dimensiunea totala.
+    pub total_size: i64,
+    /// Manifestul.
+    pub entries: Vec<ManifestEntry>,
+}
+
+/// Un incident, cu evenimentul care l-a deschis.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentInfo {
+    /// Identificator.
+    pub incident_id: Uuid,
+    /// Tipul (`unapproved_change`, `unsafe_entry`, `usb_unknown`, `url_blocked`).
+    pub kind: String,
+    /// Deschiderea.
+    pub created_at: DateTime<Utc>,
+    /// Remedierea.
+    pub resolved_at: Option<DateTime<Utc>>,
+    /// Cine a marcat remedierea.
+    pub resolved_by: Option<String>,
+    /// Evenimentul sursa.
+    pub event_id: Uuid,
+    /// Momentul evenimentului la agent.
+    pub occurred_at: DateTime<Utc>,
+    /// Continutul evenimentului (`EventKind`).
+    pub event: serde_json::Value,
+}
+
+/// Ultima comanda de restaurare.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreInfo {
+    /// Comanda.
+    pub command_id: Uuid,
+    /// `pending/sent/acked/failed/expired`.
+    pub status: String,
+    /// Rezultatul raportat.
+    pub detail: Option<String>,
+    /// Versiunea baseline restaurata.
+    pub version: i32,
+    /// Fisiere in baseline.
+    pub file_count: u32,
+    /// Octeti in baseline.
+    pub total_size: u64,
+    /// Crearea comenzii.
+    pub created_at: DateTime<Utc>,
+    /// Ultima trimitere catre agent.
+    pub sent_at: Option<DateTime<Utc>>,
+    /// Rezultatul final.
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Fisierele neaprobate sterse (din audit).
+    pub removed: Vec<String>,
+}
+
+/// Detaliile unui dispozitiv.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceDetail {
+    /// UUID.
+    pub device_id: Uuid,
+    /// Eticheta.
+    pub name: String,
+    /// Starea de securitate.
+    pub security_state: String,
+    /// Ultima schimbare de stare.
+    pub state_changed_at: DateTime<Utc>,
+    /// Conexiunea lease-ului activ.
+    pub connection: Option<ConnectionInfo>,
+    /// Baseline-ul aprobat.
+    pub baseline: Option<BaselineInfo>,
+    /// Incidentele (cele mai recente intai).
+    pub incidents: Vec<IncidentInfo>,
+    /// Ultima restaurare.
+    pub restore: Option<RestoreInfo>,
+    /// Preconditiile de reintegrare neindeplinite; `None` daca dispozitivul
+    /// nu este blocat.
+    pub reintegration_blockers: Option<Vec<String>>,
 }
 
 /// Starea unui dispozitiv, asa cum o vede baza de date.
@@ -133,6 +310,14 @@ pub struct DeviceStatus {
     pub queue_depth: Option<i64>,
     /// Epoca AHPQ raportata.
     pub ahpq_epoch: Option<i64>,
+    /// Ultima schimbare a starii de securitate.
+    pub state_changed_at: DateTime<Utc>,
+    /// Conexiunea lease-ului activ.
+    pub connection_id: Option<Uuid>,
+    /// Generatia ratchet-ului agent -> nod, in epoca curenta.
+    pub gen_agent_to_node: Option<i64>,
+    /// Generatia ratchet-ului nod -> agent, in epoca curenta.
+    pub gen_node_to_agent: Option<i64>,
 }
 
 /// O comanda persistata.
@@ -192,6 +377,20 @@ pub enum NodeResponse {
         /// Lista.
         commands: Vec<CommandInfo>,
     },
+    /// Fluxul numai-citire.
+    Feed {
+        /// Nodul care raspunde.
+        node: String,
+        /// Audit, crescator dupa `id`.
+        audit: Vec<AuditEntry>,
+        /// Telemetrie, crescator dupa `id`.
+        telemetry: Vec<TelemetryEntry>,
+    },
+    /// Detaliile unui dispozitiv.
+    Detail {
+        /// Detaliile.
+        detail: Box<DeviceDetail>,
+    },
 }
 
 /// Cereri catre socket-ul local al agentului.
@@ -210,6 +409,8 @@ pub enum AgentRequest {
     },
     /// Starea agentului.
     Status,
+    /// Manifestul observat la ultima scanare reusita (cai, dimensiuni, hash-uri).
+    Manifest,
 }
 
 /// Raspunsuri ale agentului.
@@ -248,6 +449,13 @@ pub enum AgentResponse {
         dropped_events: u64,
         /// Epoca AHPQ.
         ahpq_epoch: u64,
+    },
+    /// Manifestul observat.
+    Manifest {
+        /// Radacina observata curent (`None` daca ultima scanare a esuat).
+        root: Option<Hex32>,
+        /// Intrarile ultimei scanari reusite.
+        entries: Vec<ManifestEntry>,
     },
     /// Eroare.
     Error {

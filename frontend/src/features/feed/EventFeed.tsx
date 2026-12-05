@@ -1,167 +1,107 @@
-// Fluxul de activitate: evenimente semnificative, cel mai nou sus.
-// Heartbeat-urile nu intra in lista; apar ca un singur rand de sumar.
+// Cronologia: secundara si compacta. Activitatea periodica (heartbeat-uri,
+// rekey automat) este grupata, ca sa nu fure atentia. Fiecare rand spune de
+// unde stim: observat, dedus sau cerut de prezentator.
 
-import { Activity } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { ChevronDown, ChevronUp, HeartPulse, KeyRound } from "lucide-react";
 import { useMemo, useState } from "react";
-import { EVENT_ICON } from "@/components/event-icon";
+import { Dot } from "@/components/status";
 import { TONE } from "@/components/tone";
-import { Segmented } from "@/components/ui/segmented";
-import type { EndpointDevice, EventKind, SystemEvent } from "@/domain/types";
+import type { EndpointDevice, FeedItem } from "@/domain/types";
 import { ago, clock } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
 
-type Filter = "all" | "security" | "crypto" | "system";
-
-const GROUP: Record<EventKind, Exclude<Filter, "all"> | "hidden"> = {
-  heartbeat: "hidden",
-  lab: "system",
-  enrolled: "system",
-  baseline_approved: "security",
-  node_down: "system",
-  node_up: "system",
-  failover: "system",
-  queue_drained: "system",
-  session_established: "crypto",
-  session_lost: "crypto",
-  rekey_started: "crypto",
-  rekey_completed: "crypto",
-  file_modified: "security",
-  usb_unknown: "security",
-  usb_allowed: "security",
-  url_checked: "security",
-  url_blocked: "security",
-  incident_opened: "security",
-  incident_resolved: "security",
-  state_changed: "security",
-  quarantined: "security",
-  suspicious: "security",
-  restore_started: "security",
-  restore_interrupted: "security",
-  restore_resumed: "security",
-  restore_verified: "security",
-  reintegrated: "security",
-  access_granted: "security",
-  access_denied: "security",
-};
-
-const VISIBLE = 80;
-// Referinta stabila: un `[]` nou la fiecare citire face store-ul sa randeze la infinit.
 const NO_DEVICES: EndpointDevice[] = [];
+const VISIBLE = 60;
 
-function HeartbeatSummary() {
-  const now = useNow(1_000);
-  const last = useConsole((s) => s.events.find((e) => e.kind === "heartbeat"));
-  const devices = useConsole((s) => s.snapshot?.devices ?? NO_DEVICES);
-  const reporting = devices.filter((d) => d.lastHeartbeatAt && now - d.lastHeartbeatAt < 20_000).length;
-  const lastAt = Math.max(0, ...devices.map((d) => d.lastHeartbeatAt ?? 0)) || last?.at;
-  return (
-    <div className="flex items-center justify-between border-b border-line px-5 py-2.5 text-xs text-fg-subtle">
-      <span className="flex items-center gap-2">
-        <Activity className="size-3.5" />
-        Heartbeats · {reporting}/{devices.length} reporting
-      </span>
-      <span className="tabular">{lastAt ? ago(lastAt, now) : "—"}</span>
-    </div>
-  );
+type Row = { type: "item"; item: FeedItem } | { type: "group"; key: string; at: number; count: number; devices: Set<string> };
+
+/** Rekey-urile automate consecutive devin un singur rand. */
+function group(items: FeedItem[]): Row[] {
+  const rows: Row[] = [];
+  for (const item of items) {
+    if (item.background && item.kind === "exchange_rekey") {
+      const last = rows[rows.length - 1];
+      if (last?.type === "group") {
+        last.count++;
+        if (item.deviceId) last.devices.add(item.deviceId);
+      } else rows.push({ type: "group", key: item.key, at: item.at, count: 1, devices: new Set(item.deviceId ? [item.deviceId] : []) });
+    } else if (!item.background) rows.push({ type: "item", item });
+  }
+  return rows;
 }
 
-function EventRow({ e, deviceName, onSelect }: { e: SystemEvent; deviceName?: string; onSelect?: () => void }) {
-  const Icon = EVENT_ICON[e.kind];
-  const t = TONE[e.tone];
-  return (
-    <motion.li
-      layout="position"
-      initial={{ opacity: 0, y: -6 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-      className="relative"
-    >
-      <button
-        type="button"
-        onClick={onSelect}
-        disabled={!onSelect}
-        className={cn(
-          "group flex w-full gap-3 px-5 py-2.5 text-left transition-colors",
-          onSelect && "hover:bg-white/[0.025]",
-        )}
-      >
-        <span
-          className={cn(
-            "relative z-10 mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border border-line bg-surface",
-            t.text,
-          )}
-        >
-          <span className={cn("absolute inset-0 rounded-full", t.soft)} />
-          <Icon className="relative size-3" strokeWidth={2} />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="flex items-baseline justify-between gap-3">
-            <span className="truncate text-[13px] font-medium text-fg">{e.title}</span>
-            <span className="shrink-0 font-mono text-2xs text-fg-faint tabular">{clock(e.at)}</span>
-          </span>
-          {(e.detail || deviceName) && (
-            <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-fg-subtle">
-              {e.detail ?? deviceName}
-            </span>
-          )}
-        </span>
-      </button>
-    </motion.li>
-  );
-}
+const PROV = { observed: "obs", inferred: "inf", action: "you" } as const;
 
 export function EventFeed() {
-  const [filter, setFilter] = useState<Filter>("all");
-  const events = useConsole((s) => s.events);
-  const devices = useConsole((s) => s.snapshot?.devices);
+  const feed = useConsole((s) => s.feed);
+  const devices = useConsole((s) => s.snapshot?.devices ?? NO_DEVICES);
+  const selection = useConsole((s) => s.selection);
   const select = useConsole((s) => s.select);
+  const [open, setOpen] = useState(true);
+  const [onlySelected, setOnlySelected] = useState(false);
+  const now = useNow(1_000);
 
-  const shown = useMemo(
-    () =>
-      events
-        .filter((e) => GROUP[e.kind] !== "hidden" && (filter === "all" || GROUP[e.kind] === filter))
-        .slice(0, VISIBLE),
-    [events, filter],
-  );
-  const nameOf = (id?: string) => devices?.find((d) => d.id === id)?.name;
+  const selectedId = selection && "id" in selection ? selection.id : undefined;
+  const rows = useMemo(() => {
+    const list = onlySelected && selectedId ? feed.filter((i) => i.deviceId === selectedId || i.nodeId === selectedId) : feed;
+    return group(list).slice(0, VISIBLE);
+  }, [feed, onlySelected, selectedId]);
+  const name = (id?: string) => devices.find((d) => d.id === id)?.name;
+  const reporting = devices.filter((d) => d.lastHeartbeatAt && now - d.lastHeartbeatAt < 20_000).length;
+  const lastBeat = Math.max(0, ...devices.map((d) => d.lastHeartbeatAt ?? 0));
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center justify-between gap-3 px-5 pt-4 pb-3">
-        <h2 className="text-sm font-semibold tracking-tight">Activity</h2>
-        <Segmented
-          size="sm"
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { value: "all", label: "All" },
-            { value: "security", label: "Security" },
-            { value: "crypto", label: "Crypto" },
-            { value: "system", label: "System" },
-          ]}
-        />
+    <div className={cn("flex shrink-0 flex-col border-t border-line-strong bg-surface-2", open ? "h-[188px]" : "h-10")}>
+      <div className="flex h-10 shrink-0 items-center gap-3 px-5">
+        <button type="button" onClick={() => setOpen((v) => !v)} className="flex items-center gap-1.5 text-[13px] font-bold">
+          {open ? <ChevronDown className="size-4" /> : <ChevronUp className="size-4" />}
+          Activity
+        </button>
+        <span className="flex items-center gap-1.5 text-xs text-fg-subtle tabular">
+          <HeartPulse className="size-3.5" />
+          {reporting}/{devices.length} heartbeats · {lastBeat ? ago(lastBeat, now) : "none yet"}
+        </span>
+        <span className="flex-1" />
+        {selectedId && (
+          <label className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
+            <input type="checkbox" checked={onlySelected} onChange={(e) => setOnlySelected(e.target.checked)} className="accent-crypto" />
+            selected only
+          </label>
+        )}
       </div>
-      <HeartbeatSummary />
-      <div className="relative min-h-0 flex-1 overflow-y-auto">
-        <span className="absolute top-0 bottom-0 left-[31.5px] w-px bg-line" aria-hidden />
-        <ul className="relative py-1.5">
-          <AnimatePresence initial={false}>
-            {shown.map((e) => (
-              <EventRow
-                key={e.id}
-                e={e}
-                deviceName={nameOf(e.deviceId)}
-                onSelect={e.deviceId ? () => select(e.deviceId!) : undefined}
-              />
-            ))}
-          </AnimatePresence>
+      {open && (
+        <ul className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          {rows.length === 0 && <li className="px-3 py-2 text-[13px] text-fg-subtle">Nothing recorded yet.</li>}
+          {rows.map((r) =>
+            r.type === "group" ? (
+              <li key={r.key} className="flex items-center gap-2 px-3 py-1 text-xs text-fg-subtle">
+                <span className="w-[4.2rem] shrink-0 font-mono tabular">{clock(r.at)}</span>
+                <KeyRound className="size-3.5 shrink-0" />
+                Automatic rekey ×{r.count} ({[...r.devices].map(name).filter(Boolean).join(", ")}) · every 60 s
+              </li>
+            ) : (
+              <li key={r.item.key}>
+                <button
+                  type="button"
+                  onClick={() => r.item.deviceId && select({ type: "device", id: r.item.deviceId })}
+                  className="flex w-full items-baseline gap-2 rounded-md px-3 py-1 text-left hover:bg-surface-3"
+                >
+                  <span className="w-[4.2rem] shrink-0 font-mono text-xs text-fg-subtle tabular">{clock(r.item.at)}</span>
+                  <Dot tone={r.item.tone} className="translate-y-[-1px]" />
+                  <span className="w-7 shrink-0 text-[10.5px] font-bold tracking-wide text-fg-faint uppercase" title={`${r.item.provenance} · ${r.item.source}`}>
+                    {PROV[r.item.provenance]}
+                  </span>
+                  {name(r.item.deviceId) && <span className="shrink-0 text-[13px] font-bold">{name(r.item.deviceId)}</span>}
+                  <span className={cn("shrink-0 text-[13px] font-semibold", TONE[r.item.tone].text)}>{r.item.title}</span>
+                  {r.item.detail && <span className="min-w-0 truncate text-[13px] text-fg-subtle">{r.item.detail}</span>}
+                </button>
+              </li>
+            ),
+          )}
         </ul>
-        {shown.length === 0 && <p className="px-5 py-8 text-center text-xs text-fg-subtle">No events yet.</p>}
-      </div>
+      )}
     </div>
   );
 }

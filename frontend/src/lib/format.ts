@@ -10,6 +10,15 @@ export function clock(ms?: number): string {
   return new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
 }
 
+/** Ora cu milisecunde, pentru evenimente care se succed rapid. */
+export function clockMs(ms?: number): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  return `${d.toLocaleTimeString("en-GB", { hour12: false })}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
+export const bytes = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${n} B`);
+
 export function ago(ms: number | undefined, now: number): string {
   if (!ms) return "never";
   const s = Math.max(0, Math.round((now - ms) / 1000));

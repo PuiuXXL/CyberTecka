@@ -535,6 +535,11 @@ pub struct RestoreResult {
     pub root: Hex32,
     /// `true` daca radacina coincide cu cea aprobata.
     pub verified: bool,
+    /// Fisierele suplimentare sterse din directorul demo (cel mult
+    /// [`MAX_REPORTED_CHANGES`]; fiecare primeste o intrare de audit).
+    pub removed: Vec<String>,
+    /// Numarul total de fisiere sterse (poate depasi lista raportata).
+    pub removed_total: u32,
     /// Detalii (fara secrete).
     pub detail: String,
 }
@@ -647,7 +652,13 @@ impl Envelope {
                 }
                 Ok(())
             }
-            Body::RestoreResult(r) => check_text(&r.detail),
+            Body::RestoreResult(r) => {
+                if r.removed.len() > MAX_REPORTED_CHANGES || (r.removed.len() as u64) > u64::from(r.removed_total) {
+                    return Err(Error::Limit("removed file list bounds".into()));
+                }
+                r.removed.iter().try_for_each(|p| paths::validate(p))?;
+                check_text(&r.detail)
+            }
         }
     }
 
@@ -741,6 +752,27 @@ mod tests {
         );
         assert!(env.encode().is_err());
         assert!(Envelope::decode(&vec![b' '; MAX_MESSAGE + 1]).is_err());
+        let restore = |removed: Vec<String>, total| {
+            Envelope::new(
+                id,
+                Body::RestoreResult(RestoreResult {
+                    command_id: id,
+                    root: Hex32([0; 32]),
+                    verified: true,
+                    removed,
+                    removed_total: total,
+                    detail: String::new(),
+                }),
+            )
+        };
+        assert!(restore(vec!["extra.sh".into()], 1).encode().is_ok());
+        assert!(restore(vec!["../etc/passwd".into()], 1).encode().is_err());
+        assert!(restore(vec!["a".into(), "b".into()], 1).encode().is_err());
+        assert!(
+            restore(vec!["x".into(); MAX_REPORTED_CHANGES + 1], 1000)
+                .encode()
+                .is_err()
+        );
         let acks = Envelope::new(
             id,
             Body::EventAck(EventAck {

@@ -81,9 +81,16 @@ async fn enroll(st: &Arc<NodeState>, ca: &LabCa) -> (Uuid, String, Credentials) 
 }
 
 async fn lease(db: &PgPool, id: Uuid, creds: &Credentials, node: &str) -> Fence {
-    match store::acquire_lease(db, id, identity::fingerprint(creds.leaf().unwrap()), node, LEASE_TTL)
-        .await
-        .unwrap()
+    match store::acquire_lease(
+        db,
+        id,
+        identity::fingerprint(creds.leaf().unwrap()),
+        node,
+        None,
+        LEASE_TTL,
+    )
+    .await
+    .unwrap()
     {
         Acquired::Granted { fence, .. } => fence,
         Acquired::Busy { .. } => panic!("lease busy"),
@@ -197,6 +204,7 @@ async fn lease_fencing_rejects_old_owner_and_generation_is_monotonic() {
         id,
         identity::fingerprint(creds.leaf().unwrap()),
         "node-b",
+        None,
         LEASE_TTL,
     )
     .await
@@ -525,6 +533,8 @@ async fn quarantine_restore_and_reintegration_preconditions() {
         command_id: restore.command_id,
         root: Hex32([9; 32]),
         verified: true,
+        removed: vec![],
+        removed_total: 0,
         detail: "x".into(),
     };
     assert!(!store::record_restore_result(&db, &f, &bad).await.unwrap());
@@ -544,9 +554,21 @@ async fn quarantine_restore_and_reintegration_preconditions() {
         command_id: restore.command_id,
         root,
         verified: true,
+        removed: vec!["dropper.sh".into(), "tmp/payload.bin".into()],
+        removed_total: 2,
         detail: "ok".into(),
     };
     assert!(store::record_restore_result(&db, &f, &ok).await.unwrap());
+    // Fiecare fisier suplimentar sters are propria intrare de audit.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'restore_removed_file'",
+            id
+        )
+        .await,
+        2
+    );
     assert_eq!(
         state_of(&db, id).await,
         "recovering",

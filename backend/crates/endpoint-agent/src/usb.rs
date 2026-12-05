@@ -1,9 +1,16 @@
 //! Adaptor USB Linux (etapa 6).
 //!
-//! Sursa reala este fluxul de evenimente uevent al kernelului (socket
-//! `NETLINK_KOBJECT_UEVENT`, grupul kernel), acelasi pe care il consuma udev;
-//! seria/atributele se citesc din sysfs. Fixture-ul demo produce octetii unui
-//! uevent si trece prin exact aceeasi parsare, normalizare si politica.
+//! Sursa reala este socket-ul `NETLINK_KOBJECT_UEVENT`:
+//! - cand udevd ruleaza (`/run/udev/control`), grupul udev (2): mesaje
+//!   `libudev` emise de udevd dupa procesarea regulilor, cu proprietati
+//!   complete (de exemplu `ID_SERIAL_SHORT`); expeditorul trebuie sa aiba
+//!   port ID nenul (udevd);
+//! - altfel, grupul kernel (1): uevent-uri brute, expeditor port ID 0
+//!   (kernelul); seria se citeste din sysfs.
+//!
+//! Numai procesele privilegiate pot trimite pe aceste grupuri multicast.
+//! Fixture-ul demo produce octetii unui uevent si trece prin exact aceeasi
+//! parsare, normalizare si politica.
 //! Identificatorii USB sunt indicii, nu identitati imposibil de falsificat.
 //! Nu montam, nu executam si nu blocam hardware; nu exista protectie BadUSB.
 
@@ -22,6 +29,57 @@ pub struct UEvent {
     pub action: String,
     /// Proprietatile `KEY=VALUE`.
     pub props: HashMap<String, String>,
+}
+
+/// Prefixul mesajelor udevd.
+const UDEV_PREFIX: &[u8; 8] = b"libudev\0";
+/// `UDEV_MONITOR_MAGIC`, stocat in ordinea retelei.
+const UDEV_MAGIC: [u8; 4] = 0xfeed_cafe_u32.to_be_bytes();
+/// Antetul `monitor_netlink_header` (8 + 8 campuri u32).
+const UDEV_HEADER_LEN: usize = 40;
+/// Grupul multicast al kernelului.
+pub const KERNEL_GROUP: u32 = 1;
+/// Grupul multicast al udevd.
+pub const UDEV_GROUP: u32 = 2;
+
+fn props_from(fields: &[u8]) -> Option<HashMap<String, String>> {
+    let mut props = HashMap::new();
+    for p in fields.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        let s = std::str::from_utf8(p).ok()?;
+        if let Some((k, v)) = s.split_once('=') {
+            props.insert(k.to_string(), v.to_string());
+        }
+    }
+    Some(props)
+}
+
+/// Parseaza un mesaj udevd (`libudev`): antet, apoi proprietatile
+/// `KEY=VALUE\0...` la `properties_off`, cu limitele verificate.
+#[must_use]
+pub fn parse_udev_message(buf: &[u8]) -> Option<UEvent> {
+    if buf.len() < UDEV_HEADER_LEN || &buf[..8] != UDEV_PREFIX || buf[8..12] != UDEV_MAGIC {
+        return None;
+    }
+    let field = |i: usize| -> usize { u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize };
+    let (header_size, off, len) = (field(12), field(16), field(20));
+    if header_size < UDEV_HEADER_LEN || off < header_size || off.checked_add(len)? > buf.len() {
+        return None;
+    }
+    let props = props_from(&buf[off..off + len])?;
+    Some(UEvent {
+        action: props.get("ACTION")?.clone(),
+        props,
+    })
+}
+
+/// Parseaza un mesaj de pe socket: udevd (`libudev`) sau kernel.
+#[must_use]
+pub fn parse_message(buf: &[u8]) -> Option<UEvent> {
+    if buf.starts_with(UDEV_PREFIX) {
+        parse_udev_message(buf)
+    } else {
+        parse_uevent(buf)
+    }
 }
 
 /// Parseaza un mesaj uevent de kernel: `ACTION@DEVPATH\0KEY=VALUE\0...`.
@@ -68,8 +126,9 @@ pub fn normalize(ev: &UEvent, serial_of: impl Fn(&str) -> Option<String>) -> Opt
     if devpath.contains("..") || devpath.len() > 256 {
         return None;
     }
+    // udevd furnizeaza seria normalizata; altfel (kernel, fixture) se citeste separat.
     let serial = if action == UsbAction::Attached {
-        serial_of(&devpath)
+        ev.props.get("ID_SERIAL_SHORT").cloned().or_else(|| serial_of(&devpath))
     } else {
         None
     };
@@ -140,10 +199,31 @@ fn sysfs_serial(devpath: &str) -> Option<String> {
     Some(s.trim().to_string())
 }
 
+/// Grupul ascultat: udevd daca ruleaza, altfel kernelul.
+#[must_use]
+pub fn monitor_group() -> u32 {
+    if std::path::Path::new("/run/udev/control").exists() {
+        UDEV_GROUP
+    } else {
+        KERNEL_GROUP
+    }
+}
+
+/// Expeditorul asteptat pentru grup: udevd (port ID nenul) sau kernelul (0).
+#[must_use]
+pub fn trusted_sender(group: u32, sender_pid: u32) -> bool {
+    if group == UDEV_GROUP {
+        sender_pid != 0
+    } else {
+        sender_pid == 0
+    }
+}
+
 /// Ascultatorul real (fir dedicat). Daca socket-ul netlink nu poate fi
 /// deschis, adaptorul raporteaza motivul in log si nu ruleaza.
 pub fn spawn_monitor(agent: Arc<Agent>) {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, netlink};
+    let group = monitor_group();
     let socket = match rustix::net::socket_with(
         AddressFamily::NETLINK,
         SocketType::DGRAM,
@@ -151,7 +231,7 @@ pub fn spawn_monitor(agent: Arc<Agent>) {
         Some(netlink::KOBJECT_UEVENT),
     )
     .and_then(|fd| {
-        rustix::net::bind(&fd, &netlink::SocketAddrNetlink::new(0, 1))?;
+        rustix::net::bind(&fd, &netlink::SocketAddrNetlink::new(0, group))?;
         Ok(fd)
     }) {
         Ok(fd) => fd,
@@ -160,19 +240,26 @@ pub fn spawn_monitor(agent: Arc<Agent>) {
             return;
         }
     };
-    tracing::info!("USB uevent monitor listening (kernel uevent group)");
+    let source = if group == UDEV_GROUP { "udevd" } else { "kernel uevent" };
+    tracing::info!(source, "USB uevent monitor listening");
     let handle = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 8192];
         loop {
-            let n = match rustix::net::recv(&socket, &mut buf[..], rustix::net::RecvFlags::empty()) {
-                Ok((n, _)) => n,
+            let (n, sender) = match rustix::net::recvfrom(&socket, &mut buf[..], rustix::net::RecvFlags::empty()) {
+                Ok((n, _, addr)) => (n, addr.and_then(|a| netlink::SocketAddrNetlink::try_from(a).ok())),
                 Err(e) => {
                     tracing::warn!(error = %e, "USB uevent monitor stopped");
                     return;
                 }
             };
-            let Some(ev) = parse_uevent(&buf[..n]) else { continue };
+            if !sender.is_some_and(|s| trusted_sender(group, s.pid())) {
+                tracing::warn!("USB monitor: message from an unexpected sender ignored");
+                continue;
+            }
+            let Some(ev) = parse_message(&buf[..n.min(buf.len())]) else {
+                continue;
+            };
             if let Some((event, v)) = event_for(&ev, &agent.cfg.usb_allowlist, false, sysfs_serial) {
                 tracing::info!(verdict = ?v, "USB event");
                 let agent = Arc::clone(&agent);
@@ -226,6 +313,55 @@ mod tests {
         .unwrap();
         assert_eq!(v, UsbVerdict::Allowed);
         assert!(fixture("other").is_none());
+    }
+
+    fn udev_message(props: &[&str]) -> Vec<u8> {
+        let body: Vec<u8> = props.iter().flat_map(|p| p.bytes().chain([0])).collect();
+        let mut m = Vec::new();
+        m.extend_from_slice(UDEV_PREFIX);
+        m.extend_from_slice(&UDEV_MAGIC);
+        for v in [
+            UDEV_HEADER_LEN as u32,
+            UDEV_HEADER_LEN as u32,
+            body.len() as u32,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            m.extend_from_slice(&v.to_ne_bytes());
+        }
+        m.extend_from_slice(&body);
+        m
+    }
+
+    #[test]
+    fn udevd_messages_are_parsed_with_full_properties() {
+        let msg = udev_message(&[
+            "ACTION=add",
+            "DEVPATH=/devices/pci0000:00/0000:00:14.0/usb1/1-3",
+            "SUBSYSTEM=usb",
+            "DEVTYPE=usb_device",
+            "PRODUCT=dead/beef/100",
+            "TYPE=0/0/0",
+            "ID_SERIAL_SHORT=SERIAL-FROM-UDEVD",
+        ]);
+        let ev = parse_message(&msg).unwrap();
+        let (kind, v) = event_for(&ev, &allow(), false, |_| Some("from-sysfs".into())).unwrap();
+        assert_eq!(v, UsbVerdict::Unknown);
+        let EventKind::Usb { device, .. } = kind else { panic!() };
+        assert_eq!(device.serial.as_deref(), Some("SERIAL-FROM-UDEVD"));
+        // Magic gresit, antet trunchiat, proprietati in afara mesajului.
+        let mut bad = msg.clone();
+        bad[8] ^= 1;
+        assert!(parse_message(&bad).is_none());
+        assert!(parse_message(&msg[..UDEV_HEADER_LEN - 1]).is_none());
+        let mut out_of_range = msg.clone();
+        out_of_range[20..24].copy_from_slice(&(msg.len() as u32).to_ne_bytes());
+        assert!(parse_message(&out_of_range).is_none());
+        // Expeditori: udevd are port ID nenul, kernelul 0.
+        assert!(trusted_sender(UDEV_GROUP, 712) && !trusted_sender(UDEV_GROUP, 0));
+        assert!(trusted_sender(KERNEL_GROUP, 0) && !trusted_sender(KERNEL_GROUP, 712));
     }
 
     #[test]

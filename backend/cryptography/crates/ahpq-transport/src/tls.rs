@@ -12,7 +12,7 @@
 //! [`TlsInfo`]; nu presupunem ca orice TLS 1.3 este post-cuantic si nu
 //! inlocuim componenta LWE proprie cu el.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use ahpq::Role;
@@ -29,7 +29,7 @@ use rustls::{
     CertificateError, ClientConfig, ConnectionCommon, DigitallySignedStruct, DistinguishedName, ProtocolVersion,
     RootCertStore, ServerConfig, SignatureScheme,
 };
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::error::{Result, TransportError};
@@ -73,6 +73,8 @@ pub struct TlsInfo {
     pub id_a: Identity,
     /// `id_B`.
     pub id_b: Identity,
+    /// Adresa TCP a peer-ului (cand este cunoscuta).
+    pub peer_addr: Option<SocketAddr>,
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -242,11 +244,32 @@ pub fn server_config(s: &TlsSettings) -> Result<Arc<ServerConfig>> {
 
 /// Alice: TCP + handshake mTLS, cu termen de 10 s.
 pub async fn connect(addr: SocketAddr, s: &TlsSettings) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    connect_from(addr, None, s).await
+}
+
+/// Ca [`connect`], cu adresa sursa locala aleasa explicit (de exemplu pe o
+/// gazda cu mai multe adrese); `None` lasa alegerea sistemului.
+pub async fn connect_from(
+    addr: SocketAddr,
+    source: Option<IpAddr>,
+    s: &TlsSettings,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let connector = TlsConnector::from(client_config(s)?);
     let name =
         ServerName::try_from(s.peer_name.clone()).map_err(|e| TransportError::Config(format!("peer name: {e}")))?;
     tokio::time::timeout(MTLS_TIMEOUT, async {
-        let tcp = TcpStream::connect(addr).await?;
+        let tcp = match source {
+            None => TcpStream::connect(addr).await?,
+            Some(ip) => {
+                let socket = if ip.is_ipv4() {
+                    TcpSocket::new_v4()?
+                } else {
+                    TcpSocket::new_v6()?
+                };
+                socket.bind(SocketAddr::new(ip, 0))?;
+                socket.connect(addr).await?
+            }
+        };
         tcp.set_nodelay(true)?;
         Ok::<_, TransportError>(connector.connect(name, tcp).await?)
     })
@@ -327,6 +350,7 @@ pub fn session_context<D>(
             .map_or_else(|| "unknown".to_string(), |g| format!("{:?}", g.name())),
         id_a,
         id_b,
+        peer_addr: None,
     };
     Ok((ctx, info))
 }

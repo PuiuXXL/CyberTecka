@@ -9,6 +9,8 @@
 //!   demo init | enroll-all | wait-ready [--timeout S] | approve-clean-baselines | status
 //!   demo integrity --agent a1
 //!   demo rekey --agent a1
+//!   demo restore-interrupted --agent a2 --phase crash|resume
+//!   demo address-change --agent a3 --source-ip 127.0.0.2
 //!   demo usb --agent a2 --fixture unknown|allowed
 //!   demo url-check --agent a3 --url URL
 //!   demo failover --stop-node node-a
@@ -143,6 +145,16 @@ async fn run(args: Args) -> Result<()> {
         ("demo", "status") => demo::status(&lab).await,
         ("demo", "integrity") => demo::integrity(&lab, &args.req("--agent")?).await,
         ("demo", "rekey") => demo::rekey(&lab, &args.req("--agent")?).await,
+        ("demo", "address-change") => {
+            let ip = args
+                .req("--source-ip")?
+                .parse()
+                .map_err(|_| Error::Usage("--source-ip must be an IP address".into()))?;
+            demo::address_change(&lab, &args.req("--agent")?, ip).await
+        }
+        ("demo", "restore-interrupted") => {
+            demo::restore_interrupted(&lab, &args.req("--agent")?, &args.req("--phase")?).await
+        }
         ("demo", "usb") => demo::usb(&lab, &args.req("--agent")?, &args.req("--fixture")?).await,
         ("demo", "url-check") => demo::url_check(&lab, &args.req("--agent")?, &args.req("--url")?).await,
         ("demo", "failover") => demo::failover(&lab, &args.req("--stop-node")?).await,
@@ -160,8 +172,9 @@ async fn main() -> ExitCode {
             "{}",
             include_str!("main.rs")
                 .lines()
-                .skip(3)
-                .take(11)
+                .skip_while(|l| !l.starts_with("//! ```text"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("//! ```"))
                 .map(|l| l.trim_start_matches("//! "))
                 .collect::<Vec<_>>()
                 .join("\n")

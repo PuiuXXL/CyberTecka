@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backoff;
 pub mod error;
+pub mod fault;
 pub mod fim;
 pub mod identity;
 pub mod local;
@@ -138,6 +140,7 @@ impl Agent {
 
 /// Ruleaza toate componentele agentului.
 pub async fn run(agent: Arc<Agent>) -> Result<()> {
+    fault::announce();
     let listener = security_common::admin::bind_private(&agent.cfg.local_socket())?;
     tokio::spawn(local::serve(Arc::clone(&agent), listener));
     tokio::spawn(fim::run(Arc::clone(&agent)));

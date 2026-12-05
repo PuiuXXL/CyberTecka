@@ -2,7 +2,7 @@
 
 Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backend`. Nimic nu este încă comis (modificările sunt în working tree). Data: 2026-12-05, Fedora (kernel 7.3.6), rustc 1.100.1, Podman 5.8.9 rootless, PostgreSQL 17 în container.
 
-**Concluzie:** fluxul complet cerut de criteriul final rulează pe o pornire curată, cu procese reale: mTLS+AHPQ → baseline aprobat → tampering → carantină impusă extern agentului → failover → restore verificat → sesiune nouă → reintegrare. USB și verificarea URL funcționează în limitele declarate. Rămân câteva puncte **parțiale** sau **NOT RUN**, enumerate mai jos. Nu prezint niciunul dintre ele ca trecut.
+**Concluzie:** fluxul complet cerut de criteriul final rulează pe o pornire curată, cu procese reale: mTLS+AHPQ → baseline aprobat → tampering → carantină impusă extern agentului → failover → restore verificat → sesiune nouă → reintegrare. USB și verificarea URL funcționează în limitele declarate. Toate cerințele obligatorii sunt implementate și testate. Rămân **NOT RUN** testul USB cu dispozitiv fizic și ClamAV (opțional); sunt enumerate mai jos și nu le prezint ca trecute.
 
 ## Etape
 
@@ -10,12 +10,12 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
 |---|---|---|
 | 0 Inventar și regresie | DONE | 111 teste inițiale verificate (nu doar raportate), exit 0 |
 | 1 Schelet Rust și transport real | DONE | 5 crate-uri noi, un singur workspace; AHPQ real între procese |
-| 2 Identitate, enrollment, mesaje | DONE, cu o excepție | schimbarea adresei IP nu e testată separat (doar loopback) |
-| 3 Persistență și failover | DONE, cu o abatere minoră | reîncercarea cozii în sesiune are interval fix de 5 s, fără jitter |
-| 4 Director monitorizat, Merkle, backup | DONE, cu o excepție | întreruperea restaurării nu e testată la nivel de proces |
+| 2 Identitate, enrollment, mesaje | DONE | inclusiv UUID păstrat după schimbarea adresei sursă (testat) |
+| 3 Persistență și failover | DONE | retrimitere fără ACK cu backoff și jitter 1–10 s |
+| 4 Director monitorizat, Merkle, backup | DONE | restore întrerupt prin cădere reală a agentului, reluat din jurnal (testat); audit per fișier șters |
 | 5 Politică și serviciu protejat | DONE | |
-| 6 USB și phishing | PARTIAL | adaptor uevent de kernel, nu libudev; test cu hardware NOT RUN; ClamAV (opțional) neimplementat |
-| 7 Comenzi, teste, livrare | DONE | harness 22/22 PASS |
+| 6 USB și phishing | DONE, cu NOT RUN | adaptor udevd (rezervă: kernel); testul cu dispozitiv fizic NOT RUN; ClamAV (opțional) neimplementat |
+| 7 Comenzi, teste, livrare | DONE | harness 24/24 PASS (Docker) |
 
 ## Etapa 0 — inventar
 
@@ -32,6 +32,7 @@ Protocolul AHPQ (`ahpq`: parametri, mesaje, derivări, exporteri, bariere, ratch
 - `tls::AuthorizedPeer::{Pinned, Allowlist}`. Câmpul `TlsSettings::authorized_peer` era înainte o singură amprentă. Cu `Allowlist`, lanțul, valabilitatea și EKU se verifică în handshake, iar aplicația autorizează certificatul (allowlist din DB) **înainte** de pornirea AHPQ. Un client TLS trebuie să folosească obligatoriu pin.
 - `tls::peer_leaf`, `node::accept_bob_authorized`, `node::serve_bob_authorized`. `accept_bob_stream` și `serve_bob` refolosesc aceeași cale, doar cu pin.
 - `pki::LabCa::{issue_leaf, from_pem, key_pem}`, `pki::{LeafSpec, LeafUsage}`, `pki::write_private` (acum public): certificate pe roluri și CA persistent.
+- `tls::connect_from`, `node::connect_alice_from` (adresă sursă opțională) și `TlsInfo::peer_addr`.
 
 Simbolurile folosite de servicii:
 
@@ -59,13 +60,13 @@ Simbolurile folosite de servicii:
 - [x] Toate cele 12 tipuri de mesaje. Envelope cu `schema_version`, `message_id`, `device_id`, `occurred_at`, tip și payload. `event_id` stabil, generat înainte de stocare. Comenzile au `command_id`, `expires_at`, `policy_version` și generația. Timpul de recepție se păstrează separat (`events.received_at`).
 - [x] Heartbeat 5 s, offline după 20 s, payload ≤ 64 KiB, chunk-uri ≤ 32 KiB. Dimensiunile se validează înainte de alocare. Un tip necunoscut produce o eroare controlată. Nu există execuție de shell.
 - [x] Trei agenți concurenți. UUID păstrat după restart. Certificate necunoscute, expirate, revocate, cu rol greșit, cu UUID fals sau rotite în afara allowlist-ului sunt respinse, la fel un nod neautorizat. Eroarea unui agent nu afectează celelalte sesiuni.
-- [ ] **Parțial:** „UUID păstrat după schimbarea adresei” nu e testat separat. Identitatea nu depinde de adresă prin construcție, dar laboratorul rulează doar pe loopback.
+- [x] UUID păstrat după schimbarea adresei: agentul se reconectează de pe `127.0.0.2` (câmpul opțional `source_ip`, `ahpq_transport::connect_alice_from`). Nodul înregistrează adresa peer a fiecărei conexiuni (migrația `0002`, `connections.peer_addr`). Același `device_id`, același enrollment, o singură intrare în registru (`demo address-change`).
 
 ### Etapa 3
 - [x] Două noduri (7401, 7402) și același PostgreSQL. DB conține dispozitive, conexiuni, evenimente, incidente, politici (tabela `policies`, v1), comenzi, manifesturi, bloburi, baseline-uri și audit, cu constrângeri unice.
 - [x] `connectivity` (calculată) este separată de `security_state`; starea inițială e `pending`; reconectarea nu scoate dispozitivul din carantină.
 - [x] Coadă SQLite (WAL, `synchronous=FULL`), maximum 10.000 evenimente / 50 MiB. Evenimentul se șterge doar la `EventAck`, trimis după commit. La umplere: contor + eveniment `QueueOverflow`, fără creștere în memorie.
-- [ ] **Abatere minoră:** reîncercarea în sesiune a evenimentelor fără ACK are interval fix de 5 s. Backoff-ul cu jitter 1–10 s se aplică doar reconectării.
+- [x] Retrimiterea evenimentelor fără ACK folosește backoff exponențial cu jitter în [1 s, 10 s], resetat la ACK. Modulul `endpoint-agent/src/backoff.rs` e comun cu reconectarea la noduri.
 - [x] At least once, cu deduplicare pe `(device_id, event_id)`. Evenimentul, starea, incidentul, comanda și auditul sunt scrise în aceeași tranzacție.
 - [x] Lease cu timpul DB: TTL 15 s, reînnoire la 5 s, generație monotonă. Orice scriere sau dispatch blochează rândul dispozitivului și verifică proprietarul, generația și expirarea (`store::fenced`). O conexiune veche este respinsă.
 - [x] Comenzile sunt persistate înainte de dispatch, cu stările `pending/sent/acked/failed/expired`; retransmiterea păstrează ID-ul și primește generația curentă. Agentul stochează rezultatele (idempotență) și verifică expirarea și generația. Restore-ul are jurnal de progres reluabil.
@@ -81,8 +82,11 @@ Simbolurile folosite de servicii:
 - [x] Baseline-ul e propus de agent, serverul recalculează rădăcina, iar aprobarea explicită (`approve-clean-baselines`) refuză orice diferență față de fixture. Baseline-urile sunt versionate și nu se actualizează automat.
 - [x] Bloburile și manifesturile stau în PostgreSQL. Publicarea e atomică doar după verificarea tuturor chunk-urilor; snapshot-urile incomplete sau corupte devin `failed` și nu pot fi restaurate.
 - [x] Restore numai din versiunea aprobată: copie de incident, hash verificat înainte de scriere, fișier temporar + `fsync` + `rename`, ștergerea fișierelor în plus, recalcularea rădăcinii. Starea rămâne `recovering` până la reintegrare.
-- [x] Fișierele șterse la restore apar în rezultatul comenzii (`commands.detail`) și în logul agentului. Auditul DB conține `restore_verified` / `restore_failed`, dar fără o intrare separată per fișier.
-- [ ] **Parțial:** „restore întrerupt” e acoperit doar de jurnalul reluabil și de testul DB (fără un rezultat verificat, reintegrarea e refuzată). Un test care oprește agentul în mijlocul restaurării nu există.
+- [x] Restore întrerupt, testat cu procese reale:
+  - Agentul pornit cu `AHPQ_FAULT_INJECT=restore-after-first-file` (modulul `fault.rs`) cade brusc după primul fișier restaurat.
+  - Dispozitivul rămâne `recovering`, fără restore verificat, cu directorul doar parțial restaurat, acces 403 și reintegrare refuzată.
+  - După repornire, nodul retransmite aceeași comandă, iar agentul reia din jurnal: verifică rădăcina, șterge fișierul neaprobat și urmează reintegrarea (`demo restore-interrupted --phase crash|resume`).
+- [x] Fișierele șterse la restore: `RestoreResult.removed` (cel mult 64 de căi validate, plus `removed_total`), iar nodul scrie câte o intrare `restore_removed_file` în `audit_log` pentru fiecare, în aceeași tranzacție.
 
 ### Etapa 5
 - [x] Politică deterministă și versionată (`policy.rs`). Evenimentele informative nu reduc starea. Escaladarea are loc doar în sus.
@@ -92,7 +96,8 @@ Simbolurile folosite de servicii:
 
 ### Etapa 6
 - [x] USB: adaptor real pe socket-ul `NETLINK_KOBJECT_UEVENT` (evenimentele kernelului, aceeași sursă consumată de udev), cu atribute din sysfs: tip, vendor, product, serial. Allowlist local; necunoscut → incident `usb_unknown` + `suspicious`. Nu montează, nu execută, nu blochează.
-- [ ] **Parțial:** adaptorul nu folosește libudev / grupul udevd (pe sistem lipsește `libudev-devel`, așa că am evitat o dependență C). Testul cu un dispozitiv fizic este **NOT RUN**: harness-ul doar confirmă că socket-ul uevent se deschide. Fixture-ul simulat trece prin aceeași normalizare și politică și este testat.
+- [x] Adaptorul ascultă grupul netlink udev, adică mesajele `libudev` emise de udevd după reguli, cu proprietăți ca `ID_SERIAL_SHORT`. Dacă udevd nu rulează, folosește grupul kernel. Expeditorul se verifică după port ID-ul netlink (udevd ≠ 0, kernel = 0). Parsarea e implementată direct, fără dependența C libudev.
+- [ ] **NOT RUN:** testul cu un dispozitiv USB fizic (fără hardware în harness). Harness-ul confirmă doar că monitorul real s-a deschis pe sursa `udevd`. Fixture-ul simulat trece prin aceeași normalizare și politică și este testat.
 - [ ] **NOT RUN / neimplementat:** scanarea ClamAV, opțională în specificație; `clamscan` nu e instalat.
 - [x] URL: `securityctl demo url-check` → socket privat al agentului → parser `url` (IDNA), doar HTTP/HTTPS, blocklist versionată, potrivire la limita etichetei. `login-demo.invalid` e blocat, `example.com` permis, `login-demo.invalid.evil.example` e `unknown`, un URL invalid e `malformed`. Userinfo, query și fragmentul sunt eliminate înainte de logare. Fără DNS, descărcare sau browser. Evenimentul ajunge prin AHPQ.
 
@@ -108,10 +113,10 @@ Simbolurile folosite de servicii:
 | `cargo test --locked --workspace` (Etapa 0, înainte de modificări) | 0 | 111 passed, 0 failed |
 | `cargo fmt --all -- --check` | 0 | ok |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | 0 | ok |
-| `cargo test --locked --workspace` (fără DB) | 0 | **132 passed, 0 failed, 7 ignored** (111 AHPQ + 21 noi) |
+| `cargo test --locked --workspace` (fără DB) | 0 | **134 passed, 0 failed, 7 ignored** (111 AHPQ + 23 noi) |
 | `cargo test -p security-node --test db_integration -- --ignored` (DB izolată) | 0 | **7 passed** |
-| `./scripts/test-mvp.sh` (Podman) | 0 | **22/22 pași PASS**, plus 2 note manuale (USB fizic, ClamAV) |
-| `AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh` (Docker) | 0 | **22/22 pași PASS**, aceleași 2 note manuale |
+| `./scripts/test-mvp.sh` (Podman, înainte de ultimele adăugări) | 0 | 22/22 pași PASS |
+| `AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh` (Docker, versiunea curentă) | 0 | **24/24 pași PASS**, plus 2 note manuale (USB fizic, ClamAV) |
 | `./scripts/demo-up.sh` + toate comenzile `demo` pe laboratorul obișnuit (`.demo/`) | 0 | rulate manual, toate PASS |
 
 Logurile: `.demo-test/report.md` (raportul harness-ului), `.demo-test/steps/*.log`, `.demo-test/.demo/logs/*.log`, `.demo/logs/*.log`. Toate sunt ignorate de Git.
@@ -124,11 +129,13 @@ Categorii: **unit** (`src/**`), **integration fără DB** (`cryptography/*/tests
 - **Rekey:** `a1: AHPQ epoch 0 -> 1 (Full Hybrid Rekey initiated by Alice)`, cu trafic confirmat înainte și după.
 - **Refuz acces:** `HTTP 403 ... "reasons":["state quarantined"]`, `["state recovering"]`, `["no recent heartbeat","no active lease"]`, `["device revoked","certificate not authorized"]`, și `HTTP 503 ["database unavailable"]`.
 - **Restore verificat:** `Merkle root of the restored directory equals approved baseline df2340908793`, apoi `reintegration refused before remediation: 1 unresolved incident(s); no online mTLS+AHPQ session started after the incident`, `a1 reintegrated: trusted`, `HTTP 200`.
+- **Restore întrerupt:** `fault injection: simulated crash point="restore-after-first-file"`, apoi după repornire `extra file removed from the demo directory path="dropper.sh"`, `restore finished verified=true`, `a2 reintegrated: trusted`, `HTTP 200`.
+- **Schimbarea adresei:** `a3 connected from 127.0.0.2:57019`, `a3 keeps device_id ... after the address change`, `a3 is still a single device in the registry`.
 - **Failover:** `a1/a2/a3 reconnected to node-b after 14.7s/15.7s/15.7s, generation 2->3, 2->3, 1->2`; device_id, stare și numărul de incidente neschimbate; cozile golite. Proprietarul vechi (`node-a` repornit) nu preia dispozitivele înapoi.
 
 ## Blocaje și condiții de mediu
 
-- Docker este runtime-ul preferat pentru PostgreSQL; `AHPQ_CONTAINER_RUNTIME=docker|podman` forțează alegerea. Harness-ul complet a trecut pe ambele runtime-uri cu aceleași comenzi: pe Podman rootless (când daemon-ul Docker era oprit) și pe Docker 29.10.1 (`AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh`: 22/22 PASS, exit 0, PostgreSQL în containerul Docker `ahpq-mvp-test-postgres`).
+- Docker este runtime-ul preferat pentru PostgreSQL; `AHPQ_CONTAINER_RUNTIME=docker|podman` forțează alegerea. Harness-ul complet a trecut pe ambele runtime-uri cu aceleași comenzi: pe Podman rootless (când daemon-ul Docker era oprit) și pe Docker 29.10.1 (`AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh`: 24/24 PASS, exit 0, PostgreSQL în containerul Docker `ahpq-mvp-test-postgres`).
 - `AGENTS.md` lipsește. `psql`, `sqlite3`, `clamscan` și `libudev` (pkg-config) nu sunt instalate.
 - Imaginea `docker.io/library/postgres:17-alpine` a fost descărcată o singură dată.
 
@@ -141,9 +148,5 @@ Categorii: **unit** (`src/**`), **integration fără DB** (`cryptography/*/tests
 
 ## Pașii următori
 
-1. Test de proces care oprește agentul în mijlocul unui restore și verifică reluarea din jurnal.
-2. Jitter 1–10 s și pentru reîncercarea evenimentelor fără ACK din interiorul sesiunii.
-3. Intrare de audit DB per fișier șters la restore.
-4. Test de identitate cu altă adresă sursă (de exemplu `127.0.0.2`).
-5. Adaptor libudev / grupul udevd și testul cu dispozitiv USB fizic; opțional ClamAV.
-6. Loguri JSON, dacă sunt necesare pentru un SIEM.
+1. Testul USB cu un dispozitiv fizic (manual, pe hardware real).
+2. Opțional: scanarea ClamAV (după instalarea `clamscan`), enrollment cu CSR generat pe endpoint, loguri JSON pentru un SIEM, CI care rulează `scripts/test-mvp.sh`.

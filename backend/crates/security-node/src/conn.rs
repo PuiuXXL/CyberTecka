@@ -141,7 +141,17 @@ async fn establish(conn: &mut Conn, auth: &DeviceAuth) -> Result<Option<Fence>> 
         return Err(NodeError::Refused("first message must be Hello".into()));
     };
     let node_name = conn.state.name.clone();
-    match store::acquire_lease(&conn.state.db, auth.device_id, auth.fingerprint, &node_name, LEASE_TTL).await? {
+    let peer = conn.node.tls_info().peer_addr.map(|a| a.to_string());
+    match store::acquire_lease(
+        &conn.state.db,
+        auth.device_id,
+        auth.fingerprint,
+        &node_name,
+        peer.as_deref(),
+        LEASE_TTL,
+    )
+    .await?
+    {
         Acquired::Busy { retry_after_s } => {
             tracing::info!(device = %auth.device_id, retry_after_s, "lease held by another node");
             conn.status(LeaseStatus::Busy { retry_after_s }, SecurityState::Pending, 0)

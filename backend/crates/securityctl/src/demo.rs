@@ -235,52 +235,78 @@ async fn wait_state(lab: &Lab, agent: &str, state: &str, timeout: Duration) -> R
     Ok(d)
 }
 
-/// `demo integrity --agent a1`.
-pub async fn integrity(lab: &Lab, agent: &str) -> Result<()> {
-    let cfg = lab.agent(agent)?;
-    let before = client::device(lab, agent).await?;
-    check(
-        before.security_state == "trusted",
-        format!("{agent} starts trusted ({})", before.security_state),
-    )?;
-    expect_access(lab, agent, 200).await?;
+/// Fisierul suplimentar adaugat de scenariul de restaurare intrerupta.
+pub const EXTRA_PATH: &str = "dropper.sh";
 
+async fn starts_trusted(lab: &Lab, agent: &str) -> Result<()> {
+    let d = client::device(lab, agent).await?;
+    check(
+        d.security_state == "trusted",
+        format!("{agent} starts trusted ({})", d.security_state),
+    )?;
+    expect_access(lab, agent, 200).await
+}
+
+/// Modificare neaprobata (si, optional, un fisier in plus) -> carantina si acces refuzat.
+async fn tamper(lab: &Lab, agent: &str, add_extra: bool) -> Result<()> {
+    let cfg = lab.agent(agent)?;
     let target = cfg.monitored_dir.join(TAMPER_PATH);
     let mut content = std::fs::read(&target)?;
-    content.extend_from_slice(b"\n# unauthorized change injected by the integrity demo\n");
+    content.extend_from_slice(b"\n# unauthorized change injected by the demo\n");
     std::fs::write(&target, content)?;
     pass(format!("tampered {}", target.display()));
+    if add_extra {
+        std::fs::write(
+            cfg.monitored_dir.join(EXTRA_PATH),
+            b"#!/bin/sh\necho inert demo payload\n",
+        )?;
+        pass(format!("added unapproved file {EXTRA_PATH}"));
+    }
     let q = wait_state(lab, agent, "quarantined", Duration::from_secs(40)).await?;
     check(
         q.open_incidents > 0,
         format!("incident opened ({} open)", q.open_incidents),
     )?;
-    expect_access(lab, agent, 403).await?;
+    expect_access(lab, agent, 403).await
+}
 
-    let restore_requested = Utc::now();
-    pass(client::node_done(lab, &NodeRequest::Restore { device: agent.into() }).await?);
+async fn local_root(lab: &Lab, agent: &str) -> Result<Hex32> {
+    let monitored = lab.agent(agent)?.monitored_dir.clone();
+    let m = tokio::task::spawn_blocking(move || snapshot::manifest(&SafeDir::open(&monitored)?))
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))??;
+    Ok(Hex32(m.root()))
+}
+
+/// Restaurarea verificata: radacina intregului director egala cu baseline-ul,
+/// fisierul suplimentar sters, dispozitivul inca blocat.
+async fn verify_restored(lab: &Lab, agent: &str) -> Result<()> {
+    // Cererea de restore sterge `restore_verified_at`; o valoare noua inseamna aceasta restaurare.
     let restored = wait_until("verified restore", Duration::from_secs(60), || async {
         let d = client::device(lab, agent).await?;
-        Ok(d.restore_verified_at.filter(|t| *t > restore_requested).map(|_| d))
+        Ok(d.restore_verified_at.map(|_| d))
     })
     .await?;
     check(
         restored.security_state == "recovering",
         format!("{agent} stays blocked as recovering after restore"),
     )?;
-    let monitored = cfg.monitored_dir.clone();
-    let local = tokio::task::spawn_blocking(move || snapshot::manifest(&SafeDir::open(&monitored)?))
-        .await
-        .map_err(|e| Error::Failed(e.to_string()))??;
     check(
-        Some(Hex32(local.root())) == restored.baseline_root,
+        Some(local_root(lab, agent).await?) == restored.baseline_root,
         format!(
             "Merkle root of the restored directory equals approved baseline {}",
             short(&restored.baseline_root)
         ),
     )?;
-    expect_access(lab, agent, 403).await?;
+    check(
+        !lab.agent(agent)?.monitored_dir.join(EXTRA_PATH).exists(),
+        "no unapproved extra file left in the demo directory",
+    )?;
+    expect_access(lab, agent, 403).await
+}
 
+/// Reintegrare: refuzata fara preconditii, apoi sesiune noua, remediere, reintegrare, acces.
+async fn reintegrate_after_incident(lab: &Lab, agent: &str) -> Result<()> {
     match client::node_done(lab, &NodeRequest::Reintegrate { device: agent.into() }).await {
         Err(Error::Failed(reason)) => pass(format!("reintegration refused before remediation: {reason}")),
         other => {
@@ -301,6 +327,66 @@ pub async fn integrity(lab: &Lab, agent: &str) -> Result<()> {
     pass(client::node_done(lab, &NodeRequest::ResolveIncidents { device: agent.into() }).await?);
     pass(client::node_done(lab, &NodeRequest::Reintegrate { device: agent.into() }).await?);
     expect_access(lab, agent, 200).await
+}
+
+/// `demo integrity --agent a1`.
+pub async fn integrity(lab: &Lab, agent: &str) -> Result<()> {
+    starts_trusted(lab, agent).await?;
+    tamper(lab, agent, false).await?;
+    pass(client::node_done(lab, &NodeRequest::Restore { device: agent.into() }).await?);
+    verify_restored(lab, agent).await?;
+    reintegrate_after_incident(lab, agent).await
+}
+
+/// `demo restore-interrupted --agent a2 --phase crash|resume`.
+///
+/// `crash`: agentul ruleaza cu `AHPQ_FAULT_INJECT=restore-after-first-file`
+/// si se opreste brusc dupa primul fisier restaurat. Dispozitivul trebuie sa
+/// ramana blocat, fara restaurare verificata si fara reintegrare.
+/// `resume`: dupa repornirea agentului (de catre script), restaurarea se reia
+/// din jurnal la retransmiterea aceleiasi comenzi si se verifica integral.
+pub async fn restore_interrupted(lab: &Lab, agent: &str, phase: &str) -> Result<()> {
+    match phase {
+        "crash" => {
+            starts_trusted(lab, agent).await?;
+            tamper(lab, agent, true).await?;
+            pass(client::node_done(lab, &NodeRequest::Restore { device: agent.into() }).await?);
+            let d = wait_until("agent crash during restore", Duration::from_secs(40), || async {
+                let d = client::device(lab, agent).await?;
+                Ok((d.connectivity == "offline").then_some(d))
+            })
+            .await?;
+            pass(format!(
+                "{agent} went offline in the middle of the restore (injected crash)"
+            ));
+            check(
+                d.security_state == "recovering",
+                format!("{agent} stays recovering ({})", d.security_state),
+            )?;
+            check(
+                d.restore_verified_at.is_none(),
+                "no verified restore recorded for the interrupted run",
+            )?;
+            check(
+                Some(local_root(lab, agent).await?) != d.baseline_root,
+                "demo directory is only partially restored (root differs from baseline)",
+            )?;
+            expect_access(lab, agent, 403).await?;
+            match client::node_done(lab, &NodeRequest::Reintegrate { device: agent.into() }).await {
+                Err(Error::Failed(reason)) => {
+                    pass(format!("reintegration refused after the interrupted restore: {reason}"));
+                    Ok(())
+                }
+                other => check(false, format!("reintegration must be refused: {other:?}")),
+            }
+        }
+        "resume" => {
+            verify_restored(lab, agent).await?;
+            pass(format!("{agent} resumed the restore from its journal after restart"));
+            reintegrate_after_incident(lab, agent).await
+        }
+        other => Err(Error::Usage(format!("--phase must be crash or resume, not '{other}'"))),
+    }
 }
 
 async fn drained(lab: &Lab, agent: &str) -> Result<()> {
@@ -331,6 +417,45 @@ pub async fn rekey(lab: &Lab, agent: &str) -> Result<()> {
     drained(lab, agent).await?;
     pass(format!("{agent}: traffic after rekey delivered and acknowledged"));
     Ok(())
+}
+
+/// `demo address-change --agent a3 --source-ip 127.0.0.2`: dupa repornirea
+/// agentului cu alta adresa sursa (de catre script), aceeasi identitate.
+pub async fn address_change(lab: &Lab, agent: &str, source_ip: std::net::IpAddr) -> Result<()> {
+    let cfg = lab.agent(agent)?;
+    let id_file = cfg.private_dir.join("device_id");
+    let device_id = std::fs::read_to_string(&id_file)?.trim().to_string();
+    let d = wait_until(
+        &format!("{agent} online from {source_ip}"),
+        Duration::from_secs(60),
+        || async {
+            let d = client::device(lab, agent).await?;
+            let from_new = d
+                .peer_addr
+                .as_deref()
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|a| a.ip() == source_ip);
+            Ok((d.connectivity == "online" && from_new).then_some(d))
+        },
+    )
+    .await?;
+    pass(format!(
+        "{agent} connected from {}",
+        d.peer_addr.as_deref().unwrap_or("-")
+    ));
+    check(
+        d.device_id.to_string() == device_id,
+        format!("{agent} keeps device_id {device_id} after the address change"),
+    )?;
+    check(
+        d.enrollment == "active",
+        format!("{agent} keeps its enrollment (no re-enrollment)"),
+    )?;
+    let (_, devices) = client::status(lab).await?;
+    check(
+        devices.iter().filter(|x| x.name == agent).count() == 1,
+        format!("{agent} is still a single device in the registry"),
+    )
 }
 
 /// `demo usb --agent a2 --fixture unknown`.

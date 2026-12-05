@@ -104,7 +104,39 @@ step e2e "agent restart keeps UUID and enrollment" restart_agent_keeps_identity
 restart_node_b() { stop_proc node-b && start_node node-b && ctl demo wait-ready --timeout 90; }
 step e2e "node restart keeps data" restart_node_b
 
+# Schimbarea adresei: agentul se conecteaza de pe 127.0.0.2, aceeasi identitate.
+address_change() {
+    local cfg="$T/config/demo/agent-a3.json" rc=0
+    stop_proc agent-a3 || return 1
+    sed -i 's/^  "name": "a3",$/  "name": "a3",\n  "source_ip": "127.0.0.2",/' "$cfg"
+    grep -- '"source_ip"' "$cfg" >/dev/null || return 1
+    start_agent a3 || return 1
+    ctl demo address-change --agent a3 --source-ip 127.0.0.2 || rc=1
+    stop_proc agent-a3
+    sed -i '/"source_ip": "127.0.0.2",/d' "$cfg"
+    start_agent a3 && ctl demo wait-ready --timeout 90 || rc=1
+    return "$rc"
+}
+step e2e "agent address change keeps UUID and enrollment" address_change
+
 step e2e "integrity: tamper -> quarantine -> restore -> new session -> reintegrate" ctl demo integrity --agent a1
+# Restaurare intrerupta: agentul cade (fault injection) dupa primul fisier,
+# apoi este repornit si reia restaurarea din jurnal.
+restore_interrupted() {
+    stop_proc agent-a2 || return 1
+    (export AHPQ_FAULT_INJECT=restore-after-first-file && start_agent a2) || return 1
+    ctl demo wait-ready --timeout 90 || return 1
+    ctl demo restore-interrupted --agent a2 --phase crash || return 1
+    sleep 1
+    if is_running agent-a2; then
+        echo "agent-a2 is still running after the injected crash"
+        return 1
+    fi
+    grep -- "fault injection: simulated crash" "$LOG_DIR/agent-a2.log" >/dev/null || return 1
+    start_agent a2 || return 1
+    ctl demo restore-interrupted --agent a2 --phase resume
+}
+step fault-injection "restore interrupted by agent crash, resumed from journal" restore_interrupted
 step e2e "USB simulated unknown -> incident, access denied" ctl demo usb --agent a2 --fixture unknown
 step e2e "USB simulated allowed -> no incident" ctl demo usb --agent a1 --fixture allowed
 step e2e "URL blocked -> suspicious" ctl demo url-check --agent a3 --url https://login-demo.invalid/
@@ -157,8 +189,9 @@ revoked() {
 step fault-injection "revocation -> access refused, session closed, no reconnect" revoked
 
 # USB real (udev/uevent): adaptorul ruleaza; testul cu hardware fizic este separat.
-if grep -q "USB uevent monitor listening" "$LOG_DIR/agent-a1.log"; then
-    note manual "USB real udev adapter" INFO "kernel uevent socket opened by agents; physical device plug test NOT RUN (no hardware interaction in automated harness)"
+if usb_line="$(grep "USB uevent monitor listening" "$LOG_DIR/agent-a1.log" | tail -1)" && [ -n "$usb_line" ]; then
+    usb_source="$(echo "$usb_line" | grep -o 'source="[^"]*"' | head -1)"
+    note manual "USB real udev adapter" INFO "netlink monitor opened by agents (${usb_source:-source unknown}); physical device plug test NOT RUN (no hardware interaction in automated harness)"
 else
     note manual "USB real udev adapter" "NOT RUN" "netlink uevent socket unavailable in this environment"
 fi

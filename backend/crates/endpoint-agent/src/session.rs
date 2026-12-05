@@ -15,16 +15,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ahpq::protocol::SessionConfig;
-use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, connect_alice};
+use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, connect_alice_from};
 use chrono::Utc;
 use security_common::config::{self, NodeEndpoint, Pins};
-use security_common::limits::{BACKOFF_MAX, BACKOFF_MIN, HEARTBEAT_INTERVAL, NODE_SILENCE_LIMIT, REQUEST_TIMEOUT};
+use security_common::limits::{BACKOFF_MAX, HEARTBEAT_INTERVAL, NODE_SILENCE_LIMIT, REQUEST_TIMEOUT};
 use security_common::link::{self, Incoming, Reassembler};
 use security_common::msg::{
     Body, Command, CommandAction, CommandOutcome, CommandResult, Envelope, Heartbeat, Hello, LeaseStatus,
 };
 use uuid::Uuid;
 
+use crate::backoff::{Backoff, with_jitter};
 use crate::error::{AgentError, Result};
 use crate::{Agent, transfer};
 
@@ -41,42 +42,37 @@ enum End {
     Lost(String),
 }
 
-/// Backoff cu jitter, limitat la [1 s, 10 s].
-fn jitter(base: Duration) -> Duration {
-    let b = ahpq::rng::random_array::<2>(&mut ahpq::rng::OsRandom).unwrap_or_default();
-    let extra = u64::from(u16::from_le_bytes(b)) % 1000;
-    (base + Duration::from_millis(extra)).clamp(BACKOFF_MIN, BACKOFF_MAX)
-}
-
 /// Bucla de conectare si failover (nu se termina).
 pub async fn run(agent: Arc<Agent>) {
     let mut index = 0usize;
-    let mut failures = 0u32;
+    let mut backoff = Backoff::new();
     loop {
         let endpoint = agent.cfg.nodes[index % agent.cfg.nodes.len()].clone();
         let end = match connect_and_serve(&agent, &endpoint).await {
             Ok(end) => end,
             Err(e) => End::Lost(e.to_string()),
         };
+        // O sesiune stabilita incheie seria de esecuri anterioare.
+        if agent.link_status().node.is_some() {
+            backoff.reset();
+        }
         agent.update_link(|l| {
             l.node = None;
             l.generation = None;
         });
         let wait = match end {
             End::Reconnect => {
-                failures = 0;
                 tracing::info!(node = %endpoint.name, "reconnecting for a new session");
                 continue;
             }
             End::Busy(after) => {
                 tracing::info!(node = %endpoint.name, retry_in = ?after, "lease held elsewhere; waiting");
-                jitter(after.min(BACKOFF_MAX - Duration::from_secs(1)))
+                with_jitter(after.min(BACKOFF_MAX - Duration::from_secs(1)))
             }
             End::Lost(reason) => {
-                failures = failures.saturating_add(1);
                 index += 1;
                 tracing::warn!(node = %endpoint.name, reason, "session lost; failing over");
-                jitter(BACKOFF_MIN * 2u32.saturating_pow(failures.min(3)) / 2)
+                backoff.next_delay()
             }
         };
         tokio::time::sleep(wait).await;
@@ -103,6 +99,9 @@ struct Session<'a> {
     reasm: Reassembler,
     generation: i64,
     inflight: HashSet<Uuid>,
+    /// Retrimiterea evenimentelor fara ACK: backoff cu jitter 1-10 s.
+    retry: Backoff,
+    next_retry: Option<Instant>,
     last_rx: Instant,
 }
 
@@ -143,7 +142,8 @@ impl Session<'_> {
     }
 
     /// Trimite evenimentele neconfirmate (fereastra limitata); raman in coada
-    /// pana la `EventAck`.
+    /// pana la `EventAck`. Daca exista evenimente in zbor, programeaza
+    /// retrimiterea cu backoff si jitter.
     async fn flush(&mut self) -> Result<()> {
         for q in self.agent.store.pending(INFLIGHT_WINDOW).await? {
             if self.inflight.len() as u32 >= INFLIGHT_WINDOW {
@@ -155,7 +155,19 @@ impl Session<'_> {
                 link::send(&self.node, &env).await?;
             }
         }
+        if !self.inflight.is_empty() && self.next_retry.is_none() {
+            self.next_retry = Some(Instant::now() + self.retry.next_delay());
+        }
         Ok(())
+    }
+
+    /// At least once: ce nu a primit ACK pana la termen se retrimite, cu
+    /// intervale crescatoare (1-10 s, cu jitter).
+    async fn retry_unacked(&mut self) -> Result<()> {
+        tracing::info!(unacked = self.inflight.len(), "retransmitting unacknowledged events");
+        self.inflight.clear();
+        self.next_retry = None;
+        self.flush().await
     }
 
     async fn result(&self, command_id: Uuid, outcome: CommandOutcome, detail: String) -> Result<()> {
@@ -250,6 +262,10 @@ impl Session<'_> {
                 for id in &ack.event_ids {
                     self.inflight.remove(id);
                 }
+                if self.inflight.is_empty() {
+                    self.next_retry = None;
+                    self.retry.reset();
+                }
                 self.flush().await?;
                 Ok(None)
             }
@@ -271,13 +287,15 @@ impl Session<'_> {
 
 async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End> {
     let tls = settings(agent, endpoint)?;
-    let node = connect_alice(endpoint.addr, &tls, SessionConfig::default()).await?;
+    let node = connect_alice_from(endpoint.addr, agent.cfg.source_ip, &tls, SessionConfig::default()).await?;
     let mut s = Session {
         agent,
         node,
         reasm: Reassembler::default(),
         generation: 0,
         inflight: HashSet::new(),
+        retry: Backoff::new(),
+        next_retry: None,
         last_rx: Instant::now(),
     };
     s.send(Body::Hello(Hello {
@@ -305,7 +323,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
         l.generation = Some(s.generation);
     });
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    s.flush().await?;
     loop {
         enum Tick {
             In(Result<Option<Envelope>>),
@@ -313,11 +331,13 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
             Flush,
             Retry,
         }
+        let retry_at = s.next_retry.map(tokio::time::Instant::from_std);
         let tick = tokio::select! {
             r = s.recv() => Tick::In(r),
             _ = heartbeat.tick() => Tick::Heartbeat,
             () = agent.wake.notified() => Tick::Flush,
-            _ = retry.tick() => Tick::Retry,
+            () = async { tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)).await },
+                if retry_at.is_some() => Tick::Retry,
         };
         let end = match tick {
             Tick::In(r) => match r? {
@@ -337,9 +357,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End
                 None
             }
             Tick::Retry => {
-                // At least once: ce nu a primit ACK se retrimite periodic.
-                s.inflight.clear();
-                s.flush().await?;
+                s.retry_unacked().await?;
                 None
             }
         };

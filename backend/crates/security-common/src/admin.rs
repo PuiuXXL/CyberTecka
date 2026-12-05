@@ -115,6 +115,8 @@ pub struct DeviceStatus {
     pub generation: Option<i64>,
     /// Inceputul sesiunii curente.
     pub session_started_at: Option<DateTime<Utc>>,
+    /// Adresa TCP a agentului in sesiunea curenta (identitatea nu depinde de ea).
+    pub peer_addr: Option<String>,
     /// Ultimul heartbeat.
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     /// Radacina observata.

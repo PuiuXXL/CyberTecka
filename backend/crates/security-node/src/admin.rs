@@ -218,34 +218,38 @@ async fn enroll(state: &NodeState, device_id: Uuid, name: &str, fp: Hex32, rotat
     Ok(done(format!("{name} enrolled as {device_id}"), None))
 }
 
+#[derive(sqlx::FromRow)]
+struct StatusRow {
+    device_id: Uuid,
+    name: String,
+    enrollment: String,
+    security_state: String,
+    owner_node: Option<String>,
+    generation: Option<i64>,
+    session_started_at: Option<DateTime<Utc>>,
+    peer_addr: Option<String>,
+    last_heartbeat_at: Option<DateTime<Utc>>,
+    observed_root: Option<Vec<u8>>,
+    baseline_version: Option<i32>,
+    baseline_root: Option<Vec<u8>>,
+    open_incidents: i64,
+    restore_verified_at: Option<DateTime<Utc>>,
+    queue_depth: Option<i64>,
+    ahpq_epoch: Option<i64>,
+    online: bool,
+}
+
 async fn status(state: &NodeState) -> Result<NodeResponse> {
-    type Row = (
-        Uuid,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        Option<Vec<u8>>,
-        Option<i32>,
-        Option<Vec<u8>>,
-        i64,
-        Option<DateTime<Utc>>,
-        Option<i64>,
-        Option<i64>,
-        bool,
-    );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<StatusRow> = sqlx::query_as(
         "SELECT d.device_id, d.name, d.enrollment, d.security_state, \
-                CASE WHEN l.expires_at > now() THEN l.owner_node END, \
-                CASE WHEN l.expires_at > now() THEN l.generation END, \
-                CASE WHEN l.expires_at > now() THEN l.session_started_at END, \
-                d.last_heartbeat_at, d.observed_root, b.version, b.root, \
-                (SELECT count(*) FROM incidents i WHERE i.device_id = d.device_id AND i.resolved_at IS NULL), \
+                CASE WHEN l.expires_at > now() THEN l.owner_node END AS owner_node, \
+                CASE WHEN l.expires_at > now() THEN l.generation END AS generation, \
+                CASE WHEN l.expires_at > now() THEN l.session_started_at END AS session_started_at, \
+                CASE WHEN l.expires_at > now() THEN c.peer_addr END AS peer_addr, \
+                d.last_heartbeat_at, d.observed_root, b.version AS baseline_version, b.root AS baseline_root, \
+                (SELECT count(*) FROM incidents i WHERE i.device_id = d.device_id AND i.resolved_at IS NULL) AS open_incidents, \
                 d.restore_verified_at, d.queue_depth, c.ahpq_epoch, \
-                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $1)) IS TRUE \
+                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $1)) IS TRUE AS online \
          FROM devices d \
          LEFT JOIN device_leases l ON l.device_id = d.device_id \
          LEFT JOIN connections c ON c.connection_id = l.connection_id \
@@ -259,22 +263,23 @@ async fn status(state: &NodeState) -> Result<NodeResponse> {
     let devices = rows
         .into_iter()
         .map(|r| DeviceStatus {
-            device_id: r.0,
-            name: r.1,
-            enrollment: r.2,
-            security_state: r.3,
-            owner_node: r.4,
-            generation: r.5,
-            session_started_at: r.6,
-            last_heartbeat_at: r.7,
-            observed_root: h(r.8),
-            baseline_version: r.9,
-            baseline_root: h(r.10),
-            open_incidents: r.11,
-            restore_verified_at: r.12,
-            queue_depth: r.13,
-            ahpq_epoch: r.14,
-            connectivity: if r.15 { "online" } else { "offline" }.to_string(),
+            device_id: r.device_id,
+            name: r.name,
+            enrollment: r.enrollment,
+            security_state: r.security_state,
+            connectivity: if r.online { "online" } else { "offline" }.to_string(),
+            owner_node: r.owner_node,
+            generation: r.generation,
+            session_started_at: r.session_started_at,
+            peer_addr: r.peer_addr,
+            last_heartbeat_at: r.last_heartbeat_at,
+            observed_root: h(r.observed_root),
+            baseline_version: r.baseline_version,
+            baseline_root: h(r.baseline_root),
+            open_incidents: r.open_incidents,
+            restore_verified_at: r.restore_verified_at,
+            queue_depth: r.queue_depth,
+            ahpq_epoch: r.ahpq_epoch,
         })
         .collect();
     Ok(NodeResponse::Status {

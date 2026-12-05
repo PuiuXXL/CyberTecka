@@ -150,6 +150,7 @@ pub async fn acquire_lease(
     device_id: Uuid,
     fingerprint: Hex32,
     node: &str,
+    peer_addr: Option<&str>,
     ttl: Duration,
 ) -> Result<Acquired> {
     let mut tx = db.begin().await?;
@@ -190,13 +191,16 @@ pub async fn acquire_lease(
     .bind(device_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("INSERT INTO connections (connection_id, device_id, node, generation) VALUES ($1, $2, $3, $4)")
-        .bind(connection_id)
-        .bind(device_id)
-        .bind(node)
-        .bind(generation)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO connections (connection_id, device_id, node, generation, peer_addr) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(connection_id)
+    .bind(device_id)
+    .bind(node)
+    .bind(generation)
+    .bind(peer_addr)
+    .execute(&mut *tx)
+    .await?;
     audit(
         &mut tx,
         node,
@@ -767,12 +771,27 @@ pub async fn record_restore_result(db: &PgPool, f: &Fence, r: &RestoreResult) ->
         .execute(&mut *tx)
         .await?;
     }
+    for path in &r.removed {
+        audit(
+            &mut tx,
+            &f.node,
+            Some(f.device_id),
+            "restore_removed_file",
+            json!({ "command_id": r.command_id, "path": path }),
+        )
+        .await?;
+    }
     audit(
         &mut tx,
         &f.node,
         Some(f.device_id),
         if verified { "restore_verified" } else { "restore_failed" },
-        json!({ "command_id": r.command_id, "root": r.root }),
+        json!({
+            "command_id": r.command_id,
+            "root": r.root,
+            "removed_total": r.removed_total,
+            "removed_reported": r.removed.len(),
+        }),
     )
     .await?;
     tx.commit().await?;

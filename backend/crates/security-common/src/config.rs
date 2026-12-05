@@ -3,7 +3,7 @@
 //! date se citeste din variabila de mediu numita in configuratie.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use ahpq_transport::pki::{self, Credentials};
@@ -104,6 +104,10 @@ pub struct AgentConfig {
     pub url_blocklist: PathBuf,
     /// Porneste ascultatorul real de evenimente udev/uevent.
     pub usb_monitor: bool,
+    /// Adresa sursa locala pentru conexiunile catre noduri (optional; gazde
+    /// cu mai multe adrese). Identitatea nu depinde de ea.
+    #[serde(default)]
+    pub source_ip: Option<IpAddr>,
 }
 
 impl AgentConfig {

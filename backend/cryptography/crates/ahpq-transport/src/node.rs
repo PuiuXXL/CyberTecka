@@ -7,7 +7,7 @@
 //! Cererile aplicatiei stau intr-o coada bounded si nu primesc secvente
 //! inainte de serializare.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,8 +124,18 @@ where
 
 /// Alice: conectare mTLS, autorizarea lui Bob, contextul AHPQ si pornirea nodului.
 pub async fn connect_alice(addr: SocketAddr, settings: &TlsSettings, config: SessionConfig) -> Result<NodeHandle> {
-    let stream = tls::connect(addr, settings).await?;
-    let (ctx, info) = {
+    connect_alice_from(addr, None, settings, config).await
+}
+
+/// Ca [`connect_alice`], cu adresa sursa locala aleasa explicit.
+pub async fn connect_alice_from(
+    addr: SocketAddr,
+    source: Option<IpAddr>,
+    settings: &TlsSettings,
+    config: SessionConfig,
+) -> Result<NodeHandle> {
+    let stream = tls::connect_from(addr, source, settings).await?;
+    let (ctx, mut info) = {
         let (_, conn) = stream.get_ref();
         tls::session_context(
             &**conn,
@@ -134,6 +144,7 @@ pub async fn connect_alice(addr: SocketAddr, settings: &TlsSettings, config: Ses
             &settings.authorized_peer,
         )?
     };
+    info.peer_addr = Some(addr);
     let session = Session::with_os_rng(Role::Alice, ctx, config)?;
     Ok(spawn(stream, session, info))
 }
@@ -171,10 +182,11 @@ where
     A: FnOnce(CertificateDer<'static>) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    let peer_addr = tcp.peer_addr().ok();
     let stream = tls::accept(tcp, settings).await?;
     let peer = tls::peer_leaf(&**stream.get_ref().1)?;
     let authorized = authorize(peer).await?;
-    let (ctx, info) = {
+    let (ctx, mut info) = {
         let (_, conn) = stream.get_ref();
         tls::session_context(
             &**conn,
@@ -183,6 +195,7 @@ where
             &settings.authorized_peer,
         )?
     };
+    info.peer_addr = peer_addr;
     let session = Session::with_os_rng(Role::Bob, ctx, config)?;
     Ok((spawn(stream, session, info), authorized))
 }

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use ahpq_transport::NodeHandle;
 use security_common::fsafe::SafeDir;
-use security_common::limits::{MAX_CHUNK, MAX_FILE_SIZE};
+use security_common::limits::{MAX_CHUNK, MAX_FILE_SIZE, MAX_REPORTED_CHANGES};
 use security_common::link;
 use security_common::merkle::{Manifest, ManifestEntry, file_hash};
 use security_common::msg::{
@@ -242,18 +242,22 @@ async fn maybe_apply(agent: &Agent, node: &NodeHandle, command_id: Uuid) -> Resu
     };
     let result = match applied {
         Ok((root, removed)) => {
-            let verified = root == spec.root;
+            for path in &removed {
+                tracing::info!(command = %command_id, path, "extra file removed from the demo directory");
+            }
             let detail = format!(
-                "restored baseline v{} ({} files); removed extra files: [{}]; incident copy kept in state/incidents/{command_id}",
+                "restored baseline v{} ({} files, {} extra removed); incident copy kept in state/incidents/{command_id}",
                 spec.version,
                 spec.file_count,
-                removed.join(", ")
+                removed.len()
             );
             RestoreResult {
                 command_id,
                 root,
-                verified,
-                detail: detail.chars().take(500).collect(),
+                verified: root == spec.root,
+                removed_total: removed.len() as u32,
+                removed: removed.into_iter().take(MAX_REPORTED_CHANGES).collect(),
+                detail,
             }
         }
         Err(e) => {
@@ -262,6 +266,8 @@ async fn maybe_apply(agent: &Agent, node: &NodeHandle, command_id: Uuid) -> Resu
                 command_id,
                 root: Hex32([0; 32]),
                 verified: false,
+                removed: Vec::new(),
+                removed_total: 0,
                 detail: e.to_string().chars().take(500).collect(),
             }
         }
@@ -308,7 +314,7 @@ fn apply(
         }
         std::fs::write(target, data)?;
     }
-    for e in manifest.entries() {
+    for (i, e) in manifest.entries().iter().enumerate() {
         let data = if e.size == 0 {
             Vec::new()
         } else {
@@ -322,6 +328,9 @@ fn apply(
             )));
         }
         dir.write_file_atomic(&e.path, &data)?;
+        if i == 0 {
+            crate::fault::crash_point(crate::fault::RESTORE_AFTER_FIRST_FILE);
+        }
     }
     let wanted: std::collections::BTreeSet<&str> = manifest.entries().iter().map(|e| e.path.as_str()).collect();
     let mut removed = Vec::new();

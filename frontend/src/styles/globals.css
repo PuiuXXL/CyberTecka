@@ -1,0 +1,139 @@
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "tailwindcss";
+@import "@xyflow/react/dist/base.css";
+
+/*
+ * Tema: neutru inchis, o singura familie de font, culoare numai cu sens.
+ * trusted = verde, suspicious = chihlimbar, quarantined = rosu,
+ * offline = gri, criptografie = violet, recuperare = cyan.
+ */
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #08090b;
+  --color-surface: #0e1013;
+  --color-surface-2: #13161a;
+  --color-surface-3: #1a1e23;
+  --color-line: rgb(255 255 255 / 0.065);
+  --color-line-strong: rgb(255 255 255 / 0.11);
+
+  --color-fg: #e7e9ec;
+  --color-fg-muted: #a0a6ae;
+  --color-fg-subtle: #6e747c;
+  --color-fg-faint: #474c53;
+
+  --color-trusted: #3dd68c;
+  --color-suspicious: #f5a524;
+  --color-quarantined: #f2555a;
+  --color-recovering: #3fc6e0;
+  --color-crypto: #a593ff;
+  --color-offline: #7b828b;
+  --color-neutral: #a0a6ae;
+
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-canvas text-fg font-sans antialiased;
+    font-feature-settings: "ss01", "cv11";
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: rgb(165 147 255 / 0.3);
+  }
+  :focus-visible {
+    outline: 1.5px solid rgb(165 147 255 / 0.7);
+    outline-offset: 2px;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 0.08) transparent;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility label-caps {
+  font-size: var(--text-2xs);
+  line-height: 1rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 500;
+  color: var(--color-fg-subtle);
+}
+
+/* React Flow: numai ce folosim, fara tema implicita. */
+.react-flow {
+  --xy-background-color: transparent;
+}
+.react-flow__handle {
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  pointer-events: none;
+}
+.react-flow__node {
+  cursor: default;
+}
+.react-flow__node.is-clickable {
+  cursor: pointer;
+}
+.react-flow__attribution {
+  display: none;
+}
+
+@keyframes ring-out {
+  from {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -16;
+  }
+}
+
+@keyframes soft-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-soft-blink {
+  animation: soft-blink 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

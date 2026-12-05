@@ -9,8 +9,9 @@
     { "name": "node-a", "addr": "127.0.0.1:7401", "tls_name": "node-a.ahpq.lab" },
     { "name": "node-b", "addr": "127.0.0.1:7402", "tls_name": "node-b.ahpq.lab" }
   ],
-  "usb_allowlist": [ { "vendor_id": "046d", "product_id": "c52b" } ],
+  "usb_allowlist": [ { "vendor_id": "046d", "product_id": "c52b" }, { "vendor_id": "1209", "product_id": "0001" } ],
   "url_blocklist": "config/demo/url-blocklist.json",
   "scan_dir": "config/demo/scan",
+  "media_dir": ".demo/agents/a1/media",
   "usb_monitor": true
 }

@@ -17,9 +17,11 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use notify::{RecursiveMode, Watcher};
+use security_common::admin::{ManifestView, ScanTrace, TraceAnalysis, TraceCause};
 use security_common::fsafe::SafeDir;
 use security_common::limits::{MAX_FILE_SIZE, MAX_REPORTED_CHANGES, RECONCILE_INTERVAL, WATCH_DEBOUNCE};
 use security_common::merkle::{ChangeKind, FileChange, Manifest};
@@ -29,6 +31,7 @@ use security_common::{Error, snapshot};
 use crate::Agent;
 use crate::error::Result;
 use crate::scan::{Report, Scanner};
+use uuid::Uuid;
 
 /// Seiful de carantina al agentului, in `state_dir` (0700; fisiere 0400).
 pub const VAULT: &str = "quarantine";
@@ -39,6 +42,18 @@ struct Analysed {
     size: u64,
     report: Report,
     contained: bool,
+    duration_us: u64,
+}
+
+pub(crate) fn view(m: &Manifest) -> ManifestView {
+    ManifestView {
+        root: Hex32(m.root()),
+        entries: m.entries().to_vec(),
+    }
+}
+
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Muta un fisier malitios in seif: copia (octetii analizati) se scrie 0400
@@ -69,7 +84,8 @@ fn analyse(scanner: &Scanner, dir: &Path, vault: &Path, targets: Vec<(FileChange
     };
     targets
         .into_iter()
-        .map(|(change, hash, size)| match safe.read_file(&change.path, MAX_FILE_SIZE) {
+        .map(|(change, hash, size)| (Instant::now(), change, hash, size))
+        .map(|(start, change, hash, size)| match safe.read_file(&change.path, MAX_FILE_SIZE) {
             Ok(data) => {
                 let report = scanner.scan(&change.path, &data);
                 let contained = report.verdict == FileVerdict::Malicious
@@ -88,6 +104,7 @@ fn analyse(scanner: &Scanner, dir: &Path, vault: &Path, targets: Vec<(FileChange
                     change,
                     report,
                     contained,
+                    duration_us: micros(start),
                 }
             }
             // Un fisier care nu poate fi citit nu trece neanalizat.
@@ -109,6 +126,7 @@ fn analyse(scanner: &Scanner, dir: &Path, vault: &Path, targets: Vec<(FileChange
                 change,
                 size,
                 contained: false,
+                duration_us: micros(start),
             },
         })
         .collect()
@@ -137,10 +155,15 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
         }
         Ok::<_, crate::AgentError>(None)
     };
+    let at = Utc::now();
+    let started = Instant::now();
     let mut manifest = match manifest_of(dir.clone()).await? {
         Ok(m) => m,
         Err(e) => return failed(e).await,
     };
+    let manifest_us = micros(started);
+    let observed = manifest.clone();
+    let mut analyses = Vec::new();
     let previous: Option<Manifest> = agent
         .store
         .last_manifest()
@@ -167,18 +190,29 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
             for a in results {
                 contained_any |= a.contained;
                 tracing::info!(path = %a.change.path, verdict = ?a.report.verdict, contained = a.contained, "file analysed");
-                agent
+                let event_id = agent
                     .raise(EventKind::FileScan {
-                        path: a.change.path,
+                        path: a.change.path.clone(),
                         change: a.change.change,
                         size: a.size,
                         sha256: a.report.sha256,
                         verdict: a.report.verdict,
-                        checks: a.report.checks,
+                        checks: a.report.checks.clone(),
                         contained: a.contained,
                         ruleset: ruleset.clone(),
                     })
                     .await?;
+                analyses.push(TraceAnalysis {
+                    event_id,
+                    path: a.change.path,
+                    change: a.change.change,
+                    size: a.size,
+                    sha256: a.report.sha256,
+                    verdict: a.report.verdict,
+                    checks: a.report.checks,
+                    contained: a.contained,
+                    duration_us: a.duration_us,
+                });
             }
             // Fisierele izolate nu mai fac parte din director.
             if contained_any {
@@ -191,6 +225,7 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
     }
     let root = Hex32(manifest.root());
     agent.set_root(Some(root));
+    let mut integrity_event = None;
     if previous.as_ref().map(Manifest::root) != Some(root.0) {
         let mut changes = manifest.diff(previous.as_ref().unwrap_or(&Manifest::default()));
         let truncated = changes.len() > MAX_REPORTED_CHANGES;
@@ -200,13 +235,37 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
             .store
             .set_last_manifest(&serde_json::to_string(&manifest)?)
             .await?;
-        agent
-            .raise(EventKind::FileIntegrity {
-                root,
-                changes,
-                truncated,
-            })
-            .await?;
+        integrity_event = Some(
+            agent
+                .raise(EventKind::FileIntegrity {
+                    root,
+                    changes,
+                    truncated,
+                })
+                .await?,
+        );
+    }
+    // Urma pentru consola: orice scanare care a vazut o schimbare, inclusiv una
+    // anulata de izolare (radacina finala egala cu cea anterioara).
+    if previous.as_ref().map(Manifest::root) != Some(observed.root()) {
+        let mut changes = observed.diff(previous.as_ref().unwrap_or(&Manifest::default()));
+        changes.truncate(MAX_REPORTED_CHANGES);
+        let trace = ScanTrace {
+            id: Uuid::new_v4(),
+            at,
+            previous: previous.as_ref().map(view),
+            after_containment: (manifest.root() != observed.root()).then(|| view(&manifest)),
+            observed: view(&observed),
+            changes,
+            analyses,
+            integrity_event,
+            manifest_us,
+            cause: TraceCause::Change,
+            media: None,
+        };
+        if let Err(e) = agent.store.push_trace(&trace).await {
+            tracing::warn!(error = %e, "scan trace not stored");
+        }
     }
     Ok(Some(root))
 }

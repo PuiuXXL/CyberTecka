@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use security_common::admin::{
-    AuditEntry, BaselineInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus, FileScanInfo, IncidentInfo,
-    MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
+    AuditEntry, BaselineInfo, BaselineVersionInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus,
+    FileScanInfo, IncidentInfo, MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
 };
 use security_common::limits::OFFLINE_AFTER;
 use security_common::merkle::Manifest;
@@ -183,6 +183,14 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Fisierele revin la fixture-ul curat: versiunile aprobate automat de politica
+    // (fisiere noi curate) nu mai descriu directorul. Cele aprobate de un administrator raman.
+    let removed_versions: Vec<i32> = sqlx::query_scalar(
+        "DELETE FROM baselines WHERE device_id = $1 AND approved_by LIKE 'policy%' RETURNING version",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     // Radacina observata se raporteaza din nou la urmatorul heartbeat.
     sqlx::query(
         "UPDATE devices SET security_state = 'pending', observed_root = NULL, verified_root_at = NULL, \
@@ -197,7 +205,12 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
         &actor,
         Some(id),
         "lab_reset",
-        json!({ "from": current.as_str(), "incidents_resolved": incidents, "commands_expired": commands }),
+        json!({
+            "from": current.as_str(),
+            "incidents_resolved": incidents,
+            "commands_expired": commands,
+            "policy_baselines_removed": removed_versions,
+        }),
     )
     .await?;
     if current != SecurityState::Pending {
@@ -425,6 +438,32 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
         }
         None => None,
     };
+    type VersionRow = (i32, Vec<u8>, DateTime<Utc>, String, Uuid);
+    let versions: Vec<VersionRow> = sqlx::query_as(
+        "SELECT version, root, approved_at, approved_by, snapshot_id FROM baselines \
+         WHERE device_id = $1 ORDER BY version DESC LIMIT 8",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut baseline_history = Vec::new();
+    for (version, root, approved_at, approved_by, snapshot_id) in versions {
+        let paths: Vec<String> =
+            sqlx::query_scalar("SELECT path FROM snapshot_files WHERE snapshot_id = $1 ORDER BY path")
+                .bind(snapshot_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let Ok(root) = <[u8; 32]>::try_from(root.as_slice()) else {
+            continue;
+        };
+        baseline_history.push(BaselineVersionInfo {
+            version,
+            root: Hex32(root),
+            approved_at,
+            approved_by,
+            paths,
+        });
+    }
     let file_scans: Vec<(Uuid, DateTime<Utc>, DateTime<Utc>, serde_json::Value)> = sqlx::query_as(
         "SELECT event_id, occurred_at, received_at, payload FROM events \
          WHERE device_id = $1 AND kind = 'file_scan' AND received_at > COALESCE( \
@@ -479,6 +518,7 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
                 .collect(),
             restore,
             reintegration_blockers,
+            baseline_history,
             file_scans: file_scans
                 .into_iter()
                 .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {

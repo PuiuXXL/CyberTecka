@@ -1,4 +1,4 @@
-//! Politica MVP v2: reguli deterministe, fara scoring (etapa 5).
+//! Politica MVP v3: reguli deterministe, fara scoring (etapa 5).
 //!
 //! | Eveniment/conditie                                  | Decizie                                  |
 //! |-----------------------------------------------------|------------------------------------------|
@@ -8,6 +8,7 @@
 //! | Analiza fisierului: `suspicious`                    | incident `suspicious_file` + `suspicious`|
 //! | Analiza fisierului: `malicious`                     | incident `malware_detected` + `quarantined`|
 //! | USB necunoscut sau URL din blocklist                | incident + `suspicious`                  |
+//! | Stick analizat: `suspicious` / `malicious`          | `usb_suspicious` / `usb_malicious` (carantina)|
 //! | Restore verificat                                   | ramane blocat pana la reintegrare        |
 //!
 //! v1 trata orice radacina diferita de baseline ca modificare neaprobata. v2
@@ -15,6 +16,10 @@
 //! (OWASP, reputatia hash-ului, YARA). O lista de modificari trunchiata nu poate
 //! fi verificata si ramane modificare neaprobata, la fel o radacina schimbata
 //! fara nicio modificare listata.
+//!
+//! v3: un fisier nou analizat `clean` pe un dispozitiv `trusted` intra automat
+//! in baseline (versiune noua, aprobata de politica), dupa ce nodul primeste
+//! snapshot-ul si verifica diferenta (`store::auto_approve`).
 //!
 //! Evenimentele informative nu pot reduce starea. Escaladarea nu coboara
 //! niciodata severitatea; `recovering` ramane `recovering` pana la reintegrare.
@@ -24,7 +29,7 @@ use std::collections::BTreeSet;
 use security_common::msg::{EventKind, FileVerdict, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
 
 /// Versiunea politicii aplicate.
-pub const POLICY_VERSION: i32 = 2;
+pub const POLICY_VERSION: i32 = 3;
 
 /// Ce stie politica despre dispozitiv.
 #[derive(Clone, Debug)]
@@ -86,6 +91,15 @@ pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
                 ("unapproved_change", SecurityState::Quarantined)
             }
             _ => return Decision::Record,
+        },
+        EventKind::UsbScan {
+            action: UsbAction::Attached,
+            verdict,
+            ..
+        } => match verdict {
+            FileVerdict::Malicious => ("usb_malicious", SecurityState::Quarantined),
+            FileVerdict::Suspicious => ("usb_suspicious", SecurityState::Suspicious),
+            FileVerdict::Clean => return Decision::Record,
         },
         EventKind::FileScan { verdict, .. } => match verdict {
             FileVerdict::Malicious => ("malware_detected", SecurityState::Quarantined),
@@ -171,6 +185,51 @@ mod tests {
             contained: verdict == FileVerdict::Malicious,
             ruleset: "test".into(),
         }
+    }
+
+    #[test]
+    fn usb_storage_is_judged_by_its_analysis() {
+        use SecurityState::*;
+        let stick = |action, verdict| EventKind::UsbScan {
+            action,
+            device: Box::new(UsbDevice {
+                vendor_id: "1209".into(),
+                product_id: "0001".into(),
+                device_type: "08/06/50".into(),
+                serial: None,
+                devpath: "media/x".into(),
+            }),
+            interfaces: vec!["08/06/50".into()],
+            content_root: None,
+            files: 0,
+            verdict,
+            checks: vec![],
+            inventory_root: Hex32([0; 32]),
+            simulated: true,
+        };
+        assert_eq!(
+            decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Clean)),
+            Decision::Record
+        );
+        assert_eq!(
+            decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Suspicious)),
+            Decision::Incident {
+                kind: "usb_suspicious",
+                new_state: Suspicious
+            }
+        );
+        assert_eq!(
+            decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Malicious)),
+            Decision::Incident {
+                kind: "usb_malicious",
+                new_state: Quarantined
+            }
+        );
+        // Scoaterea unui stick nu reduce starea si nu deschide incidente.
+        assert_eq!(
+            decide(&view(Quarantined), &stick(UsbAction::Detached, FileVerdict::Clean)),
+            Decision::Record
+        );
     }
 
     #[test]

@@ -120,7 +120,7 @@ export interface RestoreView {
 }
 
 export type FileVerdict = "clean" | "suspicious" | "malicious";
-export type ScanStage = "owasp" | "hash" | "yara";
+export type ScanStage = "owasp" | "hash" | "yara" | "device";
 
 /** O verificare din analiza unui fisier (`ScanCheck`). */
 export interface ScanCheck {
@@ -149,6 +149,89 @@ export interface FileScanView {
   /** Mutat de agent in seiful lui de carantina. */
   contained: boolean;
   ruleset: string;
+}
+
+/** Un manifest si radacina lui, cum le-a calculat agentul. */
+export interface ManifestView {
+  root: string;
+  entries: ManifestEntry[];
+}
+
+/** Analiza unui fisier, din urma agentului. */
+export interface TraceAnalysis {
+  eventId: string;
+  path: string;
+  change: "added" | "modified";
+  size: number;
+  sha256: string;
+  verdict: FileVerdict;
+  checks: ScanCheck[];
+  contained: boolean;
+  durationUs: number;
+}
+
+/** Un dispozitiv din inventarul hardware al agentului. */
+export interface HardwareDeviceView {
+  id: string;
+  label: string;
+  vendorId: string;
+  productId: string;
+  serial?: string;
+  manufacturer: string;
+  product: string;
+  interfaces: string[];
+  /** Calea frunzei in inventar (`usb/<vid>-<pid>/<serie>`). */
+  leafPath: string;
+  contentRoot: string;
+  files: number;
+  verdict: FileVerdict;
+  attachedAt: number;
+}
+
+/** Inventarul hardware: frunzele arborelui si dispozitivele. */
+export interface HardwareView {
+  root: string;
+  entries: ManifestEntry[];
+  devices: HardwareDeviceView[];
+}
+
+/** Partea USB a unei urme: dispozitivul, continutul si verificarile lui. */
+export interface MediaTraceView {
+  device: HardwareDeviceView;
+  content: ManifestView;
+  deviceChecks: ScanCheck[];
+  seenBefore?: { at: number; root: string };
+  eventId: string;
+}
+
+/** O scanare care a schimbat directorul: tot rationamentul agentului, redat pas cu pas. */
+export interface ScanTraceView {
+  id: string;
+  at: number;
+  /** Manifestul scanarii anterioare; lipsa = inventarul initial. */
+  previous?: ManifestView;
+  /** Manifestul observat, inainte de izolare. */
+  observed: ManifestView;
+  /** Manifestul dupa izolare, daca agentul a mutat fisiere in seif. */
+  afterContainment?: ManifestView;
+  changes: { path: string; change: "added" | "modified" | "removed" }[];
+  analyses: TraceAnalysis[];
+  integrityEvent?: string;
+  manifestUs: number;
+  /** Ce a produs urma: o schimbare, o restaurare sau un dispozitiv USB. */
+  cause: "change" | "restore" | "usb_attached" | "usb_detached";
+  /** Pentru USB: manifestele urmei sunt inventarul hardware; aici, stick-ul. */
+  media?: MediaTraceView;
+}
+
+/** O versiune aprobata a baseline-ului. */
+export interface BaselineVersion {
+  version: number;
+  root: string;
+  approvedAt: number;
+  /** Administratorul sau politica (`policy v3 ...`). */
+  approvedBy: string;
+  paths: string[];
 }
 
 export interface DeviceDetail {
@@ -183,6 +266,12 @@ export interface DeviceDetail {
   reintegrationBlockers?: string[];
   /** Ultimele analize de fisiere, cele mai recente intai (de la ultima resetare). */
   fileScans: FileScanView[];
+  /** Urmele scanarilor agentului, cele mai recente intai; goale daca agentul nu raspunde. */
+  traces: ScanTraceView[];
+  /** Versiunile baseline-ului, cele mai recente intai. */
+  baselineHistory: BaselineVersion[];
+  /** Inventarul hardware; lipsa = agentul nu raspunde. */
+  hardware?: HardwareView;
 }
 
 // --- Fluxul de evenimente ---

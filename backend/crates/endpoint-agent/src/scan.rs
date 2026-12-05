@@ -51,6 +51,8 @@ struct FilePolicy {
     reference: String,
     directories: Vec<DirRule>,
     executable_dirs: Vec<String>,
+    /// Tipurile de documente asteptate pe un mediu amovibil (stick USB).
+    media_extensions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +149,13 @@ impl Kind {
     }
 }
 
+/// Descrierea continutului daca este executabil (ELF, PE, script), dupa semnatura.
+#[must_use]
+pub fn executable_kind(data: &[u8]) -> Option<&'static str> {
+    let k = Kind::detect(data);
+    k.executable().then(|| k.label())
+}
+
 /// Tipurile de continut acceptate pentru o extensie; `None` = extensie fara regula.
 fn expected(ext: &str) -> Option<&'static [Kind]> {
     Some(match ext {
@@ -164,7 +173,7 @@ fn expected(ext: &str) -> Option<&'static [Kind]> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check(
+pub(crate) fn check(
     stage: ScanStage,
     id: &str,
     title: impl Into<String>,
@@ -239,11 +248,22 @@ impl Scanner {
         )
     }
 
-    /// Analizeaza continutul unui fisier cu calea relativa `path`.
+    /// Analizeaza continutul unui fisier cu calea relativa `path` din directorul monitorizat.
     #[must_use]
     pub fn scan(&self, path: &str, data: &[u8]) -> Report {
+        self.scan_in(path, data, false)
+    }
+
+    /// Ca [`Scanner::scan`], pentru un fisier de pe un mediu amovibil: extensiile
+    /// permise sunt tipurile de documente asteptate pe un stick.
+    #[must_use]
+    pub fn scan_media(&self, path: &str, data: &[u8]) -> Report {
+        self.scan_in(path, data, true)
+    }
+
+    fn scan_in(&self, path: &str, data: &[u8], media: bool) -> Report {
         let sha256 = Hex32(file_hash(data));
-        let mut checks = self.owasp(path, data);
+        let mut checks = self.owasp(path, data, media);
         checks.push(self.hash_check(&sha256));
         checks.extend(self.yara(data));
         checks.truncate(MAX_SCAN_CHECKS);
@@ -260,7 +280,7 @@ impl Scanner {
         }
     }
 
-    fn owasp(&self, path: &str, data: &[u8]) -> Vec<ScanCheck> {
+    fn owasp(&self, path: &str, data: &[u8], media: bool) -> Vec<ScanCheck> {
         let name = path.rsplit('/').next().unwrap_or(path);
         let exts: Vec<String> = name.split('.').skip(1).map(str::to_ascii_lowercase).collect();
         let ext = exts.last().cloned().unwrap_or_default();
@@ -302,15 +322,24 @@ impl Scanner {
             double.map(|(inner, last)| format!("looks like a .{inner} file but is a .{last} file")),
         ));
 
-        // 3. Extensii permise in directorul fisierului (cel mai lung prefix).
-        let rule = self
-            .policy
-            .directories
-            .iter()
-            .filter(|d| path.starts_with(&d.prefix))
-            .max_by_key(|d| d.prefix.len());
+        // 3. Extensii permise in directorul fisierului (cel mai lung prefix) sau pe mediul amovibil.
+        let media_rule = DirRule {
+            prefix: String::new(),
+            extensions: self.policy.media_extensions.clone(),
+        };
+        let rule = if media {
+            Some(&media_rule)
+        } else {
+            self.policy
+                .directories
+                .iter()
+                .filter(|d| path.starts_with(&d.prefix))
+                .max_by_key(|d| d.prefix.len())
+        };
         let where_ = |r: &DirRule| {
-            if r.prefix.is_empty() {
+            if media {
+                "removable media".to_string()
+            } else if r.prefix.is_empty() {
                 "the top folder".to_string()
             } else {
                 r.prefix.clone()

@@ -16,6 +16,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use ahpq_transport::NodeHandle;
+use security_common::admin::{ScanTrace, TraceCause};
 use security_common::fsafe::SafeDir;
 use security_common::limits::{MAX_CHUNK, MAX_FILE_SIZE, MAX_REPORTED_CHANGES};
 use security_common::link;
@@ -236,12 +237,20 @@ async fn maybe_apply(agent: &Agent, node: &NodeHandle, command_id: Uuid) -> Resu
             agent.state_path("incidents").join(command_id.to_string()),
         );
         let expected = spec.root;
-        tokio::task::spawn_blocking(move || apply(&monitored, &staging, &incidents, entries, expected))
+        let applied = tokio::task::spawn_blocking(move || apply(&monitored, &staging, &incidents, entries, expected))
             .await
-            .map_err(blocking_err)?
+            .map_err(blocking_err)?;
+        // Continutul restaurat este cel aprobat, verificat dupa hash: devine ultimul
+        // manifest observat (fara o noua analiza) si lasa o urma pentru consola.
+        if let Ok((root, _, after)) = &applied
+            && *root == spec.root
+        {
+            record_restore(agent, after).await?;
+        }
+        applied
     };
     let result = match applied {
-        Ok((root, removed)) => {
+        Ok((root, removed, _)) => {
             for path in &removed {
                 tracing::info!(command = %command_id, path, "extra file removed from the demo directory");
             }
@@ -288,15 +297,45 @@ async fn maybe_apply(agent: &Agent, node: &NodeHandle, command_id: Uuid) -> Resu
     send(agent, node, Body::RestoreResult(result)).await
 }
 
+/// Dupa o restaurare verificata: ultimul manifest observat si urma `Restore`.
+async fn record_restore(agent: &Agent, after: &Manifest) -> Result<()> {
+    let previous: Option<Manifest> = agent
+        .store
+        .last_manifest()
+        .await?
+        .and_then(|j| serde_json::from_str(&j).ok());
+    agent.store.set_last_manifest(&serde_json::to_string(after)?).await?;
+    agent.set_root(Some(Hex32(after.root())));
+    let mut changes = after.diff(previous.as_ref().unwrap_or(&Manifest::default()));
+    changes.truncate(MAX_REPORTED_CHANGES);
+    let trace = ScanTrace {
+        id: Uuid::new_v4(),
+        at: chrono::Utc::now(),
+        previous: previous.as_ref().map(crate::fim::view),
+        observed: crate::fim::view(after),
+        after_containment: None,
+        changes,
+        analyses: Vec::new(),
+        integrity_event: None,
+        manifest_us: 0,
+        cause: TraceCause::Restore,
+        media: None,
+    };
+    if let Err(e) = agent.store.push_trace(&trace).await {
+        tracing::warn!(error = %e, "restore trace not stored");
+    }
+    Ok(())
+}
+
 /// Aplicarea efectiva (blocanta). Intoarce radacina recalculata a intregului
-/// director si fisierele suplimentare sterse.
+/// director, fisierele suplimentare sterse si manifestul rezultat.
 fn apply(
     monitored: &std::path::Path,
     staging: &std::path::Path,
     incidents: &std::path::Path,
     entries: Vec<ManifestEntry>,
     expected: Hex32,
-) -> security_common::Result<(Hex32, Vec<String>)> {
+) -> security_common::Result<(Hex32, Vec<String>, Manifest)> {
     let manifest = Manifest::new(entries)?;
     if manifest.root() != expected.0 {
         return Err(security_common::Error::Invalid(
@@ -339,7 +378,7 @@ fn apply(
         removed.push(path.clone());
     }
     let after = snapshot::manifest(&dir)?;
-    Ok((Hex32(after.root()), removed))
+    Ok((Hex32(after.root()), removed, after))
 }
 
 /// Retrimite rezultatul stocat al unei restaurari (retransmitere a comenzii).
@@ -378,7 +417,7 @@ mod tests {
         std::fs::write(m.join("dropper.sh"), b"evil").unwrap();
         let entries = vec![stage(&s, "config/app.conf", b"clean"), stage(&s, "data/empty", b"")];
         let expected = Hex32(Manifest::new(entries.clone()).unwrap().root());
-        let (root, removed) = apply(&m, &s, &i, entries, expected).unwrap();
+        let (root, removed, _) = apply(&m, &s, &i, entries, expected).unwrap();
         assert_eq!(root, expected);
         assert_eq!(removed, vec!["dropper.sh".to_string()]);
         assert_eq!(std::fs::read(m.join("config/app.conf")).unwrap(), b"clean");

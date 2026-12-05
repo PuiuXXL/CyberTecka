@@ -321,6 +321,28 @@ pub enum EventKind {
         /// Setul de reguli folosit (versiuni).
         ruleset: String,
     },
+    /// Analiza unui dispozitiv USB de stocare (simulat in laborator): identitatea,
+    /// interfetele declarate, structura si fiecare fisier, cu verdictul.
+    UsbScan {
+        /// Conectare sau deconectare.
+        action: UsbAction,
+        /// Identificatorii (in `Box`: pastreaza mic tipul mesajelor).
+        device: Box<UsbDevice>,
+        /// Interfetele declarate (`clasa/subclasa/protocol`, hex).
+        interfaces: Vec<String>,
+        /// Radacina Merkle a continutului (`None` la deconectare).
+        content_root: Option<Hex32>,
+        /// Fisierele de pe dispozitiv.
+        files: u32,
+        /// Verdictul (cea mai mare severitate a verificarilor esuate).
+        verdict: FileVerdict,
+        /// Verificarile dispozitivului si rezumatul fisierelor (cel mult [`MAX_SCAN_CHECKS`]).
+        checks: Vec<ScanCheck>,
+        /// Radacina Merkle a inventarului hardware dupa schimbare.
+        inventory_root: Hex32,
+        /// `true` pentru dispozitivele simulate de laborator.
+        simulated: bool,
+    },
     /// Coada locala a fost plina; evenimente pierdute.
     QueueOverflow {
         /// Numarul pierdut de la ultima raportare.
@@ -350,6 +372,8 @@ pub enum ScanStage {
     Hash,
     /// Reguli YARA.
     Yara,
+    /// Dispozitivul hardware: identitate, interfete declarate, structura continutului.
+    Device,
 }
 
 /// O verificare din analiza unui fisier.
@@ -637,6 +661,17 @@ pub struct ProtectedStatus {
     pub policy_version: i32,
 }
 
+fn check_scan_checks(checks: &[ScanCheck]) -> Result<()> {
+    for c in checks {
+        for s in [&c.id, &c.title, &c.reference] {
+            check_text(s)?;
+        }
+        c.mitre.as_deref().map_or(Ok(()), check_text)?;
+        c.detail.as_deref().map_or(Ok(()), check_text)?;
+    }
+    Ok(())
+}
+
 fn check_text(s: &str) -> Result<()> {
     if s.len() > MAX_TEXT {
         return Err(Error::Limit("text field too long".into()));
@@ -695,6 +730,27 @@ impl Envelope {
                     }
                     check_text(sanitized_url)
                 }
+                EventKind::UsbScan {
+                    device,
+                    interfaces,
+                    checks,
+                    ..
+                } => {
+                    for s in [
+                        &device.vendor_id,
+                        &device.product_id,
+                        &device.device_type,
+                        &device.devpath,
+                    ] {
+                        check_text(s)?;
+                    }
+                    device.serial.as_deref().map_or(Ok(()), check_text)?;
+                    if interfaces.len() > 16 || checks.len() > MAX_SCAN_CHECKS {
+                        return Err(Error::Limit("too many interfaces or checks".into()));
+                    }
+                    interfaces.iter().try_for_each(|i| check_text(i))?;
+                    check_scan_checks(checks)
+                }
                 EventKind::FileScan {
                     path, checks, ruleset, ..
                 } => {
@@ -703,14 +759,7 @@ impl Envelope {
                     if checks.len() > MAX_SCAN_CHECKS {
                         return Err(Error::Limit("too many scan checks".into()));
                     }
-                    for c in checks {
-                        for s in [&c.id, &c.title, &c.reference] {
-                            check_text(s)?;
-                        }
-                        c.mitre.as_deref().map_or(Ok(()), check_text)?;
-                        c.detail.as_deref().map_or(Ok(()), check_text)?;
-                    }
-                    Ok(())
+                    check_scan_checks(checks)
                 }
                 EventKind::QueueOverflow { .. } => Ok(()),
             },

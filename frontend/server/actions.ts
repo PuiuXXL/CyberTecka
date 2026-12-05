@@ -20,6 +20,9 @@ export const DEVICE_ACTIONS = [
   "tamper",
   "add_file",
   "inject_file",
+  "usb_insert",
+  "usb_eject",
+  "repair",
   "usb",
   "url",
   "access",
@@ -37,10 +40,14 @@ export type LabWideAction = (typeof LAB_ACTIONS)[number];
 /** Probele inerte din `securityctl` (`crates/securityctl/src/samples.rs`): lista inchisa. */
 export const FILE_SAMPLES = ["report", "notes", "eicar", "invoice_script", "masqueraded_binary"] as const;
 export type FileSample = (typeof FILE_SAMPLES)[number];
+/** Stick-urile simulate din `securityctl` (`crates/securityctl/src/sticks.rs`): lista inchisa. */
+export const STICKS = ["company_stick", "unknown_stick", "infected_stick", "badusb"] as const;
+export type StickId = (typeof STICKS)[number];
 
 export type LabAction =
-  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file">; device: string }
+  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject">; device: string }
   | { action: "inject_file"; device: string; sample: FileSample }
+  | { action: "usb_insert" | "usb_eject"; device: string; stick: StickId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeAction; node: string }
@@ -57,7 +64,7 @@ const isOneOf = <T extends string>(list: readonly T[], v: unknown): v is T => ty
 export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): { ok: true; value: LabAction } | { ok: false; error: string } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return { ok: false, error: "body must be a JSON object" };
   const b = body as Record<string, unknown>;
-  const allowed = new Set(["action", "device", "node", "fixture", "url", "sample"]);
+  const allowed = new Set(["action", "device", "node", "fixture", "url", "sample", "stick"]);
   for (const k of Object.keys(b)) if (!allowed.has(k)) return { ok: false, error: `unknown field '${k}'` };
 
   if (isOneOf(LAB_ACTIONS, b.action)) {
@@ -66,7 +73,7 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
   }
   if (isOneOf(NODE_ACTIONS, b.action)) {
     if (!lab.nodes.some((n) => n.name === b.node)) return { ok: false, error: "unknown node" };
-    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined || b.sample !== undefined)
+    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined || b.sample !== undefined || b.stick !== undefined)
       return { ok: false, error: "unexpected field for a node action" };
     return { ok: true, value: { action: b.action, node: b.node as string } };
   }
@@ -81,6 +88,12 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
     return { ok: true, value: { action: "inject_file", device, sample: b.sample } };
   }
   if (b.sample !== undefined) return { ok: false, error: "unexpected field 'sample'" };
+  if (b.action === "usb_insert" || b.action === "usb_eject") {
+    if (!isOneOf(STICKS, b.stick)) return { ok: false, error: "unknown stick" };
+    if (b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for this action" };
+    return { ok: true, value: { action: b.action, device, stick: b.stick } };
+  }
+  if (b.stick !== undefined) return { ok: false, error: "unexpected field 'stick'" };
   if (b.action === "usb") {
     if (!isOneOf(USB_FIXTURES, b.fixture)) return { ok: false, error: "fixture must be 'unknown' or 'allowed'" };
     if (b.url !== undefined) return { ok: false, error: "unexpected field 'url'" };
@@ -119,9 +132,9 @@ function run(file: string, args: string[], cwd: string, timeoutMs: number): Prom
 
 const lastLine = (s: string) => s.trim().split("\n").filter(Boolean).pop() ?? "";
 
-async function securityctl(lab: Lab, args: string[]): Promise<{ ok: boolean; message: string; data?: unknown }> {
+async function securityctl(lab: Lab, args: string[], timeoutMs = 30_000): Promise<{ ok: boolean; message: string; data?: unknown }> {
   const bin = path.join(process.env.CARGO_TARGET_DIR ?? path.join(lab.backend, "target"), "debug", "securityctl");
-  const r = await run(bin, args, lab.backend, 30_000);
+  const r = await run(bin, args, lab.backend, timeoutMs);
   if (r.code !== 0) return { ok: false, message: lastLine(r.stderr).replace(/^error: /, "") || `securityctl exited with ${r.code}` };
   try {
     return { ok: true, message: "done", data: JSON.parse(lastLine(r.stdout)) };
@@ -212,6 +225,12 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
         return done(await securityctl(lab, ["lab", "add-file", "--agent", a.device]));
       case "inject_file":
         return done(await securityctl(lab, ["lab", "inject-file", "--agent", a.device, "--sample", a.sample]));
+      case "usb_insert":
+      case "usb_eject":
+        return done(await securityctl(lab, ["lab", a.action === "usb_insert" ? "usb-insert" : "usb-eject", "--agent", a.device, "--stick", a.stick]));
+      case "repair":
+        // Restaurare, sesiune noua, remediere, reintegrare: fiecare pas poate astepta agentul.
+        return done(await securityctl(lab, ["lab", "repair", "--agent", a.device], 180_000));
       case "access":
         return done(await securityctl(lab, ["lab", "access", "--agent", a.device]));
       case "arm_restore_fault":

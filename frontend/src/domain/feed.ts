@@ -38,6 +38,8 @@ const INCIDENT_LABEL: Record<string, string> = {
   url_blocked: "Blocklisted URL",
   malware_detected: "Malicious file detected",
   suspicious_file: "Suspicious file",
+  usb_malicious: "Malicious USB device",
+  usb_suspicious: "Suspicious USB device",
 };
 export const incidentLabel = (kind: string) => INCIDENT_LABEL[kind] ?? kind;
 
@@ -108,7 +110,14 @@ export function auditToItem(a: AuditDto): FeedItem {
     case "snapshot_failed":
       return { ...base, tone: "quarantined", title: "Snapshot rejected", detail: s(d.reason) };
     case "baseline_approved":
-      return { ...base, tone: "trusted", title: `Baseline v${s(d.version)} approved`, detail: `root ${short(d.root)}…` };
+      return d.by_policy
+        ? {
+            ...base,
+            tone: "trusted",
+            title: `Baseline v${s(d.version)} approved by policy`,
+            detail: `${Array.isArray(d.added) ? d.added.map(s).join(", ") : ""} analysed clean · root ${short(d.root)}…`,
+          }
+        : { ...base, tone: "trusted", title: `Baseline v${s(d.version)} approved`, detail: `root ${short(d.root)}…` };
     case "restore_verified":
       return {
         ...base,
@@ -178,6 +187,17 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
         title: `File analysed: ${s(ev.path)} · ${s(ev.verdict)}`,
         detail: `${failed.length ? `failed ${failed.join(", ")}` : `${checks.length} checks passed`}${ev.contained ? " · moved to the agent quarantine vault" : ""}`,
         tone: ev.verdict === "malicious" ? "quarantined" : ev.verdict === "suspicious" ? "suspicious" : "neutral",
+      };
+    }
+    case "usb_scan": {
+      const dev = (ev.device ?? {}) as Record<string, unknown>;
+      const checks = Array.isArray(ev.checks) ? (ev.checks as { passed: boolean; id: string }[]) : [];
+      const failed = checks.filter((c) => !c.passed).map((c) => c.id.replace(/^usb\./, ""));
+      const attached = ev.action === "attached";
+      return {
+        title: attached ? `USB stick analysed · ${s(ev.verdict)}` : "USB stick removed",
+        detail: `${s(dev.vendor_id)}:${s(dev.product_id)} · ${attached ? `${s(ev.files)} files` : "inventory updated"}${failed.length ? ` · failed ${failed.join(", ")}` : ""} · inventory root ${short(ev.inventory_root)}…`,
+        tone: !attached ? "neutral" : ev.verdict === "malicious" ? "quarantined" : ev.verdict === "suspicious" ? "suspicious" : "neutral",
       };
     }
     case "queue_overflow":

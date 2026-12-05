@@ -107,6 +107,8 @@ pub struct AgentConfig {
     /// Analiza fisierelor: `policy.json` (OWASP), `hash-reputation.json` si
     /// `rules/*.yar` (YARA).
     pub scan_dir: PathBuf,
+    /// Unde apar stick-urile simulate ("montate"): `<id>.json` si `<id>/`.
+    pub media_dir: PathBuf,
     /// Adresa sursa locala pentru conexiunile catre noduri (optional; gazde
     /// cu mai multe adrese). Identitatea nu depinde de ea.
     #[serde(default)]

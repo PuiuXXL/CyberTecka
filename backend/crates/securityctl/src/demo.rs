@@ -325,6 +325,62 @@ pub fn inject_sample(lab: &Lab, agent: &str, id: &str) -> Result<&'static crate:
     Ok(sample)
 }
 
+/// "Conecteaza" un stick simulat: descriptorul `<media_dir>/<id>.json` si
+/// continutul `<media_dir>/<id>/` (rescris de la zero), apoi analiza agentului.
+pub async fn insert_stick(
+    lab: &Lab,
+    agent: &str,
+    id: &str,
+) -> Result<(&'static crate::sticks::Stick, serde_json::Value)> {
+    let stick = crate::sticks::find(id).ok_or_else(|| {
+        let known: Vec<&str> = crate::sticks::STICKS.iter().map(|s| s.id).collect();
+        Error::Usage(format!("unknown stick '{id}' (known: {})", known.join(", ")))
+    })?;
+    let media = lab.agent(agent)?.media_dir.clone();
+    let root = media.join(stick.id);
+    if root.exists() {
+        std::fs::remove_dir_all(&root)?;
+    }
+    let dir = SafeDir::create(&root)?;
+    for (path, data) in stick.files() {
+        dir.write_file_atomic(path, &data)?;
+    }
+    std::fs::write(
+        media.join(format!("{}.json", stick.id)),
+        serde_json::to_vec_pretty(&stick.descriptor()).map_err(|e| Error::Failed(e.to_string()))?,
+    )?;
+    match client::agent(lab, agent, &AgentRequest::UsbAttach { stick: stick.id.into() }).await? {
+        AgentResponse::UsbScan { verdict, event_id } => {
+            Ok((stick, serde_json::json!({ "verdict": verdict, "event_id": event_id })))
+        }
+        AgentResponse::Error { message } => Err(Error::Failed(format!("{agent}: {message}"))),
+        other => Err(Error::Failed(format!("{agent}: unexpected answer {other:?}"))),
+    }
+}
+
+/// Scoate un stick simulat: agentul il scoate din inventar, apoi fisierele lui dispar.
+pub async fn eject(lab: &Lab, agent: &str, id: &str) -> Result<()> {
+    let stick = crate::sticks::find(id).ok_or_else(|| Error::Usage(format!("unknown stick '{id}'")))?;
+    match client::agent(lab, agent, &AgentRequest::UsbDetach { stick: stick.id.into() }).await? {
+        AgentResponse::UsbScan { .. } => {}
+        AgentResponse::Error { message } => return Err(Error::Failed(format!("{agent}: {message}"))),
+        other => return Err(Error::Failed(format!("{agent}: unexpected answer {other:?}"))),
+    }
+    let media = lab.agent(agent)?.media_dir.clone();
+    let _ = std::fs::remove_dir_all(media.join(stick.id));
+    let _ = std::fs::remove_file(media.join(format!("{}.json", stick.id)));
+    Ok(())
+}
+
+/// Sterge stick-urile simulate ale unui agent (numai continutul `media_dir`, creat de laborator).
+fn clear_media(media: &Path) -> Result<()> {
+    if media.exists() {
+        std::fs::remove_dir_all(media)?;
+    }
+    std::fs::create_dir_all(media)?;
+    Ok(())
+}
+
 /// Fisierele unui fixture: (cale relativa, continut).
 type FixtureFiles = Vec<(String, Vec<u8>)>;
 
@@ -432,6 +488,7 @@ pub async fn lab_reset(lab: &Lab) -> Result<serde_json::Value> {
         let (written, removed) = tokio::task::spawn_blocking(move || reset_files(&monitored, &files))
             .await
             .map_err(|e| Error::Failed(e.to_string()))??;
+        clear_media(&a.media_dir)?;
         let (discarded, root) = match client::agent(lab, &name, &AgentRequest::LabReset).await? {
             AgentResponse::LabReset {
                 discarded_events,

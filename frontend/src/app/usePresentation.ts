@@ -1,7 +1,9 @@
 // Ceasurile prezentarii. Afecteaza numai explicatiile: redarea pas cu pas a
-// unei tranzactii deja observate si trecerea la urmatorul moment ghidat.
+// unei tranzactii deja observate, a unei analize a agentului si trecerea la
+// urmatorul moment ghidat.
 
 import { useEffect } from "react";
+import { TICK_MS } from "@/domain/analysis";
 import { FLOW_STEPS } from "@/domain/connection";
 import { useConsole } from "@/store/console";
 
@@ -20,6 +22,7 @@ export function usePresentation(): void {
   const currentKey = useConsole((s) => s.current?.key);
   const currentHasReplay = useConsole((s) => !!s.current?.transaction && s.replay?.transaction === s.current.transaction);
   const flowing = useConsole((s) => Object.values(s.flows).some((f) => f.shown < FLOW_STEPS));
+  const analysing = useConsole((s) => Object.values(s.analyses).some((a) => !a.paused && a.tick < a.total));
 
   // Conectarile observate: cate un pas, pe toate dispozitivele care se conecteaza.
   useEffect(() => {
@@ -27,6 +30,13 @@ export function usePresentation(): void {
     const t = setInterval(() => useConsole.getState().advanceFlows(), FLOW_STEP_MS / speed);
     return () => clearInterval(t);
   }, [flowing, paused, speed]);
+
+  // Analizele agentului: arborele nivel cu nivel, verificarile una cate una.
+  useEffect(() => {
+    if (!analysing || paused) return;
+    const t = setInterval(() => useConsole.getState().advanceAnalyses(), TICK_MS / speed);
+    return () => clearInterval(t);
+  }, [analysing, paused, speed]);
 
   // Redarea: un mesaj observat la fiecare pas.
   useEffect(() => {

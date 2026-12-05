@@ -1,7 +1,18 @@
 // Raspunsurile puntii (`server/adminBridge.ts`) → modelul consolei.
 // Regula: o valoare pe care backend-ul nu a raportat-o ramane `undefined`.
 
-import type { DeviceDetail, EndpointDevice, FileScanView, ManifestEntry, RestoreView, ScanCheck, SecurityState, SystemSnapshot } from "@/domain/types";
+import type {
+  DeviceDetail,
+  EndpointDevice,
+  FileScanView,
+  HardwareDeviceView,
+  ManifestEntry,
+  RestoreView,
+  ScanCheck,
+  ScanTraceView,
+  SecurityState,
+  SystemSnapshot,
+} from "@/domain/types";
 
 /** Forma exacta a `security_common::admin::DeviceStatus`. */
 export interface DeviceStatusDto {
@@ -141,6 +152,7 @@ interface DetailDto {
     removed: string[];
   };
   reintegration_blockers: string[] | null;
+  baseline_history?: { version: number; root: string; approved_at: string; approved_by: string; paths: string[] }[];
   /** Lipseste la un nod mai vechi. */
   file_scans?: {
     event_id: string;
@@ -152,17 +164,120 @@ interface DetailDto {
       size: number;
       sha256: string;
       verdict: FileScanView["verdict"];
-      checks: (Omit<ScanCheck, "mitre" | "detail"> & { mitre: string | null; detail: string | null })[];
+      checks: CheckDto[];
       contained: boolean;
       ruleset: string;
     };
   }[];
 }
 
+type CheckDto = Omit<ScanCheck, "mitre" | "detail"> & { mitre: string | null; detail: string | null };
+
+interface HardwareDeviceDto {
+  id: string;
+  label: string;
+  vendor_id: string;
+  product_id: string;
+  serial: string | null;
+  manufacturer: string;
+  product: string;
+  interfaces: string[];
+  leaf_path: string;
+  content_root: string;
+  files: number;
+  verdict: FileScanView["verdict"];
+  attached_at: string;
+}
+
+const mapHardwareDevice = (d: HardwareDeviceDto): HardwareDeviceView => ({
+  id: d.id,
+  label: d.label,
+  vendorId: d.vendor_id,
+  productId: d.product_id,
+  serial: opt(d.serial),
+  manufacturer: d.manufacturer,
+  product: d.product,
+  interfaces: d.interfaces,
+  leafPath: d.leaf_path,
+  contentRoot: d.content_root,
+  files: d.files,
+  verdict: d.verdict,
+  attachedAt: Date.parse(d.attached_at),
+});
+
+interface TraceDto {
+  id: string;
+  at: string;
+  previous: { root: string; entries: ManifestEntry[] } | null;
+  observed: { root: string; entries: ManifestEntry[] };
+  after_containment: { root: string; entries: ManifestEntry[] } | null;
+  changes: ScanTraceView["changes"];
+  analyses: {
+    event_id: string;
+    path: string;
+    change: "added" | "modified";
+    size: number;
+    sha256: string;
+    verdict: FileScanView["verdict"];
+    checks: CheckDto[];
+    contained: boolean;
+    duration_us: number;
+  }[];
+  integrity_event: string | null;
+  manifest_us: number;
+  cause?: ScanTraceView["cause"];
+  media?: {
+    device: HardwareDeviceDto;
+    content: { root: string; entries: ManifestEntry[] };
+    device_checks: CheckDto[];
+    seen_before: [string, string] | null;
+    event_id: string;
+  } | null;
+}
+
 export interface BridgeDetailDto {
   detail: DetailDto | null;
   error?: string;
   observed: { root: string | null; entries: ManifestEntry[] } | null;
+  /** Lipsa sau `null` daca agentul nu raspunde. */
+  traces?: TraceDto[] | null;
+  hardware?: { root: string; entries: ManifestEntry[]; devices: HardwareDeviceDto[] } | null;
+}
+
+const check = (c: CheckDto): ScanCheck => ({ ...c, mitre: opt(c.mitre), detail: opt(c.detail) });
+
+export function mapTrace(t: TraceDto): ScanTraceView {
+  return {
+    id: t.id,
+    at: Date.parse(t.at),
+    previous: t.previous ?? undefined,
+    observed: t.observed,
+    afterContainment: t.after_containment ?? undefined,
+    changes: t.changes,
+    analyses: t.analyses.map((a) => ({
+      eventId: a.event_id,
+      path: a.path,
+      change: a.change,
+      size: a.size,
+      sha256: a.sha256,
+      verdict: a.verdict,
+      checks: a.checks.map(check),
+      contained: a.contained,
+      durationUs: a.duration_us,
+    })),
+    integrityEvent: opt(t.integrity_event),
+    manifestUs: t.manifest_us,
+    cause: t.cause ?? "change",
+    media: t.media
+      ? {
+          device: mapHardwareDevice(t.media.device),
+          content: t.media.content,
+          deviceChecks: t.media.device_checks.map(check),
+          seenBefore: t.media.seen_before ? { at: Date.parse(t.media.seen_before[0]), root: t.media.seen_before[1] } : undefined,
+          eventId: t.media.event_id,
+        }
+      : undefined,
+  };
 }
 
 export function mapDetail(dto: BridgeDetailDto, deviceId: string, now: number): DeviceDetail | { error: string } {
@@ -233,9 +348,18 @@ export function mapDetail(dto: BridgeDetailDto, deviceId: string, now: number): 
       size: f.event.size,
       sha256: f.event.sha256,
       verdict: f.event.verdict,
-      checks: f.event.checks.map((c) => ({ ...c, mitre: opt(c.mitre), detail: opt(c.detail) })),
+      checks: f.event.checks.map(check),
       contained: f.event.contained,
       ruleset: f.event.ruleset,
+    })),
+    traces: (dto.traces ?? []).map(mapTrace),
+    hardware: dto.hardware ? { root: dto.hardware.root, entries: dto.hardware.entries, devices: dto.hardware.devices.map(mapHardwareDevice) } : undefined,
+    baselineHistory: (d.baseline_history ?? []).map((b) => ({
+      version: b.version,
+      root: b.root,
+      approvedAt: Date.parse(b.approved_at),
+      approvedBy: b.approved_by,
+      paths: b.paths,
     })),
   };
 }

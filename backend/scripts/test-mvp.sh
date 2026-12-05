@@ -270,8 +270,68 @@ file_analysis() {
     [ -e "$T/.demo/agents/a1/monitored/data/records-backup.csv" ] || return 1
     expect_fail ctl access --agent a1 || return 1
     grep -h 'file analysed' "$LOG_DIR"/agent-a1.log "$LOG_DIR"/agent-a2.log | tail -3
+    # Urma pentru consola: EICAR vazut, analizat, izolat (radacina revine la cea anterioara).
+    # Cale relativa: calea absoluta a socket-ului depaseste limita AF_UNIX (108 octeti).
+    (cd "$T/.demo/agents/a2/state" && python3 - <<'PY') || return 1
+import json, socket
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5)
+s.connect("agent.sock")
+s.sendall(b'{"op":"scan_traces"}\n')
+buf = b""
+while b"\n" not in buf:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+t = json.loads(buf.split(b"\n")[0])["traces"][0]
+a = t["analyses"][0]
+assert a["path"] == "data/eicar-test.txt" and a["verdict"] == "malicious" and a["contained"], a
+assert t["after_containment"]["root"] == t["previous"]["root"] != t["observed"]["root"], t
+print("trace:", t["previous"]["root"][:12], "->", t["observed"]["root"][:12], "-> contained ->", t["after_containment"]["root"][:12])
+PY
 }
 step e2e "file analysis: clean file stays trusted, EICAR contained + quarantined, masqueraded binary suspicious" file_analysis
+
+# Repair problem: o singura comanda parcurge restaurarea, sesiunea noua, remedierea si reintegrarea.
+repair_both() {
+    ctl lab repair --agent a1 || return 1
+    ctl lab repair --agent a2 || return 1
+    wait_device a1 trusted && wait_device a2 trusted && ctl access --agent a1 && ctl access --agent a2
+}
+step e2e "repair problem: restore, fresh session, remediation and reintegration in one command" repair_both
+
+# Politica v3: un fisier nou curat intra automat in baseline, ca versiune noua.
+baseline_policy() {
+    local before i st
+    before="$(ctl demo status | awk '$1=="a1" {print substr($7, 2)}')"
+    ctl lab inject-file --agent a1 --sample notes || return 1
+    for i in $(seq 1 30); do
+        st="$(ctl demo status)"
+        if echo "$st" | awk -v want="v$((before + 1))" '$1=="a1" && $3=="trusted" && $7==want && $8==$9 {ok=1} END {exit !ok}'; then
+            echo "$st"
+            grep -h 'baseline approved by policy' "$LOG_DIR"/node-*.log | tail -1
+            return 0
+        fi
+        sleep 1
+    done
+    echo "$st"
+    return 1
+}
+step e2e "baseline v3 policy: a clean new file becomes a new approved baseline version" baseline_policy
+
+# USB simulat: inventar Merkle, verificari de dispozitiv si de continut, apoi reparare.
+usb_sticks() {
+    ctl lab usb-insert --agent a1 --stick company_stick | tee /dev/stderr | grep -q '"verdict":"clean"' || return 1
+    ctl lab usb-insert --agent a2 --stick infected_stick | tee /dev/stderr | grep -q '"verdict":"malicious"' || return 1
+    ctl lab usb-insert --agent a1 --stick badusb | tee /dev/stderr | grep -q '"verdict":"malicious"' || return 1
+    wait_device a2 quarantined || return 1
+    wait_device a1 quarantined || return 1
+    ctl lab repair --agent a1 || return 1
+    ctl lab repair --agent a2 || return 1
+    ctl access --agent a1 && ctl access --agent a2
+}
+step e2e "USB sticks: clean, infected and BadUSB analysed; repair ejects and reintegrates" usb_sticks
 
 # USB real (udev/uevent): adaptorul ruleaza; testul cu hardware fizic este separat.
 if usb_line="$(grep "USB uevent monitor listening" "$LOG_DIR/agent-a1.log" | tail -1)" && [ -n "$usb_line" ]; then

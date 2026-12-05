@@ -243,6 +243,12 @@ export function EndpointPanel({ deviceId }: { deviceId: string }) {
   const latest = attempts?.at(-1);
   useEffect(() => setPicked(null), [latest?.key]);
 
+  // O analiza care incepe sa fie redata deschide fila Integrity.
+  const analysisTrace = useConsole((s) => s.analyses[deviceId]?.traceId);
+  useEffect(() => {
+    if (analysisTrace) setTab("integrity");
+  }, [analysisTrace, setTab]);
+
   // Un incident nou deschide fila Integrity.
   const incidents = d?.openIncidents ?? 0;
   const seen = useRef(incidents);

@@ -14,6 +14,7 @@ pub mod fault;
 pub mod fim;
 pub mod identity;
 pub mod local;
+pub mod media;
 pub mod scan;
 pub mod session;
 pub mod store;
@@ -63,6 +64,8 @@ pub struct Agent {
     pub blocklist: url_check::Blocklist,
     /// Analiza fisierelor noi sau modificate (OWASP, hash, YARA).
     pub scanner: Arc<scan::Scanner>,
+    /// Inventarul hardware (stick-urile simulate conectate).
+    pub hardware: tokio::sync::Mutex<media::Inventory>,
     /// Radacina Merkle observata.
     pub observed_root: Mutex<Option<Hex32>>,
     /// Legatura curenta.
@@ -101,6 +104,7 @@ impl Agent {
             store,
             blocklist,
             scanner,
+            hardware: tokio::sync::Mutex::new(media::Inventory::new()),
             observed_root: Mutex::new(None),
             link: Mutex::new(LinkStatus::default()),
             wake: Notify::new(),

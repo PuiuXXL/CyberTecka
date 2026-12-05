@@ -14,6 +14,9 @@ export type DeviceActionId =
   | "tamper"
   | "add_file"
   | "inject_file"
+  | "usb_insert"
+  | "usb_eject"
+  | "repair"
   | "usb"
   | "url"
   | "access"
@@ -74,9 +77,47 @@ export const FILE_SAMPLES: FileSampleInfo[] = [
   },
 ];
 
+export type StickId = "company_stick" | "unknown_stick" | "infected_stick" | "badusb";
+
+export interface StickInfo {
+  id: StickId;
+  label: string;
+  expected: "clean" | "suspicious" | "malicious";
+  about: string;
+}
+
+/** Stick-urile simulate din `securityctl` (`sticks.rs`); aceleasi id-uri ca in punte. */
+export const STICKS: StickInfo[] = [
+  {
+    id: "company_stick",
+    label: "Company stick",
+    expected: "clean",
+    about: "An allowlisted storage stick (1209:0001) with a few documents. Every check should pass.",
+  },
+  {
+    id: "unknown_stick",
+    label: "Unknown stick",
+    expected: "suspicious",
+    about: "A storage stick that is not on the allowlist (1209:0002). Its files are clean, but an unknown device is suspicious until someone reviews it.",
+  },
+  {
+    id: "infected_stick",
+    label: "Infected stick",
+    expected: "malicious",
+    about: "Clones the allowlisted identifiers (1209:0001) but carries autorun.inf, a disguised launcher, a dropper script, EICAR and a hidden persistence script. All inert.",
+  },
+  {
+    id: "badusb",
+    label: "BadUSB stick",
+    expected: "malicious",
+    about: "Declares a keyboard next to its storage: it could type commands by itself (keystroke injection). Its only file is a harmless README.",
+  },
+];
+
 export type ActionRequest =
-  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file">; device: string }
+  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject">; device: string }
   | { action: "inject_file"; device: string; sample: FileSampleId }
+  | { action: "usb_insert" | "usb_eject"; device: string; stick: StickId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeActionId; node: string }
@@ -157,6 +198,24 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
     does: "Writes one inert lab sample into this agent's demo directory. The agent analyses it (OWASP checks, hash reputation, YARA rules) and the node decides from the verdict.",
     cli: "securityctl lab inject-file --agent {t} --sample <id>",
     group: "inject",
+  },
+  usb_insert: {
+    label: "Insert a stick",
+    does: "Simulates plugging in a USB stick: the agent reads its descriptor and mounted files without running anything, updates its hardware inventory tree and analyses the device and every file.",
+    cli: "securityctl lab usb-insert --agent {t} --stick <id>",
+    group: "inject",
+  },
+  usb_eject: {
+    label: "Eject",
+    does: "Removes the simulated stick: the agent drops it from its hardware inventory and the inventory root changes back.",
+    cli: "securityctl lab usb-eject --agent {t} --stick <id>",
+    group: "respond",
+  },
+  repair: {
+    label: "Repair problem",
+    does: "Runs the whole response in order: ejects flagged sticks, restores the last approved baseline if needed, opens a fresh mutual TLS + AHPQ session, marks the incident remediated and asks the node to reintegrate. The node checks every step and can refuse; the repair stops there and says why.",
+    cli: "securityctl lab repair --agent {t}",
+    group: "respond",
   },
   add_file: {
     label: "Add an unexpected file",

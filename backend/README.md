@@ -55,6 +55,9 @@ cargo run --locked -p securityctl -- demo usb --agent a2 --fixture unknown
 cargo run --locked -p securityctl -- demo url-check --agent a3 --url https://login-demo.invalid/
 cargo run --locked -p securityctl -- demo rekey --agent a1
 cargo run --locked -p securityctl -- demo failover --stop-node node-a
+cargo run --locked -p securityctl -- lab inject-file --agent a1 --sample eicar   # analiza unui fișier
+cargo run --locked -p securityctl -- lab usb-insert --agent a2 --stick badusb   # analiza unui stick
+cargo run --locked -p securityctl -- lab repair --agent a2                      # tot răspunsul, o comandă
 
 ./scripts/test-mvp.sh                      # harness izolat: DB separată, procese reale, raport
 cargo fmt --all -- --check
@@ -81,13 +84,54 @@ Verdictul (`clean` / `suspicious` / `malicious`) pleacă la nod ca eveniment `Fi
 
 Modificarea sau ștergerea unui fișier din baseline rămâne carantină, ca înainte. Probele de laborator sunt inerte: EICAR, un script deghizat (`.pdf.sh`, cu domenii `.invalid`) și un antet ELF salvat ca `.csv`. Se injectează cu `securityctl lab inject-file --agent a1 --sample report|notes|eicar|invoice_script|masqueraded_binary` sau din consolă. `clean` înseamnă doar că regulile laboratorului nu au găsit nimic, nu că fișierul e sigur. ClamAV nu e folosit.
 
+Pentru fiecare scanare care schimbă directorul, agentul păstrează local o urmă: manifestul anterior, cel observat și cel de după izolare, cu rădăcinile lor, diferența, verificările fiecărui fișier și duratele (ultimele 10, cerute de consolă pe socket-ul local cu `scan_traces`). Urma conține manifeste și verificări, niciodată conținutul fișierelor.
+
+**Baseline actualizat de politică (v3).** Un fișier nou analizat `clean` pe un dispozitiv `trusted` intră automat în baseline, ca versiune nouă. Pașii:
+
+1. Nodul cere un snapshot.
+2. Îl aprobă numai dacă diferă de baseline-ul aprobat doar prin fișiere noi pe care agentul le-a analizat `clean` (aceeași cale și același SHA-256).
+3. Versiunea se marchează `approved_by = policy v3 …`, iar versiunile anterioare rămân.
+
+Un fișier aprobat care se modifică sau se șterge nu se aprobă niciodată automat. O restaurare readuce ultima versiune aprobată, cu tot cu fișierele curate acceptate.
+
+**Repair problem.** `securityctl lab repair --agent a1` (sau butonul din consolă) parcurge tot răspunsul la incident:
+
+1. conectează agentul, dacă e nevoie;
+2. scoate stick-urile semnalate;
+3. restaurează ultima versiune aprobată, când directorul diferă de ea;
+4. deschide o sesiune nouă mTLS + AHPQ;
+5. marchează incidentul remediat;
+6. cere reintegrarea;
+7. face proba de acces.
+
+Fiecare pas e aceeași operație administrativă, verificată de nod. La primul refuz, repararea se oprește și spune motivul.
+
+**USB simulat.** `securityctl lab usb-insert|usb-eject --agent a1 --stick company_stick|unknown_stick|infected_stick|badusb` scrie descriptorul (ce ar raporta udev) și conținutul în `media_dir`-ul agentului, apoi îi cere agentului analiza (`crates/endpoint-agent/src/media.rs`). Agentul face următoarele:
+
+- **Inventarul hardware:** îl ține ca arbore Merkle. Fiecare dispozitiv e o frunză, cu hash-ul descriptorului și al rădăcinii conținutului, așa că un dispozitiv nou, scos sau cu alt conținut schimbă rădăcina.
+- **Verificări de dispozitiv:**
+  - allowlist-ul;
+  - interfețele declarate: o tastatură sau o placă de rețea lângă stocare înseamnă BadUSB, T1200;
+  - `autorun.inf` (T1091), lansatoarele `.desktop`/`.lnk` (T1204.002) și executabilele ascunse (T1564.001);
+  - comparația cu ultima dată când a văzut aceeași serie.
+- **Conținutul:** fiecare fișier trece prin OWASP, hash și YARA, cu tipurile de documente așteptate pe un mediu amovibil.
+- **Siguranța:** nimic de pe stick nu se execută și nu se modifică.
+
+Nodul decide astfel:
+
+- `malicious` → `usb_malicious` și carantină;
+- `suspicious` → `usb_suspicious`;
+- `clean` → doar se înregistrează.
+
+Stick-urile folosesc vendor ID-ul 1209 (pid.codes, rezervat testelor). Stick-ul infectat copiază identificatorii unuia aprobat, ca să arate că allowlist-ul singur nu ajunge. Un stick fizic ar fi raportat în continuare doar prin identificatori (adaptorul udev existent), fără citirea conținutului.
+
 **Reset.** `./scripts/lab-proc.sh reset` (sau **Reset lab** din consolă) readuce laboratorul la starea de după `demo-up`. Pornește nodurile, resursa și agenții care lipsesc. Un agent armat cu fault injection e repornit normal. Apoi rulează `securityctl lab reset`, care face trei lucruri pentru fiecare agent:
 
 - închide sesiunea și lasă agentul în standby;
 - readuce directorul monitorizat la fixture-ul curat: șterge orice intrare în plus, inclusiv symlink-uri, fără să le urmeze;
 - golește coada locală, ca evenimentele de dinainte să nu redeschidă incidente.
 
-Pe nod, resetul închide incidentele, expiră comenzile în așteptare și trece dispozitivul în `pending`. Totul se auditează ca `lab_reset`. Resetul nu declară nimic `trusted`: la primul heartbeat după Connect, nodul vede rădăcina egală cu baseline-ul aprobat și abia atunci trece dispozitivul în `trusted`. O revocare rămâne în vigoare.
+Resetul scoate și stick-urile simulate. Pe nod, închide incidentele, expiră comenzile în așteptare, șterge versiunile de baseline aprobate de politică (cele aprobate de un administrator rămân) și trece dispozitivul în `pending`. Totul se auditează ca `lab_reset`. Resetul nu declară nimic `trusted`: la primul heartbeat după Connect, nodul vede rădăcina egală cu baseline-ul aprobat și abia atunci trece dispozitivul în `trusted`. O revocare rămâne în vigoare.
 
 Alte comenzi `securityctl`:
 

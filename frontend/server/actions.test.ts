@@ -79,6 +79,20 @@ describe("parseAction: closed list, lab targets only", () => {
     expect(parseAction({ action: "tamper", device: "a1", sample: "report" }, lab).ok).toBe(false);
   });
 
+  it("accepts USB insert and eject only with a known stick", () => {
+    expect(parseAction({ action: "usb_insert", device: "a1", stick: "badusb" }, lab)).toEqual({
+      ok: true,
+      value: { action: "usb_insert", device: "a1", stick: "badusb" },
+    });
+    expect(parseAction({ action: "usb_eject", device: "a2", stick: "infected_stick" }, lab).ok).toBe(true);
+    for (const stick of ["", "evil", "../media", null, 1])
+      expect(parseAction({ action: "usb_insert", device: "a1", stick }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_insert", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_insert", device: "a1", stick: "badusb", sample: "eicar" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "repair", device: "a1" }, lab)).toEqual({ ok: true, value: { action: "repair", device: "a1" } });
+    expect(parseAction({ action: "repair", device: "a1", stick: "badusb" }, lab).ok).toBe(false);
+  });
+
   it("accepts reset_all only without any target or field", () => {
     expect(parseAction({ action: "reset_all" }, lab)).toEqual({ ok: true, value: { action: "reset_all" } });
     expect(parseAction({ action: "reset_all", device: "a1" }, lab).ok).toBe(false);

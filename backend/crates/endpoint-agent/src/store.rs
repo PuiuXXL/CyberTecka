@@ -11,8 +11,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use security_common::admin::ScanTrace;
 use security_common::limits::{QUEUE_MAX_BYTES, QUEUE_MAX_EVENTS};
-use security_common::msg::{CommandOutcome, EventKind, SecurityEvent};
+use security_common::msg::{CommandOutcome, EventKind, Hex32, SecurityEvent};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
@@ -36,6 +37,9 @@ pub struct Queued {
     /// Momentul producerii.
     pub occurred_at: DateTime<Utc>,
 }
+
+/// Urmele de scanare pastrate pentru consola.
+pub const MAX_TRACES: i64 = 10;
 
 /// Starea locala.
 #[derive(Clone, Debug)]
@@ -65,6 +69,10 @@ CREATE TABLE IF NOT EXISTS restore_jobs (
     spec TEXT NOT NULL,
     phase TEXT NOT NULL CHECK (phase IN ('receiving', 'applying', 'done')),
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scan_traces (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    body TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS restore_files (
     command_id TEXT NOT NULL,
@@ -195,6 +203,43 @@ impl Store {
         Ok(())
     }
 
+    /// Pastreaza urma unei scanari (cel mult [`MAX_TRACES`], cele vechi se sterg).
+    pub async fn push_trace(&self, trace: &ScanTrace) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("INSERT INTO scan_traces (body) VALUES (?)")
+            .bind(serde_json::to_string(trace)?)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM scan_traces WHERE seq <= (SELECT MAX(seq) FROM scan_traces) - ?")
+            .bind(MAX_TRACES)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Ultima data cand un dispozitiv USB (cheia: vid, pid, serie) a fost vazut si radacina continutului.
+    pub async fn media_seen(&self, key: &str) -> Result<Option<(DateTime<Utc>, Hex32)>> {
+        Ok(self
+            .kv_get(&format!("media:{key}"))
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Retine continutul vazut acum pe un dispozitiv USB.
+    pub async fn set_media_seen(&self, key: &str, at: DateTime<Utc>, root: Hex32) -> Result<()> {
+        self.kv_set(&format!("media:{key}"), &serde_json::to_string(&(at, root))?)
+            .await
+    }
+
+    /// Urmele pastrate, cele mai recente intai.
+    pub async fn traces(&self) -> Result<Vec<ScanTrace>> {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT body FROM scan_traces ORDER BY seq DESC")
+            .fetch_all(&self.db)
+            .await?;
+        Ok(rows.iter().filter_map(|b| serde_json::from_str(b).ok()).collect())
+    }
+
     /// Resetarea de laborator: arunca evenimentele neconfirmate, restaurarile
     /// neterminate (comenzile lor expira pe nod) si pierderile nereportate.
     /// Intoarce numarul evenimentelor aruncate si comenzile restaurarilor sterse.
@@ -213,6 +258,10 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM restore_jobs WHERE phase <> 'done'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM scan_traces").execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM kv WHERE key LIKE 'media:%'")
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO kv (key, value) VALUES ('dropped_unreported', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
@@ -349,6 +398,41 @@ mod tests {
             event_id: Uuid::new_v4(),
             event: EventKind::QueueOverflow { dropped: 0 },
         }
+    }
+
+    #[tokio::test]
+    async fn traces_keep_the_latest_and_reset_clears_them() {
+        use security_common::admin::ManifestView;
+        use security_common::msg::Hex32;
+        let dir = std::env::temp_dir().join(format!("agent-traces-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("q.db")).await.unwrap();
+        let trace = |n: u8| ScanTrace {
+            id: Uuid::new_v4(),
+            at: Utc::now(),
+            previous: None,
+            observed: ManifestView {
+                root: Hex32([n; 32]),
+                entries: vec![],
+            },
+            after_containment: None,
+            changes: vec![],
+            analyses: vec![],
+            integrity_event: None,
+            manifest_us: 1,
+            cause: Default::default(),
+            media: None,
+        };
+        for n in 0..15u8 {
+            store.push_trace(&trace(n)).await.unwrap();
+        }
+        let kept = store.traces().await.unwrap();
+        assert_eq!(kept.len(), MAX_TRACES as usize);
+        // Cele mai recente intai.
+        assert_eq!(kept[0].observed.root, Hex32([14; 32]));
+        assert_eq!(kept.last().unwrap().observed.root, Hex32([5; 32]));
+        store.discard_for_lab_reset().await.unwrap();
+        assert!(store.traces().await.unwrap().is_empty());
     }
 
     #[tokio::test]

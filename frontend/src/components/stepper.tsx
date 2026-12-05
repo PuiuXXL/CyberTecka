@@ -36,6 +36,7 @@ export function StepRow({
   children,
   action,
   last,
+  explainMissing,
 }: {
   index: number;
   state: StepState;
@@ -46,6 +47,8 @@ export function StepRow({
   children?: ReactNode;
   action?: ReactNode;
   last?: boolean;
+  /** Un pas `missing` isi arata continutul (de ce lipseste) in loc de "not recorded". */
+  explainMissing?: boolean;
 }) {
   const dim = state === "pending" || state === "missing";
   const label = <span className={cn("text-[13px] leading-5 font-medium", dim ? "text-fg-subtle" : "text-fg", tip && "cursor-help")}>{title}</span>;
@@ -64,8 +67,8 @@ export function StepRow({
           )}
           {at && !dim && <span className="shrink-0 font-mono text-[11px] text-fg-subtle tabular">{at}</span>}
         </div>
-        {children && !dim && <div className="mt-1 text-xs leading-relaxed text-fg-subtle">{children}</div>}
-        {state === "missing" && <div className="mt-0.5 text-xs text-fg-faint">not recorded</div>}
+        {children && (!dim || (state === "missing" && explainMissing)) && <div className="mt-1 text-xs leading-relaxed text-fg-subtle">{children}</div>}
+        {state === "missing" && !explainMissing && <div className="mt-0.5 text-xs text-fg-faint">not recorded</div>}
         {action && <div className="mt-2.5 flex flex-wrap gap-2">{action}</div>}
       </div>
     </li>

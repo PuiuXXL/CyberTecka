@@ -16,6 +16,8 @@
 //!   demo failover --stop-node node-a
 //!   lab tamper|add-file|access --agent a1      (o singura etapa, raspuns JSON)
 //!   lab inject-file --agent a1 --sample ID     (proba inerta: report|notes|eicar|invoice_script|masqueraded_binary)
+//!   lab usb-insert|usb-eject --agent a1 --stick ID  (company_stick|unknown_stick|infected_stick|badusb)
+//!   lab repair --agent a1                      (restore, sesiune noua, remediere, reintegrare; raspuns JSON)
 //!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
 //!   lab connect|disconnect --agent a1|all      (modul legaturii agentului, raspuns JSON)
 //!   lab reset                                  (toti agentii: standby, fisiere curate, coada goala;
@@ -26,7 +28,9 @@ mod client;
 mod demo;
 mod lab;
 mod pki;
+mod repair;
 mod samples;
+mod sticks;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -192,6 +196,30 @@ async fn run(args: Args) -> Result<()> {
                 "{}",
                 serde_json::json!({ "agent": agent, "sample": sample.id, "path": sample.path, "expected": sample.expected })
             );
+            Ok(())
+        }
+        ("lab", "usb-insert") => {
+            let agent = args.req("--agent")?;
+            let (stick, result) = demo::insert_stick(&lab, &agent, &args.req("--stick")?).await?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "stick": stick.id, "expected": stick.expected, "result": result })
+            );
+            Ok(())
+        }
+        ("lab", "usb-eject") => {
+            let agent = args.req("--agent")?;
+            let stick = args.req("--stick")?;
+            demo::eject(&lab, &agent, &stick).await?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "stick": stick, "ejected": true })
+            );
+            Ok(())
+        }
+        ("lab", "repair") => {
+            let report = repair::repair(&lab, &args.req("--agent")?).await?;
+            println!("{report}");
             Ok(())
         }
         ("lab", "access") => {

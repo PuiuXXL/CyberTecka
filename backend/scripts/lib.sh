@@ -149,8 +149,10 @@ wait_log() {
         if tail -c +"$((from + 1))" "$LOG_DIR/$name.log" 2>/dev/null | grep -q -- "$pattern"; then
             return 0
         fi
-        is_running "$name" || die "$name exited; see $LOG_DIR/$name.log"
+        # Dupa pauza: imediat dupa pornire, PID-ul poate fi inca subshell-ul dinainte de `exec`.
         sleep 1
+        is_running "$name" || tail -c +"$((from + 1))" "$LOG_DIR/$name.log" 2>/dev/null | grep -q -- "$pattern" ||
+            die "$name exited; see $LOG_DIR/$name.log"
     done
     die "$name not ready after ${timeout}s; see $LOG_DIR/$name.log"
 }

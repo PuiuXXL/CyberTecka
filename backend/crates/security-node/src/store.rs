@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use security_common::limits::COMMAND_TTL;
 use security_common::merkle::{Manifest, ManifestEntry, file_hash};
 use security_common::msg::{
-    BaselineProposal, Command, CommandAction, CommandOutcome, CommandResult, EventKind, FileChunk, Heartbeat, Hex32,
-    RestoreResult, SecurityEvent, SecurityState, SnapshotCommit,
+    BaselineProposal, Command, CommandAction, CommandOutcome, CommandResult, EventKind, FileChunk, FileVerdict,
+    Heartbeat, Hex32, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -437,6 +437,7 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
         EventKind::Usb { .. } => "usb",
         EventKind::Url { .. } => "url",
         EventKind::FileScan { .. } => "file_scan",
+        EventKind::UsbScan { .. } => "usb_scan",
         EventKind::QueueOverflow { .. } => "queue_overflow",
     };
     let inserted = sqlx::query(
@@ -495,6 +496,28 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
             set_state(&mut tx, &f.node, f.device_id, state, new_state, kind).await?;
             if new_state == SecurityState::Quarantined && state != SecurityState::Quarantined {
                 insert_command(&mut tx, &f.node, f.device_id, &CommandAction::Quarantine).await?;
+            }
+        }
+        // v3: un fisier nou curat pe un dispozitiv trusted -> snapshot cerut; nodul il
+        // aproba automat numai daca trece verificarea din `auto_approve`.
+        if let EventKind::FileScan {
+            verdict: FileVerdict::Clean,
+            path,
+            ..
+        } = &ev.event
+            && state == SecurityState::Trusted
+            && view.baseline_root.is_some()
+            && !view.baseline_paths.contains(path)
+        {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+                 AND action->>'action' = 'request_snapshot'",
+            )
+            .bind(f.device_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if open == 0 {
+                insert_command(&mut tx, &f.node, f.device_id, &CommandAction::RequestSnapshot).await?;
             }
         }
     }
@@ -675,8 +698,84 @@ pub async fn snapshot_chunk(db: &PgPool, f: &Fence, snapshot_id: Uuid, c: &FileC
 
 /// Verifica toate bucatile si hash-urile, recalculeaza radacina si publica
 /// snapshot-ul atomic. Orice nepotrivire il marcheaza `failed` (nerestaurabil).
+/// Politica v3: aproba automat un snapshot care difera de baseline-ul aprobat
+/// numai prin fisiere noi analizate `clean` de agent (aceeasi cale si acelasi
+/// SHA-256). Un fisier aprobat modificat sau sters nu se aproba niciodata
+/// automat; dispozitivul trebuie sa fie `trusted`. Intoarce versiunea noua si
+/// fisierele adaugate.
+async fn auto_approve(
+    tx: &mut Tx,
+    node: &str,
+    device_id: Uuid,
+    state: SecurityState,
+    snapshot_id: Uuid,
+    manifest: &Manifest,
+) -> Result<Option<(i32, Vec<String>)>> {
+    if state != SecurityState::Trusted {
+        return Ok(None);
+    }
+    let Some((_, base_snapshot, _)) = baseline(tx, device_id).await? else {
+        return Ok(None);
+    };
+    let approved: Vec<(String, i64, Vec<u8>)> =
+        sqlx::query_as("SELECT path, size, file_hash FROM snapshot_files WHERE snapshot_id = $1")
+            .bind(base_snapshot)
+            .fetch_all(&mut **tx)
+            .await?;
+    let now: std::collections::HashMap<&str, &ManifestEntry> =
+        manifest.entries().iter().map(|e| (e.path.as_str(), e)).collect();
+    let unchanged = approved.iter().all(|(p, size, h)| {
+        now.get(p.as_str())
+            .is_some_and(|e| e.size as i64 == *size && e.file_hash.0.as_slice() == h.as_slice())
+    });
+    let known: std::collections::HashSet<&str> = approved.iter().map(|(p, _, _)| p.as_str()).collect();
+    let added: Vec<&ManifestEntry> = manifest
+        .entries()
+        .iter()
+        .filter(|e| !known.contains(e.path.as_str()))
+        .collect();
+    if !unchanged || added.is_empty() {
+        return Ok(None);
+    }
+    for e in &added {
+        let clean: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE device_id = $1 AND kind = 'file_scan' \
+             AND payload->>'path' = $2 AND payload->>'sha256' = $3 AND payload->>'verdict' = 'clean')",
+        )
+        .bind(device_id)
+        .bind(&e.path)
+        .bind(e.file_hash.to_hex())
+        .fetch_one(&mut **tx)
+        .await?;
+        if !clean {
+            return Ok(None);
+        }
+    }
+    let root = Hex32(manifest.root());
+    let version: i32 = sqlx::query_scalar(
+        "INSERT INTO baselines (device_id, version, snapshot_id, root, approved_by) \
+         SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, $4 FROM baselines WHERE device_id = $1 RETURNING version",
+    )
+    .bind(device_id)
+    .bind(snapshot_id)
+    .bind(bytes(&root))
+    .bind(format!("policy v{POLICY_VERSION} (clean new files) on {node}"))
+    .fetch_one(&mut **tx)
+    .await?;
+    let paths: Vec<String> = added.iter().map(|e| e.path.clone()).collect();
+    audit(
+        tx,
+        node,
+        Some(device_id),
+        "baseline_approved",
+        json!({ "version": version, "snapshot_id": snapshot_id, "root": root, "by_policy": true, "added": paths }),
+    )
+    .await?;
+    Ok(Some((version, paths)))
+}
+
 pub async fn snapshot_commit(db: &PgPool, f: &Fence, c: &SnapshotCommit) -> Result<Hex32> {
-    let (mut tx, _) = fenced(db, f).await?;
+    let (mut tx, state) = fenced(db, f).await?;
     let verdict = verify_upload(&mut tx, f.device_id, c).await;
     match verdict {
         Ok((manifest, contents)) => {
@@ -712,6 +811,11 @@ pub async fn snapshot_commit(db: &PgPool, f: &Fence, c: &SnapshotCommit) -> Resu
                 json!({ "snapshot_id": c.snapshot_id, "root": root }),
             )
             .await?;
+            if let Some((version, added)) =
+                auto_approve(&mut tx, &f.node, f.device_id, state, c.snapshot_id, &manifest).await?
+            {
+                tracing::info!(device = %f.device_id, version, ?added, "baseline approved by policy");
+            }
             tx.commit().await?;
             Ok(root)
         }

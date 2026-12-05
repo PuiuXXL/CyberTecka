@@ -8,7 +8,7 @@ use security_common::admin::{self, AgentRequest, AgentResponse, LinkMode};
 use security_common::msg::EventKind;
 use tokio::net::UnixListener;
 
-use crate::{Agent, fim, transfer, usb};
+use crate::{Agent, fim, media, transfer, usb};
 
 async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
     let result: crate::Result<AgentResponse> = async {
@@ -71,6 +71,8 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 // Rescanarea fixeaza manifestul curent ca ultim observat; un
                 // eveniment produs acum (sau o stare intermediara) se arunca odata cu coada.
                 fim::scan_once(&agent).await?;
+                // Stick-urile simulate se scot (fara evenimente: coada se goleste oricum).
+                agent.hardware.lock().await.clear();
                 let (discarded_events, jobs) = agent.store.discard_for_lab_reset().await?;
                 let staged = jobs.into_iter().map(|j| transfer::staging_dir(&agent, j));
                 // Seiful de carantina se goleste: probele izolate nu fac parte din starea initiala.
@@ -87,6 +89,26 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                     observed_root: agent.root(),
                 })
             }
+            AgentRequest::UsbAttach { stick } => {
+                let (verdict, event_id) = media::attach(&agent, &stick).await?;
+                Ok(AgentResponse::UsbScan { verdict, event_id })
+            }
+            AgentRequest::UsbDetach { stick } => {
+                let (verdict, event_id) = media::detach(&agent, &stick).await?;
+                Ok(AgentResponse::UsbScan { verdict, event_id })
+            }
+            AgentRequest::Hardware => {
+                let inv = agent.hardware.lock().await;
+                let m = media::manifest(&inv)?;
+                Ok(AgentResponse::Hardware {
+                    root: security_common::msg::Hex32(m.root()),
+                    entries: m.entries().to_vec(),
+                    devices: inv.values().map(|a| a.device.clone()).collect(),
+                })
+            }
+            AgentRequest::ScanTraces => Ok(AgentResponse::ScanTraces {
+                traces: agent.store.traces().await?,
+            }),
             AgentRequest::Status => {
                 let (queue_depth, dropped_events) = agent.store.depth().await?;
                 let link = agent.link_status();

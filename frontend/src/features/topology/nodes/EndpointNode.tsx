@@ -39,6 +39,10 @@ function EndpointNodeImpl({ data }: NodeProps<Node<TopologyNodeData>>) {
     const a = f ? findAttempt(s.connections, data.id, f.attempt) : undefined;
     return a?.node ?? s.snapshot?.devices.find((x) => x.id === data.id)?.link?.connectingTo ?? s.snapshot?.nodes[0]?.id ?? "";
   });
+  const analysing = useConsole((s) => {
+    const a = s.analyses[data.id];
+    return !!a && a.auto && a.tick < a.release;
+  });
   if (!d) return null;
   const link = linkOf(d, connecting);
   const tone = deviceTone(d);
@@ -62,7 +66,11 @@ function EndpointNodeImpl({ data }: NodeProps<Node<TopologyNodeData>>) {
         icon={<Laptop />}
         title={d.name}
         aside={
-          quiet ? (
+          analysing ? (
+            <Pill tone="crypto" className="animate-pulse">
+              Analysing…
+            </Pill>
+          ) : quiet ? (
             <Pill tone="offline">{link === "connecting" ? "Connecting" : link === "stopped" ? "Stopped" : "Not connected"}</Pill>
           ) : (
             <StatePill device={d} />

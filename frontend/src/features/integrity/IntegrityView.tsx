@@ -1,25 +1,28 @@
-// Integritatea unui endpoint: raspunsul la incident, pas cu pas, si arborele
-// Merkle al directorului protejat. Nimic nu avanseaza singur din consola:
-// fiecare pas este o cerere explicita catre nod, iar nodul o poate refuza.
-// Numai pasul curent are buton.
+// Integritatea unui endpoint: raspunsul la incident (pas cu pas sau cu un
+// singur "Repair problem"), redarea analizelor, arborele Merkle al directorului
+// protejat si cel al inventarului hardware. Nimic nu avanseaza singur din
+// consola: fiecare pas este o cerere explicita catre nod, iar nodul o poate refuza.
 
-import { FileDiff, FileText, FileWarning, Loader2, RefreshCw, RotateCcw, ShieldCheck, Wrench } from "lucide-react";
+import { FileDiff, FileText, FileWarning, Loader2, Plug, RefreshCw, RotateCcw, ShieldCheck, Usb, Wrench } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Mono } from "@/components/status";
 import { StepRow, type StepState } from "@/components/stepper";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { incidentLabel } from "@/domain/feed";
-import { FILE_SAMPLES, type FileSampleInfo } from "@/domain/scenarios";
-import type { DeviceDetail, EndpointDevice, IncidentView } from "@/domain/types";
+import { FILE_SAMPLES, STICKS, type FileSampleInfo, type StickId, type StickInfo } from "@/domain/scenarios";
+import type { DeviceDetail, EndpointDevice, FileVerdict, IncidentView } from "@/domain/types";
 import { clock } from "@/lib/format";
 import { actionKey, useConsole } from "@/store/console";
 import { ActionButton } from "../inspector/ActionButton";
-import { FileAnalysis } from "./FileAnalysis";
+import { ChangeAnalysis } from "./ChangeAnalysis";
 import { MerkleTree } from "./MerkleTree";
+import { h6, MAX_DRAWN, TreeView, useTree } from "./TreeView";
 
-/** Incidentele rezolvate prin restaurarea baseline-ului (fisierele neaprobate se sterg). */
-const FILE_INCIDENTS = ["unapproved_change", "unsafe_entry", "malware_detected", "suspicious_file"];
+/** Incidentele rezolvate prin restaurarea baseline-ului (fisierele neaprobate se sterg).
+ *  `usb_malicious` carantineaza dispozitivul: nodul cere si el o restaurare verificata. */
+const FILE_INCIDENTS = ["unapproved_change", "unsafe_entry", "malware_detected", "suspicious_file", "usb_malicious"];
+const VERDICT_TEXT: Record<FileVerdict, string> = { clean: "text-trusted", suspicious: "text-suspicious", malicious: "text-quarantined" };
 
 const isBlocked = (d: EndpointDevice) => d.state === "suspicious" || d.state === "quarantined" || d.state === "recovering";
 
@@ -58,6 +61,16 @@ function Changes({ incident }: { incident: IncidentView }) {
         {ev.contained ? " · moved to the agent quarantine vault" : ""}
       </>
     );
+  if (ev.kind === "usb_scan") {
+    const d = (ev.device ?? {}) as Record<string, string | null>;
+    const failed = ((ev.checks as { id: string; passed: boolean }[] | undefined) ?? []).filter((c) => !c.passed).map((c) => c.id.replace(/^usb\./, ""));
+    return (
+      <>
+        USB <Mono className="text-[11px] text-fg-muted">{`${d.vendor_id}:${d.product_id}`}</Mono> · {String(ev.verdict)}
+        {failed.length > 0 && <span className="block text-fg-subtle">failed {failed.join(", ")}</span>}
+      </>
+    );
+  }
   if (ev.kind === "scan_failed") return <>{String(ev.reason)}</>;
   return null;
 }
@@ -85,6 +98,9 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
   const blockers = detail.reintegrationBlockers ?? [];
   const scanPending = blockers.some((b) => b.includes("verification scan"));
 
+  // Un incident USB: dispozitivul semnalat trebuie scos inainte de orice verificare.
+  const stick = incident.kind.startsWith("usb_") ? String((incident.event.device as { devpath?: string } | undefined)?.devpath ?? "").replace(/^media\//, "") : "";
+  const stillAttached = !!stick && !!detail.hardware?.devices.some((x) => x.id === stick);
   const stages: Stage[] = [
     {
       title: `Detected · ${incidentLabel(incident.kind)}`,
@@ -100,6 +116,20 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
       at: blocked ? clock(device.stateChangedAt) : undefined,
       body: blocked ? <>The protected resource denies {t}.</> : undefined,
     },
+    ...(stick
+      ? [
+          {
+            title: stillAttached ? "Eject the device" : "Device ejected",
+            tip: "The flagged stick is removed first: the agent drops it from its hardware inventory and the inventory root changes back.",
+            done: !stillAttached,
+            action: (
+              <ActionButton request={{ action: "usb_eject", device: t, stick: stick as StickId }} icon={<Usb />} variant="default">
+                Eject
+              </ActionButton>
+            ),
+          } satisfies Stage,
+        ]
+      : []),
     fileIncident
       ? {
           title: "Restore the approved baseline",
@@ -236,6 +266,87 @@ function SampleButton({ device, sample }: { device: string; sample: FileSampleIn
   );
 }
 
+/** Un stick simulat: un click il "conecteaza"; tooltip-ul spune ce contine. */
+function StickButton({ device, stick, attached }: { device: string; stick: StickInfo; attached: boolean }) {
+  const request = { action: "usb_insert", device, stick: stick.id } as const;
+  const busy = useConsole((s) => !!s.busy[actionKey(request)]);
+  const act = useConsole((s) => s.act);
+  const bad = stick.expected === "malicious";
+  return (
+    <Tip
+      content={
+        <span className="block space-y-1">
+          <span className="block">{stick.about}</span>
+          <span className="block font-mono text-[11px] opacity-70">securityctl lab usb-insert --agent {device} --stick {stick.id}</span>
+        </span>
+      }
+    >
+      <span className="inline-flex">
+        <Button variant={bad ? "danger" : "secondary"} size="sm" disabled={busy || attached} onClick={() => void act(request)}>
+          {busy ? <Loader2 className="animate-spin" /> : <Usb />}
+          {stick.label}
+          {attached && <span className="font-normal opacity-70">· attached</span>}
+        </Button>
+      </span>
+    </Tip>
+  );
+}
+
+/** Inventarul hardware: fiecare dispozitiv conectat este o frunza; radacina se schimba la orice conectare sau scoatere. */
+function HardwareInventory({ device, detail }: { device: EndpointDevice; detail: DeviceDetail }) {
+  const hw = detail.hardware;
+  const tree = useTree(hw?.entries);
+  if (!hw) return null;
+  const byLeaf = new Map(hw.devices.map((d) => [d.leafPath, d]));
+  return (
+    <section className="border-t border-line px-5 pt-4 pb-5">
+      <h3 className="label-caps mb-3">Hardware inventory · Merkle tree</h3>
+      {hw.devices.length === 0 ? (
+        <p className="text-xs text-fg-subtle">
+          No removable media attached · empty tree, root <Mono className="text-[11px]">{h6(hw.root)}</Mono>
+        </p>
+      ) : (
+        <>
+          {tree && tree.leaves.length <= MAX_DRAWN && (
+            <TreeView
+              tree={tree}
+              tone={(level, i) => {
+                if (level > 0) return "normal";
+                const d = byLeaf.get(tree.leaves[i].path);
+                return d?.verdict === "malicious" ? "alert" : d?.verdict === "suspicious" ? "warn" : "normal";
+              }}
+              leafTitle={(i) => byLeaf.get(tree.leaves[i].path)?.label}
+              leafSub={(i) => {
+                const d = byLeaf.get(tree.leaves[i].path);
+                return d ? `${d.vendorId}:${d.productId} · ${d.verdict}` : undefined;
+              }}
+            />
+          )}
+          <p className="mt-2 text-[11px] text-fg-faint">
+            Inventory root {h6(hw.root)} · {hw.devices.length} device{hw.devices.length > 1 ? "s" : ""}
+          </p>
+          <ul className="mt-3 space-y-1.5">
+            {hw.devices.map((d) => (
+              <li key={d.id} className="flex items-center justify-between gap-2 text-xs">
+                <span className="min-w-0">
+                  <span className={VERDICT_TEXT[d.verdict]}>●</span> {d.label} <Mono className="text-[11px] text-fg-muted">{`${d.vendorId}:${d.productId}`}</Mono>
+                  <span className="text-fg-subtle">
+                    {" "}
+                    · {d.files} files · {d.interfaces.join(" ")}
+                  </span>
+                </span>
+                <ActionButton request={{ action: "usb_eject", device: device.name, stick: d.id as StickId }} icon={<Plug />} variant="outline">
+                  Eject
+                </ActionButton>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
 function SampleRow({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-start gap-3">
@@ -247,21 +358,31 @@ function SampleRow({ label, children }: { label: string; children: ReactNode }) 
 
 export function IntegrityView({ device, detail }: { device: EndpointDevice; detail?: DeviceDetail }) {
   const [showClosed, setShowClosed] = useState(false);
+  const analysing = useConsole((s) => {
+    const a = s.analyses[device.id];
+    return !!a && a.auto && a.tick < a.release;
+  });
   if (!detail) return <p className="px-5 py-4 text-xs text-fg-subtle">Loading…</p>;
   const incident = detail.incidents[0];
-  const active = incident && (isBlocked(device) || !incident.resolvedAt);
+  // In timpul redarii unei analize, raspunsul la incident apare dupa pasul de decizie.
+  const active = incident && (isBlocked(device) || !incident.resolvedAt) && !analysing;
   const standby = device.link?.mode === "standby";
 
   return (
     <>
       {incident && active && (
         <section className="border-t border-line px-5 pt-4">
-          <h3 className="label-caps mb-3">Incident response</h3>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="label-caps">Incident response</h3>
+            <ActionButton request={{ action: "repair", device: device.name }} icon={<Wrench />} variant="go">
+              Repair problem
+            </ActionButton>
+          </div>
           <IncidentSteps device={device} detail={detail} incident={incident} />
         </section>
       )}
 
-      <FileAnalysis device={device} detail={detail} />
+      <ChangeAnalysis device={device} detail={detail} />
 
       <section className="border-t border-line px-5 pt-4 pb-5">
         <h3 className="label-caps mb-3">Merkle tree · monitored directory</h3>
@@ -274,7 +395,9 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
         />
       </section>
 
-      {!active && (
+      <HardwareInventory device={device} detail={detail} />
+
+      {!active && !analysing && (
         <section className="border-t border-line px-5 pt-4 pb-5">
           <h3 className="label-caps mb-3">Simulate</h3>
           <div className="space-y-2.5">
@@ -286,6 +409,16 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
             <SampleRow label="Malicious file">
               {FILE_SAMPLES.filter((x) => x.expected !== "clean").map((x) => (
                 <SampleButton key={x.id} device={device.name} sample={x} />
+              ))}
+            </SampleRow>
+            <SampleRow label="Normal stick">
+              {STICKS.filter((x) => x.expected !== "malicious").map((x) => (
+                <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
+              ))}
+            </SampleRow>
+            <SampleRow label="Malicious stick">
+              {STICKS.filter((x) => x.expected === "malicious").map((x) => (
+                <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
               ))}
             </SampleRow>
             <SampleRow label="Protected file">

@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::merkle::ManifestEntry;
-use crate::msg::{Hex32, UrlVerdict, UsbVerdict};
+use crate::merkle::{ChangeKind, FileChange};
+use crate::msg::{FileVerdict, Hex32, ScanCheck, UrlVerdict, UsbVerdict};
 
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
@@ -282,6 +283,25 @@ pub struct DeviceDetail {
     /// resetare de laborator.
     #[serde(default)]
     pub file_scans: Vec<FileScanInfo>,
+    /// Versiunile baseline-ului (cele mai recente intai), cu caile aprobate.
+    #[serde(default)]
+    pub baseline_history: Vec<BaselineVersionInfo>,
+}
+
+/// O versiune aprobata a baseline-ului.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineVersionInfo {
+    /// Versiunea.
+    pub version: i32,
+    /// Radacina aprobata.
+    pub root: Hex32,
+    /// Aprobarea.
+    pub approved_at: DateTime<Utc>,
+    /// Administratorul sau politica.
+    pub approved_by: String,
+    /// Caile fisierelor aprobate.
+    pub paths: Vec<String>,
 }
 
 /// O analiza de fisier raportata de agent (`EventKind::FileScan`).
@@ -477,6 +497,150 @@ pub enum AgentRequest {
     /// Numai pentru laborator: ramane neconectat, rescaneaza directorul si
     /// goleste coada locala (evenimentele de dinaintea resetarii nu mai pleaca).
     LabReset,
+    /// Ultimele scanari care au schimbat directorul, cu tot rationamentul.
+    ScanTraces,
+    /// Un stick simulat a fost "conectat": descriptorul `<media_dir>/<stick>.json`
+    /// si continutul `<media_dir>/<stick>/`, citite fara executie.
+    UsbAttach {
+        /// Identificatorul stick-ului (`[a-z0-9_]`, cel mult 32).
+        stick: String,
+    },
+    /// Stick-ul simulat a fost scos.
+    UsbDetach {
+        /// Identificatorul stick-ului.
+        stick: String,
+    },
+    /// Inventarul hardware curent si arborele lui Merkle.
+    Hardware,
+}
+
+/// Un manifest si radacina lui Merkle.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestView {
+    /// Radacina calculata de agent.
+    pub root: Hex32,
+    /// Intrarile (cale, dimensiune, hash).
+    pub entries: Vec<ManifestEntry>,
+}
+
+/// Analiza unui fisier, asa cum a facut-o agentul (acelasi continut ca
+/// evenimentul `FileScan` trimis nodului).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceAnalysis {
+    /// Evenimentul `FileScan` pus in coada.
+    pub event_id: Uuid,
+    /// Calea.
+    pub path: String,
+    /// Adaugat sau modificat.
+    pub change: ChangeKind,
+    /// Dimensiunea.
+    pub size: u64,
+    /// `SHA256(continut)`.
+    pub sha256: Hex32,
+    /// Verdictul.
+    pub verdict: FileVerdict,
+    /// Verificarile, in ordinea etapelor.
+    pub checks: Vec<ScanCheck>,
+    /// Mutat in seiful de carantina.
+    pub contained: bool,
+    /// Durata analizei (citire, OWASP, hash, YARA, izolare), in microsecunde.
+    pub duration_us: u64,
+}
+
+/// Un dispozitiv din inventarul hardware al agentului.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareDevice {
+    /// Identificatorul stick-ului simulat.
+    pub id: String,
+    /// Eticheta afisata.
+    pub label: String,
+    /// Vendor ID.
+    pub vendor_id: String,
+    /// Product ID.
+    pub product_id: String,
+    /// Seria.
+    pub serial: Option<String>,
+    /// Producatorul declarat.
+    pub manufacturer: String,
+    /// Produsul declarat.
+    pub product: String,
+    /// Interfetele declarate.
+    pub interfaces: Vec<String>,
+    /// Calea frunzei in inventar.
+    pub leaf_path: String,
+    /// Radacina Merkle a continutului.
+    pub content_root: Hex32,
+    /// Fisierele.
+    pub files: u32,
+    /// Verdictul analizei.
+    pub verdict: FileVerdict,
+    /// Conectarea.
+    pub attached_at: DateTime<Utc>,
+}
+
+/// Partea specifica USB a unei urme: dispozitivul, continutul si verificarile lui.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaTrace {
+    /// Dispozitivul.
+    pub device: HardwareDevice,
+    /// Continutul (manifestul si radacina lui).
+    pub content: ManifestView,
+    /// Verificarile dispozitivului (identitate, interfete, structura).
+    pub device_checks: Vec<ScanCheck>,
+    /// Ultima data cand acelasi dispozitiv (vid, pid, serie) a fost vazut si radacina continutului atunci.
+    pub seen_before: Option<(DateTime<Utc>, Hex32)>,
+    /// Evenimentul `UsbScan`.
+    pub event_id: Uuid,
+}
+
+/// Ce a produs o urma de scanare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceCause {
+    /// O schimbare vazuta in directorul monitorizat.
+    #[default]
+    Change,
+    /// O restaurare aplicata de agent (continutul aprobat, verificat dupa hash).
+    Restore,
+    /// Un dispozitiv USB conectat (inventarul hardware si continutul lui).
+    UsbAttached,
+    /// Un dispozitiv USB deconectat.
+    UsbDetached,
+}
+
+/// O scanare care a schimbat directorul monitorizat: datele pe care consola
+/// le reda pas cu pas (manifeste si verificari, niciodata continutul fisierelor).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanTrace {
+    /// Identificator.
+    pub id: Uuid,
+    /// Inceputul scanarii.
+    pub at: DateTime<Utc>,
+    /// Manifestul scanarii anterioare (`None` la inventarul initial).
+    pub previous: Option<ManifestView>,
+    /// Manifestul observat acum, inainte de izolare.
+    pub observed: ManifestView,
+    /// Manifestul dupa izolare, daca agentul a mutat fisiere in seif.
+    pub after_containment: Option<ManifestView>,
+    /// Diferenta fata de scanarea anterioara.
+    pub changes: Vec<FileChange>,
+    /// Analizele fisierelor adaugate sau modificate.
+    pub analyses: Vec<TraceAnalysis>,
+    /// Evenimentul `FileIntegrity`, daca radacina finala difera de cea anterioara.
+    pub integrity_event: Option<Uuid>,
+    /// Durata calculului manifestului si a radacinii, in microsecunde.
+    pub manifest_us: u64,
+    /// Ce a produs urma.
+    #[serde(default)]
+    pub cause: TraceCause,
+    /// Pentru USB: dispozitivul si continutul lui (manifestele urmei sunt inventarul hardware).
+    #[serde(default)]
+    pub media: Option<MediaTrace>,
 }
 
 /// Raspunsuri ale agentului.
@@ -538,6 +702,27 @@ pub enum AgentResponse {
         root: Option<Hex32>,
         /// Intrarile ultimei scanari reusite.
         entries: Vec<ManifestEntry>,
+    },
+    /// Inventarul hardware.
+    Hardware {
+        /// Radacina Merkle a inventarului.
+        root: Hex32,
+        /// Frunzele inventarului (cale `usb/<vid>-<pid>/<serie>`, hash-ul descriptorului si al continutului).
+        entries: Vec<ManifestEntry>,
+        /// Dispozitivele conectate.
+        devices: Vec<HardwareDevice>,
+    },
+    /// Rezultatul analizei unui stick conectat sau scos.
+    UsbScan {
+        /// Verdictul.
+        verdict: FileVerdict,
+        /// Evenimentul pus in coada.
+        event_id: Uuid,
+    },
+    /// Ultimele scanari care au schimbat directorul (cele mai recente intai).
+    ScanTraces {
+        /// Urmele.
+        traces: Vec<ScanTrace>,
     },
     /// Raspunsul la `LabReset`.
     LabReset {

@@ -27,6 +27,7 @@ import {
 } from "@/domain/connection";
 import { momentForExchange, momentForItem, type Moment } from "@/domain/guide";
 import { infer } from "@/domain/infer";
+import { approvedPaths, isReplayable, scriptFor, tickOf, TICK_MS, totalTicks } from "@/domain/analysis";
 import { requestTarget, type ActionRequest, type ActionResult } from "@/domain/scenarios";
 import {
   RESOURCE_ID,
@@ -37,6 +38,7 @@ import {
   type FeedItem,
   type InspectorTab,
   type Pulse,
+  type SecurityState,
   type Selection,
   type SystemSnapshot,
 } from "@/domain/types";
@@ -61,6 +63,30 @@ export interface Flow {
   replay?: boolean;
 }
 
+/** Redarea pas cu pas a unei scanari a agentului (urma din `DeviceDetail.traces`). */
+export interface AnalysisReplay {
+  traceId: string;
+  tick: number;
+  total: number;
+  /** Tick-ul pasului "Node decision": aici harta arata starea reala. */
+  release: number;
+  paused: boolean;
+  /** O schimbare tocmai observata (nu o redare ceruta din istoric). */
+  auto: boolean;
+}
+
+/** Starea afisata retinuta pana la decizia din redare. Numai prezentare: laboratorul nu asteapta. */
+export interface Hold {
+  state: SecurityState;
+  until: number;
+}
+
+/** O injectare ceruta din consola retine starea pana soseste urma agentului. */
+const PENDING_HOLD_MS = 12_000;
+/** Cand se cere din nou detaliul dupa o injectare (urma apare dupa debounce + scanare). */
+const TRACE_POLLS_MS = [700, 1_600, 3_000, 5_000];
+const INJECTIONS = new Set(["inject_file", "tamper", "add_file", "usb_insert", "usb_eject"]);
+
 /** Dupa atat timp fara pasul urmator, redarea se incheie (etapele lipsa raman marcate). */
 const FLOW_GIVE_UP_MS = 15_000;
 /** O cerere `connect` fara admitere observata ramane afisata cel mult atat. */
@@ -68,7 +94,13 @@ export const CONNECT_REQUEST_MS = 20_000;
 
 interface ConsoleState {
   adapter: SystemAdapter;
+  /** Ce se afiseaza: ultimul snapshot, cu starile retinute de redari. */
   snapshot: SystemSnapshot | null;
+  /** Ultimul snapshot primit, exact cum l-a trimis laboratorul. */
+  rawSnapshot: SystemSnapshot | null;
+  /** Redarile analizelor, per dispozitiv. */
+  analyses: Record<string, AnalysisReplay>;
+  holds: Record<string, Hold>;
   connection: ConnectionStatus;
   feed: FeedItem[];
   exchanges: ExchangeState;
@@ -108,6 +140,12 @@ interface ConsoleState {
   /** Un pas pentru fiecare conectare in curs de redare. */
   advanceFlows(): void;
   act(request: ActionRequest): Promise<ActionResult>;
+  /** Porneste redarea unei urme; `auto` = schimbare tocmai observata (harta asteapta decizia). */
+  startAnalysis(deviceId: string, traceId: string, auto?: boolean): void;
+  toggleAnalysis(deviceId: string): void;
+  skipAnalysis(deviceId: string): void;
+  /** Un tick pentru fiecare redare care ruleaza. */
+  advanceAnalyses(): void;
   refreshDetail(deviceId: string): Promise<void>;
   pulse(p: Omit<Pulse, "id">): void;
 }
@@ -190,27 +228,84 @@ export const useConsole = create<ConsoleState>((set, get) => {
     detailTimers[deviceId] = setTimeout(() => void get().refreshDetail(deviceId), 250);
   };
 
+  // --- Redarea analizelor si starea retinuta pe harta ---
+  const consoleStart = Date.now();
+  const seenTraces: Record<string, Set<string>> = {};
+  /** Istoricul starilor reale, ca sa stim ce era afisat cand a inceput o schimbare. */
+  const stateLog: Record<string, { at: number; state: SecurityState }[]> = {};
+  const logStates = (raw: SystemSnapshot) => {
+    for (const d of raw.devices) {
+      const log = (stateLog[d.id] ??= []);
+      if (log[log.length - 1]?.state !== d.state) log.push({ at: Date.now(), state: d.state });
+      if (log.length > 20) log.shift();
+    }
+  };
+  const stateAt = (deviceId: string, at: number): SecurityState | undefined => {
+    const log = stateLog[deviceId] ?? [];
+    return [...log].reverse().find((e) => e.at <= at)?.state ?? log[0]?.state;
+  };
+  const present = (raw: SystemSnapshot, holds: Record<string, Hold>): SystemSnapshot => {
+    const now = Date.now();
+    if (!Object.values(holds).some((h) => h.until > now)) return raw;
+    return {
+      ...raw,
+      devices: raw.devices.map((d) => {
+        const h = holds[d.id];
+        return h && h.until > now && h.state !== d.state ? { ...d, state: h.state } : d;
+      }),
+    };
+  };
+  /** Afiseaza un snapshot nou; diferentele fata de cel afisat devin intrari si animatii. */
+  const show = (snapshot: SystemSnapshot) => {
+    const prev = get().snapshot;
+    set({ snapshot });
+    if (!prev) return;
+    const { items, pulses } = infer(prev, snapshot);
+    const made = items.map((i) => ({
+      ...i,
+      key: `i${nextId++}`,
+      at: snapshot.at,
+      provenance: "inferred" as const,
+      source: "console",
+    }));
+    addItems(made);
+    for (const p of pulses) get().pulse(p);
+    enqueue(made.map(momentForItem).filter((m): m is Moment => !!m));
+  };
+  const setHolds = (holds: Record<string, Hold>) => {
+    const now = Date.now();
+    const kept = Object.fromEntries(Object.entries(holds).filter(([, h]) => h.until > now));
+    set({ holds: kept });
+    const raw = get().rawSnapshot;
+    if (raw) show(present(raw, kept));
+  };
+  const releaseHold = (deviceId: string) => {
+    const { [deviceId]: _gone, ...rest } = get().holds;
+    if (_gone) setHolds(rest);
+  };
+  /** Urmele noi ale unui dispozitiv; o schimbare observata acum porneste redarea. */
+  const noticeTraces = (deviceId: string, detail: DeviceDetail) => {
+    const seen = seenTraces[deviceId];
+    if (!seen) {
+      // Prima citire: istoric, nu se reda singur.
+      seenTraces[deviceId] = new Set(detail.traces.map((t) => t.id));
+      return;
+    }
+    const fresh = detail.traces.filter((t) => !seen.has(t.id) && t.at >= consoleStart && isReplayable(t));
+    for (const t of detail.traces) seen.add(t.id);
+    if (fresh.length) get().startAnalysis(deviceId, fresh[0].id, true);
+  };
+
   const sink = (adapter: SystemAdapter): AdapterSink => {
     // Ignora mesajele unui adaptor oprit intre timp.
     const live = () => get().adapter === adapter;
     return {
       connection: (connection) => live() && set({ connection }),
-      snapshot: (snapshot) => {
+      snapshot: (raw) => {
         if (!live()) return;
-        const prev = get().snapshot;
-        set({ snapshot });
-        if (!prev) return;
-        const { items, pulses } = infer(prev, snapshot);
-        const made = items.map((i) => ({
-          ...i,
-          key: `i${nextId++}`,
-          at: snapshot.at,
-          provenance: "inferred" as const,
-          source: "console",
-        }));
-        addItems(made);
-        for (const p of pulses) get().pulse(p);
-        enqueue(made.map(momentForItem).filter((m): m is Moment => !!m));
+        logStates(raw);
+        set({ rawSnapshot: raw });
+        show(present(raw, get().holds));
       },
       feed: (audit, telemetry, backlog) => {
         if (!live()) return;
@@ -282,6 +377,9 @@ export const useConsole = create<ConsoleState>((set, get) => {
   return {
     adapter: createAdapter(),
     snapshot: null,
+    rawSnapshot: null,
+    analyses: {},
+    holds: {},
     connection: { state: "connecting" },
     feed: [],
     exchanges: emptyExchanges(),
@@ -396,6 +494,9 @@ export const useConsole = create<ConsoleState>((set, get) => {
       const key = actionKey(request);
       set((s) => ({ busy: { ...s.busy, [key]: true }, focusPinnedUntil: Date.now() + FOCUS_PIN_MS }));
       const pre = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
+      // O injectare: harta pastreaza starea de acum pana cand redarea analizei ajunge la decizie.
+      const injecting = !!pre && INJECTIONS.has(request.action);
+      if (injecting && pre) setHolds({ ...get().holds, [pre.id]: { state: pre.state, until: Date.now() + PENDING_HOLD_MS } });
       // Cererea apare imediat pe harta; admiterea reala o inlocuieste cand este observata.
       const alreadyOnline = pre?.link?.mode === "connect" && pre.session.online;
       if (request.action === "connect" && pre && !alreadyOnline) set((s) => ({ connectRequests: { ...s.connectRequests, [pre.id]: Date.now() } }));
@@ -411,7 +512,8 @@ export const useConsole = create<ConsoleState>((set, get) => {
       if (request.action === "disconnect_all") set({ connectRequests: {} });
       // Dupa reset, probele de acces si raspunsurile vechi nu mai descriu laboratorul.
       if (request.action === "reset_all" && result.ok) {
-        set({ connectRequests: {}, access: {}, results: [] });
+        set({ connectRequests: {}, access: {}, results: [], analyses: {} });
+        setHolds({});
         for (const d of get().snapshot?.devices ?? []) scheduleDetail(d.id);
       }
       // Proba de acces: codul HTTP vazut de consola completeaza decizia inregistrata de resursa.
@@ -440,7 +542,54 @@ export const useConsole = create<ConsoleState>((set, get) => {
       ]);
       set((s) => ({ busy: { ...s.busy, [key]: false }, results: [result, ...s.results].slice(0, 8) }));
       if (device) scheduleDetail(device.id);
+      if (injecting && device) {
+        if (!result.ok) releaseHold(device.id);
+        else for (const ms of TRACE_POLLS_MS) setTimeout(() => void get().refreshDetail(device.id), ms);
+        // Daca urma nu soseste, harta revine singura la starea reala.
+        setTimeout(() => setHolds(get().holds), PENDING_HOLD_MS + 100);
+      }
       return result;
+    },
+
+    startAnalysis(deviceId, traceId, auto = false) {
+      const detail = get().details[deviceId];
+      const trace = detail?.traces.find((t) => t.id === traceId);
+      if (!trace) return;
+      const script = scriptFor(trace, approvedPaths(detail, trace));
+      const total = totalTicks(script);
+      set((s) => ({ analyses: { ...s.analyses, [deviceId]: { traceId, tick: 0, total, release: tickOf(script, "decision"), paused: false, auto } } }));
+      if (!auto) return;
+      const state = get().holds[deviceId]?.state ?? stateAt(deviceId, trace.at);
+      if (state) setHolds({ ...get().holds, [deviceId]: { state, until: Date.now() + (total * TICK_MS) / Math.min(1, get().speed) + 10_000 } });
+    },
+
+    toggleAnalysis(deviceId) {
+      set((s) => {
+        const a = s.analyses[deviceId];
+        return a ? { analyses: { ...s.analyses, [deviceId]: { ...a, paused: !a.paused } } } : {};
+      });
+    },
+
+    skipAnalysis(deviceId) {
+      set((s) => {
+        const a = s.analyses[deviceId];
+        return a ? { analyses: { ...s.analyses, [deviceId]: { ...a, tick: a.total, paused: false } } } : {};
+      });
+      releaseHold(deviceId);
+    },
+
+    advanceAnalyses() {
+      const analyses = { ...get().analyses };
+      const release: string[] = [];
+      for (const [id, a] of Object.entries(analyses)) {
+        if (a.paused || a.tick >= a.total) continue;
+        analyses[id] = { ...a, tick: a.tick + 1 };
+        if (a.tick + 1 >= a.release) release.push(id);
+      }
+      set({ analyses });
+      const holds = get().holds;
+      if (release.some((id) => holds[id]) || Object.values(holds).some((h) => h.until <= Date.now()))
+        setHolds(Object.fromEntries(Object.entries(holds).filter(([id]) => !release.includes(id))));
     },
 
     async refreshDetail(deviceId) {
@@ -448,11 +597,13 @@ export const useConsole = create<ConsoleState>((set, get) => {
       if (!device) return;
       const r = await get().adapter.detail(device.name, deviceId);
       if ("error" in r) set((s) => ({ detailErrors: { ...s.detailErrors, [deviceId]: r.error } }));
-      else
+      else {
         set((s) => {
           const { [deviceId]: _gone, ...detailErrors } = s.detailErrors;
           return { details: { ...s.details, [deviceId]: r }, detailErrors };
         });
+        noticeTraces(deviceId, r);
+      }
     },
 
     pulse(p) {

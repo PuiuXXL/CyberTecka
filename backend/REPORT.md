@@ -18,6 +18,10 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
 | 7 Comenzi, teste, livrare | DONE | harness 24/24 PASS (Docker) |
 | Extensie: reset de laborator | DONE | `lab-proc.sh reset` / `securityctl lab reset`; pas nou în harness |
 | Extensie: analiza fișierelor (politica v2) | DONE | OWASP + hash local + YARA-X în agent, verdict `FileScan`, izolare în seif; pas nou în harness |
+| Extensie: redarea raționamentului | DONE | urme de scanare în agent (`scan_traces`), redate pas cu pas în consolă |
+| Extensie: baseline actualizat de politică (v3) | DONE | snapshot verificat de nod, versiune nouă aprobată automat numai pentru fișiere noi `clean`; pas nou în harness |
+| Extensie: Repair problem | DONE | `securityctl lab repair`: eject, restore, sesiune nouă, remediere, reintegrare, acces; pas nou în harness |
+| Extensie: USB simulat | DONE | inventar hardware Merkle, verificări de dispozitiv și conținut, `UsbScan`; pas nou în harness; stick fizic: doar identificatori |
 
 ## Extensii după MVP (2026-12-05)
 
@@ -28,6 +32,16 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
   - `clean` → nimic.
 
   Un fișier din baseline modificat sau șters, ori o listă de modificări trunchiată, rămâne `unapproved_change`. Probele sunt inerte (EICAR asamblat la rulare, domenii `.invalid`, un antet ELF care nu e program). Regulile YARA sunt ale laboratorului; nu e o detecție antivirus și ClamAV nu e folosit.
+
+- **Redarea raționamentului.** Pentru fiecare scanare care schimbă directorul, agentul păstrează local o urmă cu manifestele (anterior, observat, după izolare), rădăcinile, diferența, verificările și duratele. Păstrează ultimele 10 și le dă consolei pe socket-ul local. Consola le redă pas cu pas, doar la nivel de prezentare: agentul nu întârzie nimic.
+- **Politica v3** (migrația `0005`). Un fișier nou `clean` pe un dispozitiv `trusted` declanșează un snapshot. Nodul îl aprobă automat ca versiune nouă numai dacă diferă de baseline doar prin fișiere noi analizate `clean` (aceeași cale și același SHA-256). Fișierele aprobate modificate sau șterse nu se aprobă niciodată automat. Resetul de laborator șterge versiunile aprobate de politică.
+- **`securityctl lab repair`** rulează în ordine: scoate stick-urile semnalate, restaurează (când directorul diferă de baseline; rădăcina se citește de la agent), deschide o sesiune nouă, remediază, reintegrează (cu reîncercări până la heartbeat) și face proba de acces. Se oprește la primul refuz al nodului.
+- **USB simulat.** Stick-urile au un descriptor plus conținut, în `media_dir`. Agentul ține un inventar hardware ca arbore Merkle și verifică pentru fiecare stick: allowlist-ul, interfețele (BadUSB, T1200), `autorun` (T1091), lansatoarele (T1204.002), executabilele ascunse (T1564.001) și memoria ultimei vederi. Fiecare fișier trece prin OWASP (cu extensiile pentru mediu amovibil), hash și YARA. Nodul decide:
+  - `malicious` → `usb_malicious`, carantină;
+  - `suspicious` → `usb_suspicious`.
+
+  Un stick fizic rămâne raportat doar prin identificatori. Conținutul lui nu se citește.
+- **`scripts/lib.sh`:** am corectat o problemă care exista dinainte. Imediat după pornire, `wait_log` putea declara procesul oprit înainte ca `exec` să înlocuiască subshell-ul.
 
 ## Etapa 0 — inventar
 
@@ -130,6 +144,7 @@ Simbolurile folosite de servicii:
 | `./scripts/test-mvp.sh` (Podman, înainte de ultimele adăugări) | 0 | 22/22 pași PASS |
 | `AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh` (Docker, versiunea curentă) | 0 | **24/24 pași PASS**, plus 2 note manuale (USB fizic, ClamAV) |
 | `./scripts/demo-up.sh` + toate comenzile `demo` pe laboratorul obișnuit (`.demo/`) | 0 | rulate manual, toate PASS |
+| `./scripts/test-mvp.sh` (Docker, după extensii: reset, analiza fișierelor, repair, politica v3, USB) | 0 | **31/31 pași PASS** |
 
 Logurile: `.demo-test/report.md` (raportul harness-ului), `.demo-test/steps/*.log`, `.demo-test/.demo/logs/*.log`, `.demo/logs/*.log`. Toate sunt ignorate de Git.
 

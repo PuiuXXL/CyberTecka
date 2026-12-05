@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "blocked": ["login-demo.invalid"],
+  "allowed": ["example.com"]
+}

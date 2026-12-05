@@ -10,7 +10,7 @@ use ahpq::handshake::{ConnectionContext, KeyingMaterialExporter};
 use ahpq::params::{EXPORTER_BINDING_LABEL, EXPORTER_CONTROL_LABEL};
 use ahpq_transport::TransportError;
 use ahpq_transport::pki::{ALICE_NAME, BOB_NAME, Credentials, LabCa, Validity};
-use ahpq_transport::tls::{self, RustlsExporter, TlsSettings};
+use ahpq_transport::tls::{self, AuthorizedPeer, RustlsExporter, TlsSettings};
 use rustls::HandshakeKind;
 use tokio::net::TcpListener;
 
@@ -31,7 +31,7 @@ fn settings(own: &Credentials, roots: &LabCa, peer: &Credentials, peer_name: &st
     TlsSettings {
         credentials: own.clone_credentials(),
         roots: vec![roots.cert_der()],
-        authorized_peer: peer.identity().unwrap(),
+        authorized_peer: AuthorizedPeer::Pinned(peer.identity().unwrap()),
         peer_name: peer_name.into(),
     }
 }
@@ -70,10 +70,20 @@ async fn mutual_tls_succeeds_with_pinned_identities_and_full_handshake() {
         assert_eq!(cc.handshake_kind(), Some(HandshakeKind::Full));
         assert_eq!(sc.handshake_kind(), Some(HandshakeKind::Full));
         assert_eq!(cc.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
-        let (_, info_a) =
-            tls::session_context(&**cc, Role::Alice, l.alice.leaf().unwrap(), &l.bob.identity().unwrap()).unwrap();
-        let (_, info_b) =
-            tls::session_context(&**sc, Role::Bob, l.bob.leaf().unwrap(), &l.alice.identity().unwrap()).unwrap();
+        let (_, info_a) = tls::session_context(
+            &**cc,
+            Role::Alice,
+            l.alice.leaf().unwrap(),
+            &AuthorizedPeer::Pinned(l.bob.identity().unwrap()),
+        )
+        .unwrap();
+        let (_, info_b) = tls::session_context(
+            &**sc,
+            Role::Bob,
+            l.bob.leaf().unwrap(),
+            &AuthorizedPeer::Pinned(l.alice.identity().unwrap()),
+        )
+        .unwrap();
         assert_eq!(info_a.id_a, info_b.id_a);
         assert_eq!(info_a.id_b, info_b.id_b);
         assert_eq!(info_a.id_a, identity_from_cert_der(l.alice.leaf().unwrap()));

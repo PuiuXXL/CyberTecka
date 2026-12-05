@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Harness automat al MVP-ului: baza de date izolata, procese reale, fault
+# injection si raport (`.demo-test/report.md`). Exit code nenul daca vreun
+# pas esueaza. Nu atinge laboratorul demo obisnuit (alt director, alte
+# porturi, alt container PostgreSQL).
+set -uo pipefail
+
+BACKEND="$(cd "$(dirname "$0")/.." && pwd)"
+T="$BACKEND/.demo-test"
+export AHPQ_LAB_ROOT="$T"
+export AHPQ_DB_CONTAINER="ahpq-mvp-test-postgres"
+export AHPQ_DB_VOLUME="ahpq-mvp-test-pgdata"
+export AHPQ_DB_PORT="${AHPQ_TEST_DB_PORT:-55433}"
+# shellcheck source=lib.sh
+source "$BACKEND/scripts/lib.sh"
+set +e
+
+# --- Mediu izolat, curat ------------------------------------------------------
+for a in "${AGENTS[@]}"; do stop_proc "agent-$a" >/dev/null 2>&1; done
+stop_proc demo-resource >/dev/null 2>&1
+for n in "${NODES[@]}"; do stop_proc "$n" >/dev/null 2>&1; done
+RT="$(container_runtime)"
+if [ -n "$RT" ] && [ -z "${AHPQ_EXTERNAL_DATABASE_URL:-}" ]; then
+    "$RT" rm -f "$AHPQ_DB_CONTAINER" >/dev/null 2>&1
+    "$RT" volume rm -f "$AHPQ_DB_VOLUME" >/dev/null 2>&1
+fi
+case "$T" in "$BACKEND"/.demo-test) rm -rf "$T" ;; *) die "unexpected test directory $T" ;; esac
+mkdir -p "$T/config" "$T/steps" "$LOG_DIR"
+cp -r "$BACKEND/config/demo" "$T/config/demo"
+sed -i -e 's/127\.0\.0\.1:7401/127.0.0.1:7501/g' -e 's/127\.0\.0\.1:7402/127.0.0.1:7502/g' -e 's/127\.0\.0\.1:7443/127.0.0.1:7543/g' \
+    "$T"/config/demo/*.json
+
+REPORT="$T/report.md"
+PASSED=0
+FAILED=0
+step_no=0
+{
+    echo "# MVP harness report"
+    echo
+    echo "Started: $(date -Is). Host: $(uname -srm). Rust: $(rustc --version)."
+    echo
+    echo "| # | category | step | result | exit | seconds | log |"
+    echo "|---:|---|---|---|---:|---:|---|"
+} >"$REPORT"
+
+record() {
+    local cat="$1" name="$2" rc="$3" secs="$4" logf="$5" res="PASS"
+    if [ "$rc" -ne 0 ]; then res="FAIL"; FAILED=$((FAILED + 1)); else PASSED=$((PASSED + 1)); fi
+    echo "| $step_no | $cat | $name | $res | $rc | $secs | ${logf#"$T"/} |" >>"$REPORT"
+    log "$res [$cat] $name (exit $rc, ${secs}s)"
+}
+
+# step <categorie> <nume> <comanda...>
+step() {
+    local cat="$1" name="$2"
+    shift 2
+    step_no=$((step_no + 1))
+    local logf="$T/steps/$(printf '%02d' "$step_no")-${name//[^A-Za-z0-9]/-}.log" start rc
+    start=$(date +%s)
+    log "RUN  [$cat] $name"
+    # Subshell: un `die` intr-un pas nu opreste harness-ul.
+    ("$@") >"$logf" 2>&1
+    rc=$?
+    record "$cat" "$name" "$rc" "$(($(date +%s) - start))" "$logf"
+    return "$rc"
+}
+
+note() { echo "| - | $1 | $2 | $3 | - | - | $4 |" >>"$REPORT"; log "$3 [$1] $2: $4"; }
+
+in_backend() { (cd "$BACKEND" && "$@"); }
+expect_fail() { if "$@"; then return 1; else return 0; fi; }
+
+# --- 1. Verificari statice si teste fara DB ----------------------------------
+step static "cargo fmt check" in_backend cargo fmt --all -- --check
+step static "cargo clippy -D warnings" in_backend cargo clippy --locked --workspace --all-targets -- -D warnings
+step unit+integration "cargo test (no DB)" in_backend cargo test --locked --workspace
+UNIT_LOG="$T/steps/$(printf '%02d' "$step_no")-cargo-test--no-DB-.log"
+UNIT_COUNTS="$(grep -E '^test result' "$UNIT_LOG" | awk '{p+=$4; f+=$6; i+=$8} END {printf "%d passed, %d failed, %d ignored", p, f, i}')"
+note unit+integration "test counts (no DB)" INFO "$UNIT_COUNTS"
+
+# --- 2. Baza de date izolata si testele DB ----------------------------------
+start_db >"$T/steps/db.log" 2>&1 || die "isolated PostgreSQL failed; see $T/steps/db.log"
+"$RT" exec "$AHPQ_DB_CONTAINER" psql -U postgres -d ahpq -qc "CREATE DATABASE ahpq_it" >/dev/null 2>&1
+IT_URL="${AHPQ_DATABASE_URL%/ahpq}/ahpq_it"
+step integration "DB tests: lease, dedup, commands, snapshots, policy, identity, oversize" \
+    env AHPQ_TEST_DATABASE_URL="$IT_URL" bash -c "cd '$BACKEND' && cargo test --locked -p security-node --test db_integration -- --ignored"
+
+# --- 3. Laborator cu procese reale --------------------------------------------
+step e2e "demo-up (2 nodes, 3 agents, resource)" "$BACKEND/scripts/demo-up.sh"
+step e2e "approve clean baselines" ctl demo approve-clean-baselines
+step e2e "rekey with traffic before/after (a1)" ctl demo rekey --agent a1
+step e2e "three concurrent agents online" ctl demo wait-ready --timeout 60
+
+# Persistenta: restart agent si nod, aceeasi identitate.
+restart_agent_keeps_identity() {
+    local before after
+    before="$(cat "$T/.demo/agents/a2/private/device_id")"
+    stop_proc agent-a2 && start_agent a2 && ctl demo wait-ready --timeout 90 || return 1
+    after="$(cat "$T/.demo/agents/a2/private/device_id")"
+    echo "device_id before=$before after=$after"
+    [ "$before" = "$after" ] && ctl admin status | grep -- "$before" >/dev/null
+}
+step e2e "agent restart keeps UUID and enrollment" restart_agent_keeps_identity
+restart_node_b() { stop_proc node-b && start_node node-b && ctl demo wait-ready --timeout 90; }
+step e2e "node restart keeps data" restart_node_b
+
+step e2e "integrity: tamper -> quarantine -> restore -> new session -> reintegrate" ctl demo integrity --agent a1
+step e2e "USB simulated unknown -> incident, access denied" ctl demo usb --agent a2 --fixture unknown
+step e2e "USB simulated allowed -> no incident" ctl demo usb --agent a1 --fixture allowed
+step e2e "URL blocked -> suspicious" ctl demo url-check --agent a3 --url https://login-demo.invalid/
+url_verdicts() {
+    ctl demo url-check --agent a1 --url https://example.com/ | grep -- "verdict Allowed" >/dev/null &&
+        ctl demo url-check --agent a1 --url https://login-demo.invalid.evil.example/ | grep -- "verdict Unknown" >/dev/null &&
+        ctl demo url-check --agent a1 --url "not a url" | grep -- "verdict Malformed" >/dev/null &&
+        ctl demo url-check --agent a1 --url "https://user:pw@sub.login-demo.invalid/?t=1" | grep -- "verdict Blocked" >/dev/null
+}
+step e2e "URL allow/unknown/malformed/subdomain verdicts" url_verdicts
+step e2e "access denied for suspicious a2/a3" bash -c "cd '$T' && ! '$BIN/securityctl' access --agent a2 && ! '$BIN/securityctl' access --agent a3"
+step e2e "failover node-a -> node-b (state, identity, queues)" ctl demo failover --stop-node node-a
+step e2e "old owner returns: node-a restarted, no takeover" bash -c "source '$BACKEND/scripts/lib.sh' && start_node node-a && sleep 6 && cd '$T' && '$BIN/securityctl' admin status | grep -c '\"owner_node\": \"node-b\"' | grep -qx 3"
+
+# Fara DB: refuz de acces si de administrare; agentii continua local.
+db_down() {
+    "$RT" stop -t 5 "$AHPQ_DB_CONTAINER" >/dev/null || return 1
+    sleep 3
+    local ok=0
+    expect_fail ctl access --agent a1 || ok=1
+    expect_fail ctl admin status || ok=1
+    ctl demo url-check --agent a1 --url https://example.com/during-outage | grep -- "verdict Allowed" >/dev/null || ok=1
+    "$RT" start "$AHPQ_DB_CONTAINER" >/dev/null || ok=1
+    ctl demo wait-ready --timeout 120 || ok=1
+    return "$ok"
+}
+step fault-injection "DB unavailable: access/admin refused, agents keep queueing, recovery" db_down
+
+# Heartbeat expirat si revocare: resursa refuza din PostgreSQL, independent de agent.
+heartbeat_expired() {
+    stop_proc agent-a1 || return 1
+    sleep 22
+    local out
+    out="$(ctl access --agent a1 2>&1)"
+    echo "$out"
+    start_agent a1
+    echo "$out" | grep -- "no recent heartbeat" >/dev/null && ctl demo wait-ready --timeout 90
+}
+step fault-injection "heartbeat expired -> access refused" heartbeat_expired
+revoked() {
+    ctl admin revoke --device a3 || return 1
+    local out
+    out="$(ctl access --agent a3 2>&1)"
+    echo "$out"
+    echo "$out" | grep -- "device revoked" >/dev/null || return 1
+    # Sesiunea existenta se inchide si agentul nu mai obtine un lease.
+    sleep 8
+    ctl demo status | grep -E '^a3 ' | tee /dev/stderr | grep -- ' offline ' >/dev/null
+}
+step fault-injection "revocation -> access refused, session closed, no reconnect" revoked
+
+# USB real (udev/uevent): adaptorul ruleaza; testul cu hardware fizic este separat.
+if grep -q "USB uevent monitor listening" "$LOG_DIR/agent-a1.log"; then
+    note manual "USB real udev adapter" INFO "kernel uevent socket opened by agents; physical device plug test NOT RUN (no hardware interaction in automated harness)"
+else
+    note manual "USB real udev adapter" "NOT RUN" "netlink uevent socket unavailable in this environment"
+fi
+note manual "ClamAV scan (optional)" "NOT RUN" "optional; clamscan not installed"
+
+step e2e "demo-down" "$BACKEND/scripts/demo-down.sh"
+
+{
+    echo
+    echo "Finished: $(date -Is). Steps passed: $PASSED, failed: $FAILED."
+    echo "Unit/integration (no DB): $UNIT_COUNTS."
+    echo "Process logs: .demo-test/.demo/logs/. Step logs: .demo-test/steps/."
+} >>"$REPORT"
+log "report: $REPORT"
+[ "$FAILED" -eq 0 ]

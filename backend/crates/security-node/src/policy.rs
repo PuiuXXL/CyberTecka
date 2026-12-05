@@ -1,0 +1,231 @@
+//! Politica MVP v1: reguli deterministe, fara scoring (etapa 5).
+//!
+//! | Eveniment/conditie                          | Decizie                                  |
+//! |---------------------------------------------|------------------------------------------|
+//! | Baseline aprobat si validat                 | `trusted`, daca nu exista incident deschis|
+//! | Modificare neaprobata in directorul protejat| incident + `quarantined`                 |
+//! | USB necunoscut sau URL din blocklist        | incident + `suspicious`                  |
+//! | Restore verificat                           | ramane blocat pana la reintegrare        |
+//!
+//! Evenimentele informative nu pot reduce starea. Escaladarea nu coboara
+//! niciodata severitatea; `recovering` ramane `recovering` pana la reintegrare.
+
+use security_common::msg::{EventKind, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
+
+/// Versiunea politicii aplicate.
+pub const POLICY_VERSION: i32 = 1;
+
+/// Ce stie politica despre dispozitiv.
+#[derive(Clone, Debug)]
+pub struct DeviceView {
+    /// Starea curenta.
+    pub state: SecurityState,
+    /// Radacina ultimului baseline aprobat.
+    pub baseline_root: Option<Hex32>,
+    /// Tipurile incidentelor deschise.
+    pub open_incident_kinds: Vec<String>,
+}
+
+/// Decizia pentru un eveniment nou (deja deduplicat).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Numai inregistrare.
+    Record,
+    /// Incident nou si escaladare.
+    Incident {
+        /// Tipul incidentului.
+        kind: &'static str,
+        /// Starea noua (dupa escaladare).
+        new_state: SecurityState,
+    },
+}
+
+fn rank(s: SecurityState) -> u8 {
+    match s {
+        SecurityState::Trusted => 0,
+        SecurityState::Pending => 1,
+        SecurityState::Suspicious => 2,
+        SecurityState::Quarantined | SecurityState::Recovering => 3,
+    }
+}
+
+/// Escaladare: numai catre o severitate mai mare.
+#[must_use]
+pub fn escalate(current: SecurityState, target: SecurityState) -> SecurityState {
+    if rank(target) > rank(current) { target } else { current }
+}
+
+/// Decizia pentru un eveniment.
+#[must_use]
+pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
+    let (kind, target) = match event {
+        EventKind::FileIntegrity { root, .. } => match view.baseline_root {
+            Some(b) if *root != b && view.state != SecurityState::Recovering => {
+                ("unapproved_change", SecurityState::Quarantined)
+            }
+            _ => return Decision::Record,
+        },
+        EventKind::ScanFailed { violation: true, .. } => match view.baseline_root {
+            Some(_) if view.state != SecurityState::Recovering => ("unsafe_entry", SecurityState::Quarantined),
+            _ => return Decision::Record,
+        },
+        EventKind::Usb {
+            action: UsbAction::Attached,
+            verdict: UsbVerdict::Unknown,
+            ..
+        } => ("usb_unknown", SecurityState::Suspicious),
+        EventKind::Url {
+            verdict: UrlVerdict::Blocked,
+            ..
+        } => ("url_blocked", SecurityState::Suspicious),
+        _ => return Decision::Record,
+    };
+    let new_state = escalate(view.state, target);
+    // Fara incidente duplicate: acelasi tip deschis si starea deja la nivel.
+    if view.open_incident_kinds.iter().any(|k| k == kind) && new_state == view.state {
+        return Decision::Record;
+    }
+    Decision::Incident { kind, new_state }
+}
+
+/// `pending -> trusted` dupa aprobare: radacina observata egala cu baseline-ul
+/// aprobat si niciun incident deschis.
+#[must_use]
+pub fn trusted_after_approval(
+    state: SecurityState,
+    observed: Option<Hex32>,
+    baseline: Hex32,
+    open_incidents: i64,
+) -> bool {
+    state == SecurityState::Pending && observed == Some(baseline) && open_incidents == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use security_common::msg::UsbDevice;
+
+    fn view(state: SecurityState) -> DeviceView {
+        DeviceView {
+            state,
+            baseline_root: Some(Hex32([1; 32])),
+            open_incident_kinds: vec![],
+        }
+    }
+
+    fn fim(root: u8) -> EventKind {
+        EventKind::FileIntegrity {
+            root: Hex32([root; 32]),
+            changes: vec![],
+            truncated: false,
+        }
+    }
+
+    fn usb(verdict: UsbVerdict) -> EventKind {
+        EventKind::Usb {
+            action: UsbAction::Attached,
+            device: UsbDevice {
+                vendor_id: "dead".into(),
+                product_id: "beef".into(),
+                device_type: "usb_device".into(),
+                serial: None,
+                devpath: "/devices/x".into(),
+            },
+            verdict,
+            simulated: true,
+        }
+    }
+
+    #[test]
+    fn rules_table() {
+        use SecurityState::*;
+        assert_eq!(
+            decide(&view(Trusted), &fim(2)),
+            Decision::Incident {
+                kind: "unapproved_change",
+                new_state: Quarantined
+            }
+        );
+        assert_eq!(decide(&view(Trusted), &fim(1)), Decision::Record);
+        assert_eq!(
+            decide(&view(Trusted), &usb(UsbVerdict::Unknown)),
+            Decision::Incident {
+                kind: "usb_unknown",
+                new_state: Suspicious
+            }
+        );
+        assert_eq!(decide(&view(Trusted), &usb(UsbVerdict::Allowed)), Decision::Record);
+        let url = EventKind::Url {
+            host: "x".into(),
+            sanitized_url: "https://x/".into(),
+            verdict: UrlVerdict::Blocked,
+            list_version: 1,
+        };
+        assert_eq!(
+            decide(&view(Trusted), &url),
+            Decision::Incident {
+                kind: "url_blocked",
+                new_state: Suspicious
+            }
+        );
+        let unsafe_entry = EventKind::ScanFailed {
+            reason: "symlink".into(),
+            violation: true,
+        };
+        assert_eq!(
+            decide(&view(Trusted), &unsafe_entry),
+            Decision::Incident {
+                kind: "unsafe_entry",
+                new_state: Quarantined
+            }
+        );
+        let unstable = EventKind::ScanFailed {
+            reason: "busy".into(),
+            violation: false,
+        };
+        assert_eq!(decide(&view(Trusted), &unstable), Decision::Record);
+        // Fara baseline aprobat nu exista "modificare neaprobata".
+        let mut pending = view(Pending);
+        pending.baseline_root = None;
+        assert_eq!(decide(&pending, &fim(2)), Decision::Record);
+    }
+
+    #[test]
+    fn informative_events_never_lower_and_no_duplicates() {
+        use SecurityState::*;
+        // USB necunoscut nu scoate un dispozitiv din carantina; incidentul se inregistreaza.
+        assert_eq!(
+            decide(&view(Quarantined), &usb(UsbVerdict::Unknown)),
+            Decision::Incident {
+                kind: "usb_unknown",
+                new_state: Quarantined
+            }
+        );
+        assert_eq!(decide(&view(Quarantined), &fim(1)), Decision::Record);
+        assert_eq!(decide(&view(Recovering), &fim(2)), Decision::Record);
+        let mut q = view(Quarantined);
+        q.open_incident_kinds = vec!["unapproved_change".into()];
+        assert_eq!(decide(&q, &fim(3)), Decision::Record);
+        assert_eq!(escalate(Recovering, Quarantined), Recovering);
+        assert_eq!(escalate(Suspicious, Quarantined), Quarantined);
+        assert!(trusted_after_approval(Pending, Some(Hex32([1; 32])), Hex32([1; 32]), 0));
+        assert!(!trusted_after_approval(
+            Pending,
+            Some(Hex32([2; 32])),
+            Hex32([1; 32]),
+            0
+        ));
+        assert!(!trusted_after_approval(
+            Quarantined,
+            Some(Hex32([1; 32])),
+            Hex32([1; 32]),
+            0
+        ));
+        assert!(!trusted_after_approval(
+            Pending,
+            Some(Hex32([1; 32])),
+            Hex32([1; 32]),
+            1
+        ));
+    }
+}

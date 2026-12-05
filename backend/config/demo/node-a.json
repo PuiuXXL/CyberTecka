@@ -1,0 +1,9 @@
+{
+  "name": "node-a",
+  "listen": "127.0.0.1:7401",
+  "admin_socket": ".demo/run/node-a/admin.sock",
+  "tls": { "cert": ".demo/pki/node-a.pem", "key": ".demo/pki/node-a.key", "ca": ".demo/pki/ca.pem" },
+  "database_url_env": "AHPQ_DATABASE_URL",
+  "max_connections": 64,
+  "accept_min_interval_ms": 20
+}

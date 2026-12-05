@@ -18,7 +18,7 @@ use std::time::Duration;
 use ahpq::Padding;
 use ahpq::protocol::{CloseReason, SessionConfig, SessionEvent};
 use ahpq_transport::pki::{self, ALICE_NAME, BOB_NAME, Credentials};
-use ahpq_transport::{NodeHandle, TlsSettings, TransportError};
+use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, TransportError};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -59,7 +59,7 @@ fn settings(certs: &Path, me: &str, peer: &str, peer_name: &str) -> Result<TlsSe
         credentials,
         roots: pki::load_roots(&certs.join("ca.pem"))?,
         // Autorizare explicita: pin pe certificatul leaf al peer-ului.
-        authorized_peer: ahpq::handshake::auth::identity_from_cert_der(peer_leaf),
+        authorized_peer: AuthorizedPeer::Pinned(ahpq::handshake::auth::identity_from_cert_der(peer_leaf)),
         peer_name: peer_name.to_string(),
     })
 }

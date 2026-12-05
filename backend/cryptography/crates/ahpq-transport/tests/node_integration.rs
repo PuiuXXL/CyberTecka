@@ -9,7 +9,7 @@ use ahpq::frame::{Frame, FrameClass};
 use ahpq::protocol::{CloseReason, SessionConfig, SessionEvent};
 use ahpq_transport::framing::{WriteQueue, read_frame};
 use ahpq_transport::pki::{ALICE_NAME, BOB_NAME, Credentials, LabCa};
-use ahpq_transport::{NodeHandle, TlsSettings, TransportError};
+use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, TransportError};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -18,7 +18,7 @@ fn settings(own: &Credentials, ca: &LabCa, peer: &Credentials, peer_name: &str) 
     TlsSettings {
         credentials: own.clone_credentials(),
         roots: vec![ca.cert_der()],
-        authorized_peer: peer.identity().unwrap(),
+        authorized_peer: AuthorizedPeer::Pinned(peer.identity().unwrap()),
         peer_name: peer_name.into(),
     }
 }

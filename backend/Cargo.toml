@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/demo-resource","crates/endpoint-agent","crates/security-common", "crates/security-node", "crates/securityctl","cryptography/crates/ahpq", "cryptography/crates/ahpq-transport"]
+exclude = ["cryptography/fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+ahpq = { path = "cryptography/crates/ahpq" }
+ahpq-transport = { path = "cryptography/crates/ahpq-transport" }
+
+# Primitive (RustCrypto). Nu implementam AES, GHASH, X25519 sau HKDF de la zero.
+sha3 = "0.12.0"
+shake = "0.1.0"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hkdf = "0.13.0"
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+subtle = "2.6.1"
+zeroize = "1.9.2"
+getrandom = "0.4.3"
+
+# Transport mTLS
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+
+# Servicii MVP (security-*)
+security-common = { path = "crates/security-common" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+base64 = "0.23.1"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "sqlite", "uuid", "chrono", "json", "migrate", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+notify = "9.0.0"
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+url = "2.5.9"
+x509-parser = "0.18.1"
+
+# Numai pentru teste
+hex = "0.4.3"
+
+[profile.test]
+opt-level = 2
+
+[profile.bench]
+debug = false

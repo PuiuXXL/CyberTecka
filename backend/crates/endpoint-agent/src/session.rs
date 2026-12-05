@@ -1,0 +1,350 @@
+//! Legatura agent (Alice) -> nod (Bob) prin `ahpq-transport` (etapele 1-3).
+//!
+//! - lista explicita de noduri, fiecare fixat prin pin (amprenta autorizata),
+//!   nume TLS asteptat si lantul CA; fara TOFU sau "skip verify";
+//! - fiecare (re)conectare creeaza mTLS si o sesiune AHPQ noi; secretele nu se
+//!   persista si nu se muta intre noduri;
+//! - toata telemetria, comenzile si datele de backup trec prin mesajele de
+//!   aplicatie AHPQ; nu exista canal plaintext de rezerva;
+//! - la caderea nodului curent se incearca celalalt nod, cu backoff si jitter
+//!   intre 1 si 10 s; un nod care raspunde `Busy` (lease inca valid la alt
+//!   nod) este reincercat dupa expirarea indicata.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ahpq::protocol::SessionConfig;
+use ahpq_transport::{AuthorizedPeer, NodeHandle, TlsSettings, connect_alice};
+use chrono::Utc;
+use security_common::config::{self, NodeEndpoint, Pins};
+use security_common::limits::{BACKOFF_MAX, BACKOFF_MIN, HEARTBEAT_INTERVAL, NODE_SILENCE_LIMIT, REQUEST_TIMEOUT};
+use security_common::link::{self, Incoming, Reassembler};
+use security_common::msg::{
+    Body, Command, CommandAction, CommandOutcome, CommandResult, Envelope, Heartbeat, Hello, LeaseStatus,
+};
+use uuid::Uuid;
+
+use crate::error::{AgentError, Result};
+use crate::{Agent, transfer};
+
+const INFLIGHT_WINDOW: u32 = 32;
+
+/// De ce s-a terminat o sesiune.
+#[derive(Debug)]
+enum End {
+    /// Comanda `Reconnect`: sesiune noua imediat, la acelasi nod.
+    Reconnect,
+    /// Lease detinut de alt nod: reincercare dupa expirare.
+    Busy(Duration),
+    /// Sesiune pierduta sau nod tacut: failover.
+    Lost(String),
+}
+
+/// Backoff cu jitter, limitat la [1 s, 10 s].
+fn jitter(base: Duration) -> Duration {
+    let b = ahpq::rng::random_array::<2>(&mut ahpq::rng::OsRandom).unwrap_or_default();
+    let extra = u64::from(u16::from_le_bytes(b)) % 1000;
+    (base + Duration::from_millis(extra)).clamp(BACKOFF_MIN, BACKOFF_MAX)
+}
+
+/// Bucla de conectare si failover (nu se termina).
+pub async fn run(agent: Arc<Agent>) {
+    let mut index = 0usize;
+    let mut failures = 0u32;
+    loop {
+        let endpoint = agent.cfg.nodes[index % agent.cfg.nodes.len()].clone();
+        let end = match connect_and_serve(&agent, &endpoint).await {
+            Ok(end) => end,
+            Err(e) => End::Lost(e.to_string()),
+        };
+        agent.update_link(|l| {
+            l.node = None;
+            l.generation = None;
+        });
+        let wait = match end {
+            End::Reconnect => {
+                failures = 0;
+                tracing::info!(node = %endpoint.name, "reconnecting for a new session");
+                continue;
+            }
+            End::Busy(after) => {
+                tracing::info!(node = %endpoint.name, retry_in = ?after, "lease held elsewhere; waiting");
+                jitter(after.min(BACKOFF_MAX - Duration::from_secs(1)))
+            }
+            End::Lost(reason) => {
+                failures = failures.saturating_add(1);
+                index += 1;
+                tracing::warn!(node = %endpoint.name, reason, "session lost; failing over");
+                jitter(BACKOFF_MIN * 2u32.saturating_pow(failures.min(3)) / 2)
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn settings(agent: &Agent, endpoint: &NodeEndpoint) -> Result<TlsSettings> {
+    let pins: Pins = config::load(&agent.cfg.pins_file)?;
+    let pin = pins
+        .nodes
+        .get(&endpoint.name)
+        .ok_or_else(|| AgentError::Protocol(format!("no authorized fingerprint for {}", endpoint.name)))?;
+    Ok(TlsSettings {
+        credentials: agent.identity.credentials.clone_credentials(),
+        roots: ahpq_transport::pki::load_roots(&agent.cfg.ca)?,
+        authorized_peer: AuthorizedPeer::Pinned(pin.0),
+        peer_name: endpoint.tls_name.clone(),
+    })
+}
+
+struct Session<'a> {
+    agent: &'a Agent,
+    node: NodeHandle,
+    reasm: Reassembler,
+    generation: i64,
+    inflight: HashSet<Uuid>,
+    last_rx: Instant,
+}
+
+impl Session<'_> {
+    async fn send(&self, body: Body) -> Result<()> {
+        link::send(&self.node, &Envelope::new(self.agent.device_id(), body)).await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Option<Envelope>> {
+        loop {
+            match link::recv(&mut self.node, &mut self.reasm).await? {
+                Incoming::Message(env) => {
+                    if env.body.sent_by_agent() || env.device_id != self.agent.device_id() {
+                        return Err(AgentError::Protocol("unexpected message from node".into()));
+                    }
+                    self.last_rx = Instant::now();
+                    return Ok(Some(*env));
+                }
+                Incoming::Epoch(epoch) => {
+                    tracing::info!(epoch, "AHPQ epoch confirmed");
+                    self.agent.update_link(|l| l.ahpq_epoch = epoch);
+                }
+                Incoming::Closed(_) => return Ok(None),
+            }
+        }
+    }
+
+    async fn heartbeat(&self) -> Result<()> {
+        let (queue_depth, dropped_events) = self.agent.store.depth().await?;
+        self.send(Body::Heartbeat(Heartbeat {
+            observed_root: self.agent.root(),
+            queue_depth,
+            dropped_events,
+            ahpq_epoch: self.agent.link_status().ahpq_epoch,
+        }))
+        .await
+    }
+
+    /// Trimite evenimentele neconfirmate (fereastra limitata); raman in coada
+    /// pana la `EventAck`.
+    async fn flush(&mut self) -> Result<()> {
+        for q in self.agent.store.pending(INFLIGHT_WINDOW).await? {
+            if self.inflight.len() as u32 >= INFLIGHT_WINDOW {
+                break;
+            }
+            if self.inflight.insert(q.event.event_id) {
+                let mut env = Envelope::new(self.agent.device_id(), Body::SecurityEvent(q.event));
+                env.occurred_at = q.occurred_at;
+                link::send(&self.node, &env).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn result(&self, command_id: Uuid, outcome: CommandOutcome, detail: String) -> Result<()> {
+        self.send(Body::CommandResult(CommandResult {
+            command_id,
+            outcome,
+            detail,
+        }))
+        .await
+    }
+
+    /// Executa o comanda, idempotent: rezultatul final se stocheaza si se
+    /// retrimite la retransmitere; expirarea si generatia se verifica inainte.
+    async fn command(&mut self, cmd: Command) -> Result<Option<End>> {
+        if let Some((outcome, detail)) = self.agent.store.command_result(cmd.command_id).await? {
+            tracing::info!(command = %cmd.command_id, "retransmitted command: resending stored result");
+            return match cmd.action {
+                CommandAction::Restore { .. } => transfer::resend_result(self.agent, &self.node, &detail)
+                    .await
+                    .map(|()| None),
+                _ => self.result(cmd.command_id, outcome, detail).await.map(|()| None),
+            };
+        }
+        if cmd.expires_at <= Utc::now() {
+            self.result(cmd.command_id, CommandOutcome::Rejected, "expired".into())
+                .await?;
+            return Ok(None);
+        }
+        if cmd.generation != self.generation {
+            self.result(cmd.command_id, CommandOutcome::Rejected, "generation mismatch".into())
+                .await?;
+            return Ok(None);
+        }
+        tracing::info!(command = %cmd.command_id, action = cmd.action.name(), "executing command");
+        let (outcome, detail, end) = match cmd.action {
+            CommandAction::RequestSnapshot => {
+                match transfer::upload_snapshot(self.agent, &self.node, cmd.command_id).await {
+                    Ok(d) => (CommandOutcome::Ok, d, None),
+                    Err(e) => (CommandOutcome::Failed, e.to_string(), None),
+                }
+            }
+            CommandAction::Restore {
+                snapshot_id,
+                version,
+                root,
+                file_count,
+                total_size,
+            } => {
+                let spec = transfer::RestoreSpec {
+                    snapshot_id,
+                    version,
+                    root,
+                    file_count,
+                    total_size,
+                };
+                transfer::begin_restore(self.agent, &self.node, cmd.command_id, spec).await?;
+                return Ok(None);
+            }
+            CommandAction::Reconnect => (
+                CommandOutcome::Ok,
+                "closing session for a new mTLS+AHPQ session".into(),
+                Some(End::Reconnect),
+            ),
+            CommandAction::Rekey => {
+                // Bob cere; Alice apeleaza initiatorul AHPQ existent.
+                self.node.request_rekey().await?;
+                let from = self.agent.link_status().ahpq_epoch;
+                (
+                    CommandOutcome::Ok,
+                    format!("Full Hybrid Rekey initiated from epoch {from}"),
+                    None,
+                )
+            }
+            CommandAction::Quarantine => (
+                CommandOutcome::Ok,
+                "quarantine acknowledged; access enforcement is external to the agent".into(),
+                None,
+            ),
+        };
+        self.agent
+            .store
+            .save_command_result(cmd.command_id, outcome, &detail)
+            .await?;
+        self.result(cmd.command_id, outcome, detail).await?;
+        Ok(end)
+    }
+
+    async fn handle(&mut self, env: Envelope) -> Result<Option<End>> {
+        match env.body {
+            Body::EventAck(ack) => {
+                self.agent.store.ack(&ack.event_ids).await?;
+                for id in &ack.event_ids {
+                    self.inflight.remove(id);
+                }
+                self.flush().await?;
+                Ok(None)
+            }
+            Body::Command(cmd) => self.command(cmd).await,
+            Body::RestoreChunk(rc) => {
+                if let Err(e) = transfer::on_chunk(self.agent, &self.node, rc).await {
+                    tracing::warn!(error = %e, "restore chunk rejected");
+                }
+                Ok(None)
+            }
+            Body::ProtectedStatus(st) => match st.lease {
+                LeaseStatus::Granted if st.generation == self.generation => Ok(None),
+                _ => Ok(Some(End::Lost("lease no longer granted".into()))),
+            },
+            _ => Err(AgentError::Protocol("unexpected message".into())),
+        }
+    }
+}
+
+async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint) -> Result<End> {
+    let tls = settings(agent, endpoint)?;
+    let node = connect_alice(endpoint.addr, &tls, SessionConfig::default()).await?;
+    let mut s = Session {
+        agent,
+        node,
+        reasm: Reassembler::default(),
+        generation: 0,
+        inflight: HashSet::new(),
+        last_rx: Instant::now(),
+    };
+    s.send(Body::Hello(Hello {
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        observed_root: agent.root(),
+    }))
+    .await?;
+    let status = tokio::time::timeout(REQUEST_TIMEOUT, s.recv())
+        .await
+        .map_err(|_| AgentError::Protocol("no ProtectedStatus before timeout".into()))??;
+    match status.map(|e| e.body) {
+        Some(Body::ProtectedStatus(st)) => match st.lease {
+            LeaseStatus::Busy { retry_after_s } => {
+                return Ok(End::Busy(Duration::from_secs(u64::from(retry_after_s) + 1)));
+            }
+            LeaseStatus::Granted => {
+                s.generation = st.generation;
+                tracing::info!(node = %endpoint.name, generation = st.generation, state = ?st.security_state, "session established");
+            }
+        },
+        _ => return Err(AgentError::Protocol("expected ProtectedStatus".into())),
+    }
+    agent.update_link(|l| {
+        l.node = Some(endpoint.name.clone());
+        l.generation = Some(s.generation);
+    });
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        enum Tick {
+            In(Result<Option<Envelope>>),
+            Heartbeat,
+            Flush,
+            Retry,
+        }
+        let tick = tokio::select! {
+            r = s.recv() => Tick::In(r),
+            _ = heartbeat.tick() => Tick::Heartbeat,
+            () = agent.wake.notified() => Tick::Flush,
+            _ = retry.tick() => Tick::Retry,
+        };
+        let end = match tick {
+            Tick::In(r) => match r? {
+                None => Some(End::Lost("session closed".into())),
+                Some(env) => s.handle(env).await?,
+            },
+            Tick::Heartbeat => {
+                if s.last_rx.elapsed() > NODE_SILENCE_LIMIT {
+                    Some(End::Lost("node silent".into()))
+                } else {
+                    s.heartbeat().await?;
+                    None
+                }
+            }
+            Tick::Flush => {
+                s.flush().await?;
+                None
+            }
+            Tick::Retry => {
+                // At least once: ce nu a primit ACK se retrimite periodic.
+                s.inflight.clear();
+                s.flush().await?;
+                None
+            }
+        };
+        if let Some(end) = end {
+            return Ok(end);
+        }
+    }
+}

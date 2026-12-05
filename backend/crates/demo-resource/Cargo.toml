@@ -1,0 +1,16 @@
+[package]
+name = "demo-resource"
+description = "Resursa demonstrativa protejata (mTLS, decizie din PostgreSQL la fiecare cerere)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahpq-transport.workspace = true
+security-common.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sqlx.workspace = true
+tracing.workspace = true

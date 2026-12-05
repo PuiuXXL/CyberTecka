@@ -1,0 +1,20 @@
+[package]
+name = "security-node"
+description = "Security Node (Bob): sesiuni mTLS+AHPQ, politici, PostgreSQL, administrare locala"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahpq.workspace = true
+ahpq-transport.workspace = true
+security-common.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+rustix.workspace = true

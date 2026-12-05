@@ -38,14 +38,26 @@ use crate::pki::Credentials;
 /// Eticheta rezervata RFC 9266; interzisa pentru derivarea cheilor.
 const RESERVED_CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 
+/// Cum este autorizata explicit identitatea pereche.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizedPeer {
+    /// Exact aceasta identitate (SHA-256 al leaf DER), verificata in handshake.
+    Pinned(Identity),
+    /// Orice certificat care se inlantuie la CA, are utilizarea corecta si este
+    /// valabil; aplicatia **trebuie** sa il autorizeze (allowlist) inainte de
+    /// pornirea AHPQ. Acceptat numai de [`crate::node::accept_bob_authorized`] si
+    /// de serviciile mTLS care fac propria autorizare.
+    Allowlist,
+}
+
 /// Configuratia TLS a unui nod.
 pub struct TlsSettings {
     /// Certificatul si cheia proprii.
     pub credentials: Credentials,
     /// Ancorele de incredere (CA-ul de laborator).
     pub roots: Vec<CertificateDer<'static>>,
-    /// Identitatea pereche autorizata explicit (pin).
-    pub authorized_peer: Identity,
+    /// Autorizarea explicita a peer-ului.
+    pub authorized_peer: AuthorizedPeer,
     /// Alice: numele DNS al lui Bob (SNI si verificare). Ignorat la Bob.
     pub peer_name: String,
 }
@@ -188,35 +200,39 @@ impl ClientCertVerifier for PinnedClientVerifier {
     }
 }
 
-/// Configuratia client (Alice).
+/// Configuratia client (Alice). Clientul fixeaza intotdeauna serverul prin pin.
 pub fn client_config(s: &TlsSettings) -> Result<Arc<ClientConfig>> {
+    let AuthorizedPeer::Pinned(pin) = s.authorized_peer else {
+        return Err(TransportError::Config(
+            "a TLS client must pin the server identity".into(),
+        ));
+    };
     let inner = WebPkiServerVerifier::builder_with_provider(root_store(&s.roots)?, provider())
         .build()
         .map_err(|e| TransportError::Config(format!("server verifier: {e}")))?;
     let mut cfg = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier {
-            inner,
-            pin: s.authorized_peer,
-        }))
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier { inner, pin }))
         .with_client_auth_cert(s.credentials.chain.clone(), s.credentials.key.clone_key())?;
     cfg.resumption = Resumption::disabled();
     cfg.enable_early_data = false;
     Ok(Arc::new(cfg))
 }
 
-/// Configuratia server (Bob).
+/// Configuratia server (Bob): certificat client obligatoriu, lant WebPKI si,
+/// pentru `Pinned`, pin-ul identitatii in handshake.
 pub fn server_config(s: &TlsSettings) -> Result<Arc<ServerConfig>> {
     let inner = WebPkiClientVerifier::builder_with_provider(root_store(&s.roots)?, provider())
         .build()
         .map_err(|e| TransportError::Config(format!("client verifier: {e}")))?;
+    let verifier: Arc<dyn ClientCertVerifier> = match s.authorized_peer {
+        AuthorizedPeer::Pinned(pin) => Arc::new(PinnedClientVerifier { inner, pin }),
+        AuthorizedPeer::Allowlist => inner,
+    };
     let mut cfg = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
-            inner,
-            pin: s.authorized_peer,
-        }))
+        .with_client_cert_verifier(verifier)
         .with_single_cert(s.credentials.chain.clone(), s.credentials.key.clone_key())?;
     cfg.session_storage = Arc::new(NoServerSessionStorage {});
     cfg.send_tls13_tickets = 0;
@@ -270,23 +286,30 @@ impl<D> KeyingMaterialExporter for RustlsExporter<'_, D> {
     }
 }
 
-/// Dupa mTLS: verifica TLS 1.3 si identitatea pereche, apoi deriva contextul
-/// AHPQ din exporteri (o singura data pe conexiune).
+/// Certificatul leaf al peer-ului, dupa handshake.
+pub fn peer_leaf<D>(conn: &ConnectionCommon<D>) -> Result<CertificateDer<'static>> {
+    conn.peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.clone().into_owned())
+        .ok_or(TransportError::Unauthorized("peer presented no certificate"))
+}
+
+/// Dupa mTLS: verifica TLS 1.3 si identitatea pereche (pin; pentru `Allowlist`
+/// autorizarea a facut-o deja apelantul), apoi deriva contextul AHPQ din
+/// exporteri (o singura data pe conexiune).
 pub fn session_context<D>(
     conn: &ConnectionCommon<D>,
     role: Role,
     own_leaf: &CertificateDer<'_>,
-    authorized_peer: &Identity,
+    authorized_peer: &AuthorizedPeer,
 ) -> Result<(ConnectionContext, TlsInfo)> {
     if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
         return Err(TransportError::Unauthorized("TLS 1.3 is required"));
     }
-    let peer_leaf = conn
-        .peer_certificates()
-        .and_then(|c| c.first())
-        .ok_or(TransportError::Unauthorized("peer presented no certificate"))?;
-    let peer_id = identity_from_cert_der(peer_leaf);
-    if &peer_id != authorized_peer {
+    let peer_id = identity_from_cert_der(&peer_leaf(conn)?);
+    if let AuthorizedPeer::Pinned(pin) = authorized_peer
+        && &peer_id != pin
+    {
         return Err(TransportError::Unauthorized("peer identity is not the authorized one"));
     }
     let own_id = identity_from_cert_der(own_leaf);

@@ -1,0 +1,192 @@
+//! `securityctl`: administrare CLI si orchestrarea laboratorului.
+//!
+//! ```text
+//! securityctl [--lab config/demo/lab.json] <comanda>
+//!   pki init
+//!   enroll --agent a1 [--rotate]
+//!   admin status | snapshot|latest-snapshot|restore|reconnect|rekey|resolve|reintegrate|revoke|commands --device a1
+//!   access --agent a1
+//!   demo init | enroll-all | wait-ready [--timeout S] | approve-clean-baselines | status
+//!   demo integrity --agent a1
+//!   demo rekey --agent a1
+//!   demo usb --agent a2 --fixture unknown|allowed
+//!   demo url-check --agent a3 --url URL
+//!   demo failover --stop-node node-a
+//! ```
+
+mod client;
+mod demo;
+mod lab;
+mod pki;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use security_common::admin::NodeRequest;
+
+/// Erorile CLI.
+#[derive(Debug)]
+pub enum Error {
+    /// Utilizare gresita.
+    Usage(String),
+    /// Pas esuat sau refuzat.
+    Failed(String),
+    /// Eroare comuna.
+    Common(security_common::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Usage(m) => write!(f, "usage: {m}"),
+            Error::Failed(m) => write!(f, "{m}"),
+            Error::Common(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<E: Into<security_common::Error>> From<E> for Error {
+    fn from(e: E) -> Self {
+        Error::Common(e.into())
+    }
+}
+
+/// Rezultat CLI.
+pub type Result<T> = std::result::Result<T, Error>;
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn opt(&self, name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .position(|a| a == name)
+            .and_then(|i| self.0.get(i + 1))
+            .cloned()
+    }
+
+    fn req(&self, name: &str) -> Result<String> {
+        self.opt(name).ok_or_else(|| Error::Usage(format!("missing {name}")))
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.0.iter().any(|a| a == name)
+    }
+
+    fn word(&self, i: usize) -> &str {
+        self.0.get(i).map_or("", String::as_str)
+    }
+}
+
+async fn admin(lab: &lab::Lab, args: &Args) -> Result<()> {
+    let op = args.word(1);
+    let req = match op {
+        "status" => NodeRequest::Status,
+        _ => admin_device_request(op, args.req("--device")?)?,
+    };
+    let resp = client::node(lab, &req).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(security_common::Error::from)?
+    );
+    match resp {
+        security_common::admin::NodeResponse::Refused { message } => Err(Error::Failed(message)),
+        _ => Ok(()),
+    }
+}
+
+fn admin_device_request(op: &str, device: String) -> Result<NodeRequest> {
+    Ok(match op {
+        "snapshot" => NodeRequest::RequestSnapshot { device },
+        "latest-snapshot" => NodeRequest::LatestSnapshot { device },
+        "restore" => NodeRequest::Restore { device },
+        "reconnect" => NodeRequest::Reconnect { device },
+        "rekey" => NodeRequest::Rekey { device },
+        "resolve" => NodeRequest::ResolveIncidents { device },
+        "reintegrate" => NodeRequest::Reintegrate { device },
+        "revoke" => NodeRequest::Revoke { device },
+        "commands" => NodeRequest::Commands { device },
+        other => return Err(Error::Usage(format!("unknown admin operation '{other}'"))),
+    })
+}
+
+async fn run(args: Args) -> Result<()> {
+    let lab_path = PathBuf::from(args.opt("--lab").unwrap_or_else(|| "config/demo/lab.json".into()));
+    let lab = lab::Lab::load(&lab_path)?;
+    match (args.word(0), args.word(1)) {
+        ("pki", "init") => pki::init(&lab),
+        ("enroll", _) => demo::enroll(&lab, &args.req("--agent")?, args.flag("--rotate")).await,
+        ("admin", _) => admin(&lab, &args).await,
+        ("access", _) => {
+            let (code, body) = client::access(&lab, &args.req("--agent")?).await?;
+            println!("HTTP {code} {body}");
+            if code == 200 {
+                Ok(())
+            } else {
+                Err(Error::Failed(format!("access denied (HTTP {code})")))
+            }
+        }
+        ("demo", "init") => demo::init(&lab),
+        ("demo", "enroll-all") => {
+            for a in &lab.agents {
+                demo::enroll(&lab, &a.name, false).await?;
+            }
+            Ok(())
+        }
+        ("demo", "wait-ready") => {
+            let secs = args.opt("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120);
+            demo::wait_ready(&lab, Duration::from_secs(secs)).await
+        }
+        ("demo", "approve-clean-baselines") => demo::approve_clean_baselines(&lab).await,
+        ("demo", "status") => demo::status(&lab).await,
+        ("demo", "integrity") => demo::integrity(&lab, &args.req("--agent")?).await,
+        ("demo", "rekey") => demo::rekey(&lab, &args.req("--agent")?).await,
+        ("demo", "usb") => demo::usb(&lab, &args.req("--agent")?, &args.req("--fixture")?).await,
+        ("demo", "url-check") => demo::url_check(&lab, &args.req("--agent")?, &args.req("--url")?).await,
+        ("demo", "failover") => demo::failover(&lab, &args.req("--stop-node")?).await,
+        (a, b) => Err(Error::Usage(format!(
+            "unknown command '{a} {b}' (see securityctl --help)"
+        ))),
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() || raw.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "{}",
+            include_str!("main.rs")
+                .lines()
+                .skip(3)
+                .take(11)
+                .map(|l| l.trim_start_matches("//! "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        return ExitCode::SUCCESS;
+    }
+    // `--lab X` poate aparea oriunde; comanda incepe cu primul cuvant ramas.
+    let mut words = Vec::new();
+    let mut lab = None;
+    let mut it = raw.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--lab" {
+            lab = it.next();
+        } else {
+            words.push(a);
+        }
+    }
+    if let Some(l) = lab {
+        words.extend(["--lab".to_string(), l]);
+    }
+    match run(Args(words)).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

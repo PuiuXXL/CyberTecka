@@ -1,0 +1,23 @@
+[package]
+name = "security-common"
+description = "Mesaje versionate, validare, Merkle, acces sigur la fisiere si identitati pentru MVP-ul Enterprise Security Overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahpq.workspace = true
+ahpq-transport.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rustix.workspace = true
+x509-parser.workspace = true

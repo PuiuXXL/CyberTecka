@@ -1,0 +1,4 @@
+target/
+# Laboratorul demo: chei, certificate, baze de date locale, loguri, PID-uri.
+.demo/
+.demo-test/

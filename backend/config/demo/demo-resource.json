@@ -1,0 +1,6 @@
+{
+  "name": "demo-resource",
+  "listen": "127.0.0.1:7443",
+  "tls": { "cert": ".demo/pki/demo-resource.pem", "key": ".demo/pki/demo-resource.key", "ca": ".demo/pki/ca.pem" },
+  "database_url_env": "AHPQ_DATABASE_URL"
+}

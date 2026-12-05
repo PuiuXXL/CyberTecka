@@ -6,11 +6,10 @@ Implementarea Rust a profilului **`AHPQ2-LAB-2`** (suite = 2) descris în [READM
 
 ## Structura
 
-Un workspace Cargo cu două crate-uri, separate după responsabilitate: nucleul nu face I/O, iar transportul nu face criptografie proprie.
+Două crate-uri, separate după responsabilitate: nucleul nu face I/O, iar transportul nu face criptografie proprie. Ele fac parte din workspace-ul Cargo unic din `backend/` (`backend/Cargo.toml`, `backend/Cargo.lock`), împreună cu serviciile MVP din `backend/crates/` (vezi `backend/README.md`).
 
 ```text
 backend/cryptography/
-├── Cargo.toml / Cargo.lock        workspace, versiuni fixate
 ├── crates/
 │   ├── ahpq/                      nucleul criptografic, sans-IO (fără rețea, fără tokio)
 │   │   ├── src/
@@ -65,18 +64,18 @@ Toate numele de module din README §15 există, grupate pe etape. `transport.rs`
 ## Comenzi
 
 ```bash
-cd backend/cryptography
+cd backend                                   # rădăcina workspace-ului
 
-cargo test --workspace --locked              # toate testele (debug)
-cargo test --workspace --locked --release    # aceleași teste în release
+cargo test --locked -p ahpq -p ahpq-transport            # testele criptografice (debug)
+cargo test --locked -p ahpq -p ahpq-transport --release  # aceleași teste în release
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 cargo run -p ahpq-transport --bin ahpq-demo  # demo: două procese, mTLS, mesaje, ratchet, rekey
 cargo bench -p ahpq                          # benchmark LWE/KEM, pauza de rekey, AES-GCM
 
-python3 -I tools/reference/ahpq_ref.py --out crates/ahpq/tests/vectors/AHPQ2-LAB-2-vectors.json
-cargo +nightly fuzz run codec                # necesită `cargo install cargo-fuzz` și nightly
+python3 -I cryptography/tools/reference/ahpq_ref.py --out cryptography/crates/ahpq/tests/vectors/AHPQ2-LAB-2-vectors.json
+(cd cryptography/fuzz && cargo +nightly fuzz run codec)  # necesită `cargo install cargo-fuzz` și nightly
 ```
 
 Demo-ul pe procese separate:

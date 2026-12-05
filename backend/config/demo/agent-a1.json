@@ -1,0 +1,15 @@
+{
+  "name": "a1",
+  "private_dir": ".demo/agents/a1/private",
+  "state_dir": ".demo/agents/a1/state",
+  "monitored_dir": ".demo/agents/a1/monitored",
+  "ca": ".demo/pki/ca.pem",
+  "pins_file": ".demo/pki/pins.json",
+  "nodes": [
+    { "name": "node-a", "addr": "127.0.0.1:7401", "tls_name": "node-a.ahpq.lab" },
+    { "name": "node-b", "addr": "127.0.0.1:7402", "tls_name": "node-b.ahpq.lab" }
+  ],
+  "usb_allowlist": [ { "vendor_id": "046d", "product_id": "c52b" } ],
+  "url_blocklist": "config/demo/url-blocklist.json",
+  "usb_monitor": true
+}

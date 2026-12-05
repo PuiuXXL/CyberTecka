@@ -1,0 +1,10 @@
+{
+  "pki_dir": ".demo/pki",
+  "ca_dir": ".demo/offline-ca",
+  "run_dir": ".demo/run",
+  "fixtures_dir": "config/demo/fixtures/clean",
+  "tls_domain": "ahpq.lab",
+  "nodes": ["config/demo/node-a.json", "config/demo/node-b.json"],
+  "agents": ["config/demo/agent-a1.json", "config/demo/agent-a2.json", "config/demo/agent-a3.json"],
+  "resource": "config/demo/demo-resource.json"
+}

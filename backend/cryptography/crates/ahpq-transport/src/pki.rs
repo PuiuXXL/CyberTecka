@@ -1,4 +1,4 @@
-//! PKI de laborator: o autoritate locala si certificate leaf pentru Alice si Bob.
+//! PKI de laborator: o autoritate locala offline si certificate leaf separate pe roluri.
 //!
 //! Numai pentru demo si teste. Nu exista TOFU, certificat acceptat automat sau
 //! "skip verify": fiecare nod verifica lantul pana la CA si, separat, pin-ul
@@ -6,9 +6,10 @@
 
 use std::path::Path;
 
+use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    SanType,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -83,9 +84,37 @@ pub struct Validity {
     pub not_after: (i32, u8, u8),
 }
 
-/// Autoritate de certificare locala.
+/// Utilizarea extinsa (EKU) a unui certificat leaf; separa rolurile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafUsage {
+    /// Numai `id-kp-clientAuth` (de exemplu agent): nu poate juca rolul de server.
+    Client,
+    /// Numai `id-kp-serverAuth` (de exemplu nod, resursa): nu poate fi client mTLS.
+    Server,
+    /// Ambele (demo-ul criptografic Alice/Bob).
+    ClientAndServer,
+}
+
+/// Descrierea unui certificat leaf.
+#[derive(Clone, Debug)]
+pub struct LeafSpec<'a> {
+    /// `CN`.
+    pub common_name: &'a str,
+    /// SAN DNS (numele TLS asteptate).
+    pub dns_names: &'a [&'a str],
+    /// SAN URI (identitatea stabila si rolul, de exemplu `urn:ahpq:agent:<uuid>`).
+    pub uris: &'a [&'a str],
+    /// EKU.
+    pub usage: LeafUsage,
+    /// Valabilitate explicita (implicit: cea a lui rcgen).
+    pub validity: Option<Validity>,
+}
+
+/// Autoritate de certificare locala, offline.
 pub struct LabCa {
-    issuer: CertifiedIssuer<'static, KeyPair>,
+    issuer: Issuer<'static, KeyPair>,
+    cert_der: CertificateDer<'static>,
+    cert_pem: String,
 }
 
 impl LabCa {
@@ -100,21 +129,43 @@ impl LabCa {
             KeyUsagePurpose::DigitalSignature,
         ];
         let key = KeyPair::generate().map_err(rc)?;
+        let cert = params.self_signed(&key).map_err(rc)?;
         Ok(Self {
-            issuer: CertifiedIssuer::self_signed(params, key).map_err(rc)?,
+            cert_der: cert.der().clone(),
+            cert_pem: cert.pem(),
+            issuer: Issuer::new(params, key),
+        })
+    }
+
+    /// Reincarca o autoritate persistata (certificat si cheie PEM).
+    pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
+        let key = KeyPair::from_pem(key_pem).map_err(rc)?;
+        let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(rc)?;
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+            .map_err(|e| TransportError::Config(format!("CA certificate: {e}")))?;
+        Ok(Self {
+            issuer,
+            cert_der,
+            cert_pem: cert_pem.to_string(),
         })
     }
 
     /// Certificatul CA (ancora de incredere).
     #[must_use]
     pub fn cert_der(&self) -> CertificateDer<'static> {
-        self.issuer.der().clone()
+        self.cert_der.clone()
     }
 
     /// Certificatul CA in PEM.
     #[must_use]
     pub fn cert_pem(&self) -> String {
-        self.issuer.pem()
+        self.cert_pem.clone()
+    }
+
+    /// Cheia privata a CA-ului in PEM, pentru persistenta offline (fisier 0600).
+    #[must_use]
+    pub fn key_pem(&self) -> String {
+        self.issuer.key().serialize_pem()
     }
 
     /// Emite un certificat leaf pentru `name` (client + server auth).
@@ -124,11 +175,33 @@ impl LabCa {
 
     /// Emite un certificat leaf cu perioada de valabilitate data (pentru teste).
     pub fn issue_with(&self, name: &str, validity: Option<Validity>) -> Result<(Credentials, PemPair)> {
-        let mut params = CertificateParams::new(vec![name.to_string()]).map_err(rc)?;
-        params.distinguished_name.push(DnType::CommonName, name);
+        self.issue_leaf(&LeafSpec {
+            common_name: name,
+            dns_names: &[name],
+            uris: &[],
+            usage: LeafUsage::ClientAndServer,
+            validity,
+        })
+    }
+
+    /// Emite un certificat leaf dupa `spec`, cu o cheie noua.
+    pub fn issue_leaf(&self, spec: &LeafSpec<'_>) -> Result<(Credentials, PemPair)> {
+        let mut params =
+            CertificateParams::new(spec.dns_names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).map_err(rc)?;
+        for uri in spec.uris {
+            let ia5 = Ia5String::try_from((*uri).to_string()).map_err(rc)?;
+            params.subject_alt_names.push(SanType::URI(ia5));
+        }
+        params.distinguished_name.push(DnType::CommonName, spec.common_name);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-        if let Some(v) = validity {
+        params.extended_key_usages = match spec.usage {
+            LeafUsage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+            LeafUsage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
+            LeafUsage::ClientAndServer => {
+                vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth]
+            }
+        };
+        if let Some(v) = spec.validity {
             params.not_before = rcgen::date_time_ymd(v.not_before.0, v.not_before.1, v.not_before.2);
             params.not_after = rcgen::date_time_ymd(v.not_after.0, v.not_after.1, v.not_after.2);
         }
@@ -164,7 +237,8 @@ pub fn write_lab_pki(dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Scrie un fisier privat (mod 0600 pe Unix), de exemplu o cheie.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
@@ -178,7 +252,8 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Scrie un fisier privat (mod 0600 pe Unix), de exemplu o cheie.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::write(path, data)?;
     Ok(())
 }

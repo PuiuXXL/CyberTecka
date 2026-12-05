@@ -15,6 +15,7 @@ use ahpq::Role;
 use ahpq::frame::Frame;
 use ahpq::params::{FRAME_PREFIX_LEN, GCM_TAG_LEN, MAX_APP_PAYLOAD, MAX_PLAINTEXT, RECORD_HEADER_LEN};
 use ahpq::protocol::{CloseReason, PreparedInit, Session, SessionConfig, SessionEvent};
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -23,7 +24,7 @@ use tokio::task::JoinHandle;
 use crate::error::{Result, TransportError};
 use crate::framing::{WriteQueue, read_frame};
 use crate::limits::AcceptLimiter;
-use crate::tls::{self, TlsInfo, TlsSettings};
+use crate::tls::{self, AuthorizedPeer, TlsInfo, TlsSettings};
 
 /// Capacitatea cozii de cereri a aplicatiei (mesaje).
 pub const APP_QUEUE: usize = 64;
@@ -144,9 +145,35 @@ pub async fn accept_bob(listener: &TcpListener, settings: &TlsSettings, config: 
 }
 
 /// Bob: handshake mTLS pe o conexiune TCP deja acceptata, autorizarea lui
-/// Alice si pornirea nodului.
+/// Alice prin pin si pornirea nodului.
 pub async fn accept_bob_stream(tcp: TcpStream, settings: &TlsSettings, config: SessionConfig) -> Result<NodeHandle> {
+    if !matches!(settings.authorized_peer, AuthorizedPeer::Pinned(_)) {
+        return Err(TransportError::Config(
+            "allowlist authorization requires accept_bob_authorized".into(),
+        ));
+    }
+    accept_bob_authorized(tcp, settings, config, |_| std::future::ready(Ok(())))
+        .await
+        .map(|(node, ())| node)
+}
+
+/// Bob: handshake mTLS, apoi `authorize` asupra certificatului leaf al peer-ului
+/// (de exemplu allowlist-ul din baza de date), si abia dupa acceptare
+/// sesiunea AHPQ. Un refuz inchide conexiunea fara a porni AHPQ. Pentru
+/// `AuthorizedPeer::Pinned`, pin-ul se verifica in plus.
+pub async fn accept_bob_authorized<A, Fut, T>(
+    tcp: TcpStream,
+    settings: &TlsSettings,
+    config: SessionConfig,
+    authorize: A,
+) -> Result<(NodeHandle, T)>
+where
+    A: FnOnce(CertificateDer<'static>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     let stream = tls::accept(tcp, settings).await?;
+    let peer = tls::peer_leaf(&**stream.get_ref().1)?;
+    let authorized = authorize(peer).await?;
     let (ctx, info) = {
         let (_, conn) = stream.get_ref();
         tls::session_context(
@@ -157,7 +184,7 @@ pub async fn accept_bob_stream(tcp: TcpStream, settings: &TlsSettings, config: S
         )?
     };
     let session = Session::with_os_rng(Role::Bob, ctx, config)?;
-    Ok(spawn(stream, session, info))
+    Ok((spawn(stream, session, info), authorized))
 }
 
 /// Bob: bucla de acceptare cu limitarea ratei conexiunilor si a
@@ -175,16 +202,51 @@ where
     F: Fn(NodeHandle) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    if !matches!(settings.authorized_peer, AuthorizedPeer::Pinned(_)) {
+        return Err(TransportError::Config(
+            "allowlist authorization requires serve_bob_authorized".into(),
+        ));
+    }
+    serve_bob_authorized(
+        listener,
+        settings,
+        config,
+        limiter,
+        |_| std::future::ready(Ok(())),
+        move |node, ()| handler(node),
+    )
+    .await
+}
+
+/// Ca [`serve_bob`], dar fiecare peer trece prin `authorize` inainte de AHPQ;
+/// `handler` primeste nodul si rezultatul autorizarii.
+pub async fn serve_bob_authorized<A, AFut, T, F, Fut>(
+    listener: TcpListener,
+    settings: Arc<TlsSettings>,
+    config: SessionConfig,
+    limiter: Arc<AcceptLimiter>,
+    authorize: A,
+    handler: F,
+) -> Result<()>
+where
+    A: Fn(CertificateDer<'static>) -> AFut + Send + Sync + 'static,
+    AFut: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+    F: Fn(NodeHandle, T) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let authorize = Arc::new(authorize);
     let handler = Arc::new(handler);
     loop {
         let permit = limiter.admit().await;
         let (tcp, _) = listener.accept().await?;
         let settings = Arc::clone(&settings);
+        let authorize = Arc::clone(&authorize);
         let handler = Arc::clone(&handler);
         tokio::spawn(async move {
             let _slot = permit;
-            if let Ok(node) = accept_bob_stream(tcp, &settings, config).await {
-                handler(node).await;
+            if let Ok((node, auth)) = accept_bob_authorized(tcp, &settings, config, |c| authorize(c)).await {
+                handler(node, auth).await;
             }
         });
     }

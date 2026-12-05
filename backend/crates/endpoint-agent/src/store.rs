@@ -195,6 +195,33 @@ impl Store {
         Ok(())
     }
 
+    /// Resetarea de laborator: arunca evenimentele neconfirmate, restaurarile
+    /// neterminate (comenzile lor expira pe nod) si pierderile nereportate.
+    /// Intoarce numarul evenimentelor aruncate si comenzile restaurarilor sterse.
+    pub async fn discard_for_lab_reset(&self) -> Result<(u64, Vec<Uuid>)> {
+        let mut tx = self.db.begin().await?;
+        let discarded = sqlx::query("DELETE FROM events")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let jobs: Vec<String> = sqlx::query_scalar("SELECT command_id FROM restore_jobs WHERE phase <> 'done'")
+            .fetch_all(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM restore_files WHERE command_id IN (SELECT command_id FROM restore_jobs WHERE phase <> 'done')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM restore_jobs WHERE phase <> 'done'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO kv (key, value) VALUES ('dropped_unreported', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((discarded, jobs.iter().filter_map(|j| Uuid::parse_str(j).ok()).collect()))
+    }
+
     /// `(evenimente in coada, pierdute in total)`.
     pub async fn depth(&self) -> Result<(u64, u64)> {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")

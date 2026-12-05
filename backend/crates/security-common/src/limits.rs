@@ -32,6 +32,8 @@ pub const MAX_ACKS: usize = 128;
 pub const MAX_REPORTED_CHANGES: usize = 64;
 /// Lungimea maxima a textelor libere (detalii, motive).
 pub const MAX_TEXT: usize = 512;
+/// Verificarile raportate pentru un fisier analizat.
+pub const MAX_SCAN_CHECKS: usize = 32;
 
 /// Snapshot: fisiere regulate maxime.
 pub const MAX_FILES: usize = 1000;

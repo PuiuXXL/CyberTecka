@@ -108,6 +108,14 @@ pub enum NodeRequest {
         /// Dispozitivul.
         device: String,
     },
+    /// Numai pentru laborator: inchide incidentele deschise, expira comenzile
+    /// in asteptare si readuce dispozitivul in `pending`. Nu declara `trusted`:
+    /// nodul il promoveaza singur la primul heartbeat cu radacina egala cu
+    /// baseline-ul aprobat. Auditat ca `lab_reset`.
+    LabReset {
+        /// Dispozitivul.
+        device: String,
+    },
 }
 
 /// Limita unui raspuns `Feed`, per flux.
@@ -270,6 +278,24 @@ pub struct DeviceDetail {
     /// Preconditiile de reintegrare neindeplinite; `None` daca dispozitivul
     /// nu este blocat.
     pub reintegration_blockers: Option<Vec<String>>,
+    /// Ultimele analize de fisiere (cele mai recente intai), de la ultima
+    /// resetare de laborator.
+    #[serde(default)]
+    pub file_scans: Vec<FileScanInfo>,
+}
+
+/// O analiza de fisier raportata de agent (`EventKind::FileScan`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileScanInfo {
+    /// Evenimentul.
+    pub event_id: Uuid,
+    /// Momentul analizei la agent.
+    pub occurred_at: DateTime<Utc>,
+    /// Primirea pe nod.
+    pub received_at: DateTime<Utc>,
+    /// Continutul evenimentului.
+    pub event: serde_json::Value,
 }
 
 /// Starea unui dispozitiv, asa cum o vede baza de date.
@@ -448,6 +474,9 @@ pub enum AgentRequest {
     Status,
     /// Manifestul observat la ultima scanare reusita (cai, dimensiuni, hash-uri).
     Manifest,
+    /// Numai pentru laborator: ramane neconectat, rescaneaza directorul si
+    /// goleste coada locala (evenimentele de dinaintea resetarii nu mai pleaca).
+    LabReset,
 }
 
 /// Raspunsuri ale agentului.
@@ -509,6 +538,13 @@ pub enum AgentResponse {
         root: Option<Hex32>,
         /// Intrarile ultimei scanari reusite.
         entries: Vec<ManifestEntry>,
+    },
+    /// Raspunsul la `LabReset`.
+    LabReset {
+        /// Evenimentele aruncate din coada locala.
+        discarded_events: u64,
+        /// Radacina observata dupa rescanare.
+        observed_root: Option<Hex32>,
     },
     /// Eroare.
     Error {

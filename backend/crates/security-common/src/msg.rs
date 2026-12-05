@@ -14,10 +14,10 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::limits::{
-    MAX_ACKS, MAX_CHUNK, MAX_FILE_SIZE, MAX_FILES, MAX_MESSAGE, MAX_REPORTED_CHANGES, MAX_SNAPSHOT_SIZE, MAX_TEXT,
-    SCHEMA_VERSION,
+    MAX_ACKS, MAX_CHUNK, MAX_FILE_SIZE, MAX_FILES, MAX_MESSAGE, MAX_REPORTED_CHANGES, MAX_SCAN_CHECKS,
+    MAX_SNAPSHOT_SIZE, MAX_TEXT, SCHEMA_VERSION,
 };
-use crate::merkle::FileChange;
+use crate::merkle::{ChangeKind, FileChange};
 use crate::paths;
 
 /// 32 de octeti serializati ca hex (hash-uri, radacini, amprente).
@@ -301,11 +301,77 @@ pub enum EventKind {
         /// Versiunea blocklist-ului.
         list_version: u32,
     },
+    /// Analiza unui fisier nou sau modificat din directorul monitorizat:
+    /// verificari OWASP, reputatia hash-ului si reguli YARA, cu verdictul.
+    FileScan {
+        /// Calea relativa.
+        path: String,
+        /// Adaugat sau modificat.
+        change: ChangeKind,
+        /// Dimensiunea analizata.
+        size: u64,
+        /// `SHA256(continut)`.
+        sha256: Hex32,
+        /// Verdictul (cea mai mare severitate a verificarilor esuate).
+        verdict: FileVerdict,
+        /// Verificarile, in ordinea etapelor (cel mult [`MAX_SCAN_CHECKS`]).
+        checks: Vec<ScanCheck>,
+        /// `true` daca agentul a mutat fisierul in seiful lui de carantina.
+        contained: bool,
+        /// Setul de reguli folosit (versiuni).
+        ruleset: String,
+    },
     /// Coada locala a fost plina; evenimente pierdute.
     QueueOverflow {
         /// Numarul pierdut de la ultima raportare.
         dropped: u64,
     },
+}
+
+/// Verdictul analizei unui fisier, in ordinea severitatii.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileVerdict {
+    /// Nicio verificare esuata.
+    Clean,
+    /// Indicii (de exemplu extensie dubla, continut care nu corespunde extensiei).
+    Suspicious,
+    /// Detectie (hash cunoscut sau regula YARA de severitate maxima).
+    Malicious,
+}
+
+/// Etapa unei verificari.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStage {
+    /// OWASP File Upload Cheat Sheet: nume, extensie, semnatura, continut executabil.
+    Owasp,
+    /// Reputatia SHA-256 dintr-o lista locala.
+    Hash,
+    /// Reguli YARA.
+    Yara,
+}
+
+/// O verificare din analiza unui fisier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanCheck {
+    /// Etapa.
+    pub stage: ScanStage,
+    /// Identificator stabil (`owasp.double_extension`, `yara.Linux_Reverse_Shell`).
+    pub id: String,
+    /// Ce se verifica.
+    pub title: String,
+    /// `true` daca verificarea a trecut.
+    pub passed: bool,
+    /// Severitatea daca esueaza (`clean` = numai informativ).
+    pub severity: FileVerdict,
+    /// Sursa regulii (framework, sectiune).
+    pub reference: String,
+    /// Tehnica MITRE ATT&CK, daca exista.
+    pub mitre: Option<String>,
+    /// Ce s-a observat.
+    pub detail: Option<String>,
 }
 
 /// Actiunea USB.
@@ -628,6 +694,23 @@ impl Envelope {
                         return Err(Error::Limit("hostname too long".into()));
                     }
                     check_text(sanitized_url)
+                }
+                EventKind::FileScan {
+                    path, checks, ruleset, ..
+                } => {
+                    paths::validate(path)?;
+                    check_text(ruleset)?;
+                    if checks.len() > MAX_SCAN_CHECKS {
+                        return Err(Error::Limit("too many scan checks".into()));
+                    }
+                    for c in checks {
+                        for s in [&c.id, &c.title, &c.reference] {
+                            check_text(s)?;
+                        }
+                        c.mitre.as_deref().map_or(Ok(()), check_text)?;
+                        c.detail.as_deref().map_or(Ok(()), check_text)?;
+                    }
+                    Ok(())
                 }
                 EventKind::QueueOverflow { .. } => Ok(()),
             },

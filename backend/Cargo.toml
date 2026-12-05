@@ -44,6 +44,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 notify = "9.0.0"
 rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 url = "2.5.9"
+# Reguli YARA in agent (implementarea Rust oficiala, VirusTotal); fara module de format.
+yara-x = { version = "1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"] }
 x509-parser = "0.18.1"
 
 # Numai pentru teste

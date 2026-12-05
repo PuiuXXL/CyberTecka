@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "reference": "OWASP File Upload Cheat Sheet: allowed extensions per location, file signature validation, no executable content where it is not expected",
+  "directories": [
+    { "prefix": "config/", "extensions": ["conf", "json", "yaml", "yml", "toml", "ini"] },
+    { "prefix": "data/", "extensions": ["csv", "json", "txt"] },
+    { "prefix": "", "extensions": ["txt", "md"] }
+  ],
+  "executable_dirs": []
+}

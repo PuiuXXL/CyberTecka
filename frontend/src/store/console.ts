@@ -397,15 +397,23 @@ export const useConsole = create<ConsoleState>((set, get) => {
       set((s) => ({ busy: { ...s.busy, [key]: true }, focusPinnedUntil: Date.now() + FOCUS_PIN_MS }));
       const pre = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
       // Cererea apare imediat pe harta; admiterea reala o inlocuieste cand este observata.
-      if (request.action === "connect" && pre) set((s) => ({ connectRequests: { ...s.connectRequests, [pre.id]: Date.now() } }));
+      const alreadyOnline = pre?.link?.mode === "connect" && pre.session.online;
+      if (request.action === "connect" && pre && !alreadyOnline) set((s) => ({ connectRequests: { ...s.connectRequests, [pre.id]: Date.now() } }));
       const result = await get().adapter.act(request);
       const device = "device" in request ? get().snapshot?.devices.find((d) => d.name === request.device) : undefined;
-      if (device && (request.action === "disconnect" || (request.action === "connect" && !result.ok)))
+      // Un agent deja conectat raspunde cu nodul lui: nu urmeaza nicio conectare noua.
+      const kept = request.action === "connect" && result.ok && !!(result.data as { node?: string | null } | undefined)?.node;
+      if (device && (request.action === "disconnect" || (request.action === "connect" && (!result.ok || kept))))
         set((s) => {
           const { [device.id]: _gone, ...connectRequests } = s.connectRequests;
           return { connectRequests };
         });
       if (request.action === "disconnect_all") set({ connectRequests: {} });
+      // Dupa reset, probele de acces si raspunsurile vechi nu mai descriu laboratorul.
+      if (request.action === "reset_all" && result.ok) {
+        set({ connectRequests: {}, access: {}, results: [] });
+        for (const d of get().snapshot?.devices ?? []) scheduleDetail(d.id);
+      }
       // Proba de acces: codul HTTP vazut de consola completeaza decizia inregistrata de resursa.
       if (request.action === "access" && result.ok && device) {
         const data = result.data as { code: number; body: { reasons?: string[] } };

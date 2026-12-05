@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use security_common::admin::{
-    AuditEntry, BaselineInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus, IncidentInfo, MAX_FEED,
-    NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
+    AuditEntry, BaselineInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus, FileScanInfo, IncidentInfo,
+    MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
 };
 use security_common::limits::OFFLINE_AFTER;
 use security_common::merkle::Manifest;
@@ -159,7 +159,65 @@ async fn dispatch(state: &NodeState, req: NodeRequest) -> Result<NodeResponse> {
             limit,
         } => feed(state, after_audit, after_telemetry, limit).await,
         NodeRequest::Detail { device } => detail(state, &device).await,
+        NodeRequest::LabReset { device } => lab_reset(state, &device).await,
     }
+}
+
+/// Resetarea de laborator a unui dispozitiv. Revocarea nu se anuleaza.
+async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, current) = locked(state, device).await?;
+    let incidents = sqlx::query(
+        "UPDATE incidents SET resolved_at = now(), resolved_by = $2 WHERE device_id = $1 AND resolved_at IS NULL",
+    )
+    .bind(id)
+    .bind(format!("{actor} (lab reset)"))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let commands = sqlx::query(
+        "UPDATE commands SET status = 'expired', completed_at = now(), detail = 'lab reset' \
+         WHERE device_id = $1 AND status IN ('pending', 'sent')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    // Radacina observata se raporteaza din nou la urmatorul heartbeat.
+    sqlx::query(
+        "UPDATE devices SET security_state = 'pending', observed_root = NULL, verified_root_at = NULL, \
+         restore_verified_at = NULL, state_changed_at = CASE WHEN security_state = 'pending' THEN state_changed_at ELSE now() END \
+         WHERE device_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "lab_reset",
+        json!({ "from": current.as_str(), "incidents_resolved": incidents, "commands_expired": commands }),
+    )
+    .await?;
+    if current != SecurityState::Pending {
+        store::audit(
+            &mut tx,
+            &actor,
+            Some(id),
+            "state_changed",
+            json!({ "from": current.as_str(), "to": "pending", "reason": "lab reset" }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(done(
+        format!(
+            "{name}: lab reset ({incidents} incident(s) closed, {commands} command(s) expired); \
+             pending until the node sees the approved baseline again"
+        ),
+        None,
+    ))
 }
 
 type FeedAudit = (i64, DateTime<Utc>, String, Option<Uuid>, String, serde_json::Value);
@@ -367,6 +425,15 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
         }
         None => None,
     };
+    let file_scans: Vec<(Uuid, DateTime<Utc>, DateTime<Utc>, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, occurred_at, received_at, payload FROM events \
+         WHERE device_id = $1 AND kind = 'file_scan' AND received_at > COALESCE( \
+           (SELECT max(at) FROM audit_log WHERE device_id = $1 AND action = 'lab_reset'), '-infinity') \
+         ORDER BY received_at DESC LIMIT 8",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     let blocked = matches!(
         current,
         SecurityState::Suspicious | SecurityState::Quarantined | SecurityState::Recovering
@@ -412,6 +479,15 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
                 .collect(),
             restore,
             reintegration_blockers,
+            file_scans: file_scans
+                .into_iter()
+                .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {
+                    event_id,
+                    occurred_at,
+                    received_at,
+                    event,
+                })
+                .collect(),
         }),
     })
 }

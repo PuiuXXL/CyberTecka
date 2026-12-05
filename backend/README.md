@@ -61,10 +61,33 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace            # fără DB; testele DB apar „ignored”, nu trecute
 
+./scripts/lab-proc.sh reset                # laboratorul ca după demo-up (vezi mai jos)
 ./scripts/demo-down.sh                     # oprește procesele proprii; datele rămân
 ```
 
 Agenții pornesc **neconectați** (`endpoint-agent --standby`): nu există sesiune, deci resursa protejată îi refuză („no active lease”), dar monitorizarea fișierelor continuă și evenimentele așteaptă în coada locală. Conectarea se cere pe socket-ul local al agentului (`securityctl lab connect|disconnect --agent a1|all` sau butonul **Connect** din consolă). Agentul reține modul cerut în `state_dir/link-mode`, deci o repornire obișnuită îl păstrează. `disconnect` închide sesiunea cu CLOSE AHPQ și eliberează lease-ul. A doua rulare a `demo-up.sh` păstrează identitățile, certificatele și datele. Totul se leagă numai de loopback: nodurile pe 7401/7402, resursa pe 7443, PostgreSQL pe 55432. Starea laboratorului (chei, certificate, cozi, loguri, PID-uri) stă în `.demo/`, ignorat de Git. Harness-ul folosește `.demo-test/` și porturi separate.
+
+**Analiza fișierelor (politica v2).** Un fișier nou nu mai duce direct în carantină. Agentul analizează orice fișier adăugat sau modificat (`crates/endpoint-agent/src/scan.rs`, configurația în `config/demo/scan/`), în trei etape:
+
+1. **OWASP File Upload Cheat Sheet:** nume sigur (fără caractere de control sau RTLO), fără extensie dublă deghizată, extensie permisă în directorul respectiv, semnătura conținutului potrivită cu extensia, fără conținut executabil într-un director de date.
+2. **Reputația hash-ului:** SHA-256 comparat cu o listă locală, fără rețea.
+3. **Reguli YARA (YARA-X):** fiecare regulă are severitate și, unde se aplică, o tehnică MITRE ATT&CK.
+
+Verdictul (`clean` / `suspicious` / `malicious`) pleacă la nod ca eveniment `FileScan`, cu toate verificările. Un fișier `malicious` e mutat de agent în `state/quarantine/`, read-only, și nu se execută niciodată. Nodul decide astfel:
+
+- `malicious` → incident `malware_detected` și `quarantined`;
+- `suspicious` → incident `suspicious_file` și `suspicious`;
+- `clean` → doar se înregistrează, iar dispozitivul rămâne `trusted`.
+
+Modificarea sau ștergerea unui fișier din baseline rămâne carantină, ca înainte. Probele de laborator sunt inerte: EICAR, un script deghizat (`.pdf.sh`, cu domenii `.invalid`) și un antet ELF salvat ca `.csv`. Se injectează cu `securityctl lab inject-file --agent a1 --sample report|notes|eicar|invoice_script|masqueraded_binary` sau din consolă. `clean` înseamnă doar că regulile laboratorului nu au găsit nimic, nu că fișierul e sigur. ClamAV nu e folosit.
+
+**Reset.** `./scripts/lab-proc.sh reset` (sau **Reset lab** din consolă) readuce laboratorul la starea de după `demo-up`. Pornește nodurile, resursa și agenții care lipsesc. Un agent armat cu fault injection e repornit normal. Apoi rulează `securityctl lab reset`, care face trei lucruri pentru fiecare agent:
+
+- închide sesiunea și lasă agentul în standby;
+- readuce directorul monitorizat la fixture-ul curat: șterge orice intrare în plus, inclusiv symlink-uri, fără să le urmeze;
+- golește coada locală, ca evenimentele de dinainte să nu redeschidă incidente.
+
+Pe nod, resetul închide incidentele, expiră comenzile în așteptare și trece dispozitivul în `pending`. Totul se auditează ca `lab_reset`. Resetul nu declară nimic `trusted`: la primul heartbeat după Connect, nodul vede rădăcina egală cu baseline-ul aprobat și abia atunci trece dispozitivul în `trusted`. O revocare rămâne în vigoare.
 
 Alte comenzi `securityctl`:
 

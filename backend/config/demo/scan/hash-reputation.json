@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "source": "local offline list (MalwareBazaar-style SHA-256 export); demo entries only",
+  "entries": [
+    {
+      "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "name": "EICAR anti-malware test file",
+      "reference": "eicar.org"
+    }
+  ]
+}

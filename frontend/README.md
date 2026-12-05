@@ -11,6 +11,8 @@ cd ../frontend && npm install && npm run dev   # http://127.0.0.1:5173
 
 La pornire endpoint-urile nu au nicio legătură cu Security Nodes. Click pe un endpoint → **Connect**: agentul deschide mTLS 1.3, nodul verifică allowlist-ul în PostgreSQL, apoi rulează handshake-ul AHPQ în șase mesaje și nodul acordă lease-ul. Harta și panoul redau pas cu pas exact ce a înregistrat nodul (momente, suita și grupul TLS, identitatea, mesajele). **Disconnect** / **Disconnect all** închid sesiunile și readuc agenții în standby.
 
+Panoul unui endpoint are două file. **Connection**: pașii conectării și istoricul (click pe un rând îl redă pe hartă). **Integrity**: arborele Merkle al directorului monitorizat, recalculat în browser din manifestul agentului și comparat cu baseline-ul aprobat (drumul de la o frunză schimbată la rădăcină apare cu roșu), plus răspunsul la incident pas cu pas: detectat → izolat → restaurare → sesiune nouă → remediat → reintegrare. Numai pasul curent are buton; nodul poate refuza orice cerere. **Try resource** face `GET /protected` cu certificatul dispozitivului; decizia apare pe hartă ca o linie temporară spre resursa protejată.
+
 Consola merge numai prin `npm run dev` sau `npm run preview`, ca același utilizator OS care a pornit laboratorul: puntea este un plugin Vite care vorbește cu socket-urile Unix (0600) ale nodurilor și agenților.
 
 ```bash
@@ -36,7 +38,11 @@ Schimbul în șase mesaje este redat pas cu pas din ce a înregistrat nodul (num
 
 Citirile cer aceeași origine pe o adresă locală. Acțiunile cer în plus token-ul sesiunii (generat la pornirea serverului, livrat numai aceleiași origini), JSON și o țintă din `backend/config/demo/lab.json`. Nu există execuție de comenzi arbitrare și nu se acceptă căi de fișiere: fiecare acțiune se traduce într-o operație administrativă existentă sau într-o etapă fixă a `securityctl lab` / `scripts/lab-proc.sh`.
 
-Connect, disconnect, disconnect all, sesiune nouă, Full Hybrid Rekey, probă de acces, modificarea unui fișier, fișier neașteptat, fixture USB, verificare URL, snapshot, restaurare, remedierea incidentelor, reintegrare, oprirea și pornirea unui nod, restaurare întreruptă (armare și repornirea agentului). Reintegrarea nu se aprobă niciodată automat; revocarea nu este disponibilă din consolă.
+Connect, disconnect, disconnect all, reset lab, injectarea unei probe de fișier, sesiune nouă, Full Hybrid Rekey, probă de acces, modificarea unui fișier, fișier neașteptat, fixture USB, verificare URL, snapshot, restaurare, remedierea incidentelor, reintegrare, oprirea și pornirea unui nod, restaurare întreruptă (armare și repornirea agentului). Reintegrarea nu se aprobă niciodată automat; revocarea nu este disponibilă din consolă.
+
+**Simulate** (fila Integrity) oferă probe inerte: un fișier normal (raport CSV, notițe), unul malițios (EICAR, script deghizat ca PDF, binar mascat ca CSV) și modificarea unui fișier protejat. Agentul analizează fișierul, iar secțiunea **File analysis** redă exact ce a raportat, pas cu pas: detectat → verificări OWASP → reputația hash-ului → reguli YARA → verdict cu tehnicile MITRE ATT&CK → izolare pe agent → decizia nodului. Explicațiile și sursa fiecărei reguli stau în tooltip. În arborele Merkle, un fișier nou și curat apare punctat, nu ca alertă.
+
+**Reset lab** (bara de sus) cere confirmarea la al doilea click și rulează etapa fixă `scripts/lab-proc.sh reset`. Rezultatul: toți agenții neconectați, cu fișierele curate, coada goală și incidentele închise. Fiecare dispozitiv rămâne `pending` până la următorul Connect, când nodul verifică din nou baseline-ul aprobat.
 
 ## Prezentare
 

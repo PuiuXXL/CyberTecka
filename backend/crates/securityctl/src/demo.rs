@@ -1,14 +1,15 @@
 //! Scenariile demo reproductibile (etapa 7). Fiecare pas afiseaza `PASS` sau
 //! `FAIL`; orice esec intoarce exit code nenul.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use security_common::admin::{AgentRequest, AgentResponse, DeviceStatus, NodeRequest, NodeResponse};
 use security_common::fsafe::SafeDir;
+use security_common::limits::MAX_FILE_SIZE;
 use security_common::msg::Hex32;
 use security_common::snapshot;
 
@@ -310,6 +311,152 @@ pub fn inject_extra_file(lab: &Lab, agent: &str) -> Result<&'static str> {
         b"#!/bin/sh\necho inert demo payload\n",
     )?;
     Ok(EXTRA_PATH)
+}
+
+/// Etapa individuala: o proba din lista inchisa (`samples`), scrisa atomic,
+/// cu mod 0644, in directorul demo al agentului. Analiza o face agentul.
+pub fn inject_sample(lab: &Lab, agent: &str, id: &str) -> Result<&'static crate::samples::Sample> {
+    let sample = crate::samples::find(id).ok_or_else(|| {
+        let known: Vec<&str> = crate::samples::SAMPLES.iter().map(|s| s.id).collect();
+        Error::Usage(format!("unknown sample '{id}' (known: {})", known.join(", ")))
+    })?;
+    let dir = SafeDir::open(&lab.agent(agent)?.monitored_dir)?;
+    dir.write_file_atomic(sample.path, &sample.content())?;
+    Ok(sample)
+}
+
+/// Fisierele unui fixture: (cale relativa, continut).
+type FixtureFiles = Vec<(String, Vec<u8>)>;
+
+/// Fisierele fixture-ului curat si radacina lor Merkle.
+fn clean_fixture(fixtures: &Path) -> Result<(FixtureFiles, Hex32)> {
+    let dir = SafeDir::open(fixtures)?;
+    let root = Hex32(snapshot::manifest(&dir)?.root());
+    let files = dir
+        .list_files()?
+        .into_iter()
+        .map(|p| {
+            let data = dir.read_file(&p, MAX_FILE_SIZE)?;
+            Ok((p, data))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((files, root))
+}
+
+/// Intrarile de sub `root/rel`, fara a urma symlink-uri: frunzele (cu `true`
+/// pentru fisier regulat) si directoarele, in post-ordine.
+fn walk(root: &Path, rel: &str, leaves: &mut Vec<(String, bool)>, dirs: &mut Vec<String>) -> Result<()> {
+    for e in std::fs::read_dir(root.join(rel))? {
+        let e = e?;
+        let name = e
+            .file_name()
+            .into_string()
+            .map_err(|n| Error::Failed(format!("non-UTF-8 name {n:?} in the demo directory")))?;
+        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        // `file_type` nu urmeaza symlink-urile: un symlink spre director ramane frunza.
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            walk(root, &path, leaves, dirs)?;
+            dirs.push(path);
+        } else {
+            leaves.push((path, ft.is_file()));
+        }
+    }
+    Ok(())
+}
+
+/// Readuce un director demo la fixture-ul curat: sterge orice intrare in plus
+/// (inclusiv symlink-uri si fisiere speciale, fara a le urma) si rescrie numai
+/// fisierele care difera. Intoarce `(rescrise, sterse)`.
+fn reset_files(monitored: &Path, fixture: &[(String, Vec<u8>)]) -> Result<(Vec<String>, Vec<String>)> {
+    let dir = SafeDir::create(monitored)?;
+    let wanted: BTreeMap<&str, &[u8]> = fixture.iter().map(|(p, d)| (p.as_str(), d.as_slice())).collect();
+    let (mut leaves, mut dirs) = (Vec::new(), Vec::new());
+    walk(monitored, "", &mut leaves, &mut dirs)?;
+    let mut removed = Vec::new();
+    for (path, regular) in leaves {
+        if !(regular && wanted.contains_key(path.as_str())) {
+            dir.remove_file(&path)?;
+            removed.push(path);
+        }
+    }
+    // Directoarele goale care nu tin fisiere din fixture (post-ordine: copiii primii).
+    let keep: BTreeSet<&str> = wanted
+        .keys()
+        .flat_map(|p| p.match_indices('/').map(move |(i, _)| &p[..i]))
+        .collect();
+    for d in dirs.iter().filter(|d| !keep.contains(d.as_str())) {
+        let _ = std::fs::remove_dir(monitored.join(d));
+    }
+    let mut written = Vec::new();
+    for (path, data) in wanted {
+        if dir.read_file(path, MAX_FILE_SIZE).ok().as_deref() != Some(data) {
+            dir.write_file_atomic(path, data)?;
+            written.push(path.to_string());
+        }
+    }
+    Ok((written, removed))
+}
+
+/// `lab reset`: readuce laboratorul la starea de dupa `demo-up`. Pentru fiecare
+/// agent: sesiunea inchisa (standby), directorul demo egal cu fixture-ul curat,
+/// coada locala golita; pe nod, incidentele inchise, comenzile expirate si
+/// starea `pending`. `trusted` revine numai dupa ce nodul vede din nou
+/// baseline-ul aprobat, la primul heartbeat dupa `connect`.
+pub async fn lab_reset(lab: &Lab) -> Result<serde_json::Value> {
+    let fixtures = lab.fixtures_dir.clone();
+    let (fixture, expected) = tokio::task::spawn_blocking(move || clean_fixture(&fixtures))
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))??;
+    let mut out = Vec::new();
+    for a in &lab.agents {
+        let name = a.name.clone();
+        match client::agent(lab, &name, &AgentRequest::Disconnect).await? {
+            AgentResponse::Link { .. } => {}
+            AgentResponse::Error { message } => return Err(Error::Failed(format!("{name}: {message}"))),
+            other => return Err(Error::Failed(format!("{name}: unexpected answer {other:?}"))),
+        }
+        // Sesiunea se inchide inainte de orice schimbare: nimic nu mai pleaca spre nod.
+        wait_until(&format!("{name} disconnected"), Duration::from_secs(20), || async {
+            match client::agent(lab, &name, &AgentRequest::Status).await? {
+                AgentResponse::Status {
+                    node: None,
+                    connecting_to: None,
+                    ..
+                } => Ok(Some(())),
+                _ => Ok(None),
+            }
+        })
+        .await?;
+        let (monitored, files): (PathBuf, _) = (a.monitored_dir.clone(), fixture.clone());
+        let (written, removed) = tokio::task::spawn_blocking(move || reset_files(&monitored, &files))
+            .await
+            .map_err(|e| Error::Failed(e.to_string()))??;
+        let (discarded, root) = match client::agent(lab, &name, &AgentRequest::LabReset).await? {
+            AgentResponse::LabReset {
+                discarded_events,
+                observed_root,
+            } => (discarded_events, observed_root),
+            AgentResponse::Error { message } => return Err(Error::Failed(format!("{name}: {message}"))),
+            other => return Err(Error::Failed(format!("{name}: unexpected answer {other:?}"))),
+        };
+        if root != Some(expected) {
+            return Err(Error::Failed(format!(
+                "{name}: the agent observes root {} after the reset, expected the clean fixture {}",
+                short(&root),
+                short(&Some(expected))
+            )));
+        }
+        let node = client::node_done(lab, &NodeRequest::LabReset { device: name.clone() }).await?;
+        out.push(serde_json::json!({
+            "agent": name,
+            "written": written,
+            "removed": removed,
+            "discarded_events": discarded,
+            "node": node,
+        }));
+    }
+    Ok(serde_json::Value::Array(out))
 }
 
 /// Modificare neaprobata (si, optional, un fisier in plus) -> carantina si acces refuzat.

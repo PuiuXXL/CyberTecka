@@ -9,6 +9,10 @@
 #       AHPQ_FAULT_INJECT=restore-after-first-file (cade dupa primul fisier restaurat)
 #   lab-proc.sh start-agent a2                  porneste agentul daca nu ruleaza
 #   lab-proc.sh state                           ce procese ruleaza (JSON)
+#   lab-proc.sh reset                           laboratorul ca dupa demo-up: nodurile, resursa si
+#       agentii pornesc daca lipsesc (un agent armat cu fault injection se reporneste normal),
+#       apoi `securityctl lab reset`: agenti neconectati, fisiere curate, cozi goale,
+#       incidente inchise, comenzi expirate, dispozitive `pending` pana la urmatorul connect
 source "$(dirname "$0")/lib.sh"
 
 known() {
@@ -18,6 +22,13 @@ known() {
         [ "$x" = "$want" ] && return 0
     done
     return 1
+}
+
+# Agentul ruleaza cu AHPQ_FAULT_INJECT (armat de `restart-agent --fault`)?
+fault_armed() {
+    local pid
+    pid="$(cat "$RUN_DIR/agent-$1.pid" 2>/dev/null)" || return 1
+    tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -q '^AHPQ_FAULT_INJECT='
 }
 
 op="${1:-}"
@@ -44,6 +55,23 @@ case "$op" in
         known "$target" "${AGENTS[@]}" || die "unknown agent"
         start_agent "$target"
         ;;
+    reset)
+        [ -z "$target" ] || die "reset takes no target"
+        start_db >/dev/null
+        for n in "${NODES[@]}"; do
+            start_node "$n" >/dev/null
+        done
+        start_proc demo-resource "$BIN/demo-resource" --config config/demo/demo-resource.json >/dev/null
+        for a in "${AGENTS[@]}"; do
+            if ! is_running "agent-$a" || fault_armed "$a"; then
+                stop_proc "agent-$a" >/dev/null
+                AHPQ_AGENT_STANDBY=1 start_agent "$a" >/dev/null
+            fi
+        done
+        ctl demo wait-ready --standby --timeout 60 >/dev/null
+        ctl lab reset >/dev/null
+        log "lab reset: ${#AGENTS[@]} agents in standby with clean files; incidents closed; trusted again after Connect"
+        ;;
     state)
         out="{"
         sep=""
@@ -59,6 +87,6 @@ case "$op" in
         echo "$out}"
         ;;
     *)
-        die "usage: lab-proc.sh start-node|restart-agent|start-agent|state [target] [--fault]"
+        die "usage: lab-proc.sh start-node|restart-agent|start-agent|state|reset [target] [--fault]"
         ;;
 esac

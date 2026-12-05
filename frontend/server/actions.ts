@@ -19,6 +19,7 @@ export const DEVICE_ACTIONS = [
   "reintegrate",
   "tamper",
   "add_file",
+  "inject_file",
   "usb",
   "url",
   "access",
@@ -27,18 +28,25 @@ export const DEVICE_ACTIONS = [
 ] as const;
 export const NODE_ACTIONS = ["stop_node", "start_node"] as const;
 /** Actiuni pe tot laboratorul, fara tinta: lista lor este fixa. */
-export const LAB_ACTIONS = ["disconnect_all"] as const;
+export const LAB_ACTIONS = ["disconnect_all", "reset_all"] as const;
 
 export type DeviceAction = (typeof DEVICE_ACTIONS)[number];
 export type NodeAction = (typeof NODE_ACTIONS)[number];
 export type LabWideAction = (typeof LAB_ACTIONS)[number];
 
+/** Probele inerte din `securityctl` (`crates/securityctl/src/samples.rs`): lista inchisa. */
+export const FILE_SAMPLES = ["report", "notes", "eicar", "invoice_script", "masqueraded_binary"] as const;
+export type FileSample = (typeof FILE_SAMPLES)[number];
+
 export type LabAction =
-  | { action: Exclude<DeviceAction, "usb" | "url">; device: string }
+  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file">; device: string }
+  | { action: "inject_file"; device: string; sample: FileSample }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeAction; node: string }
-  | { action: LabWideAction };
+  // Un membru per actiune: altfel TypeScript nu restrange uniunea dupa `action`.
+  | { action: "disconnect_all" }
+  | { action: "reset_all" };
 
 export const MAX_URL = 2048;
 const USB_FIXTURES = ["unknown", "allowed"] as const;
@@ -49,7 +57,7 @@ const isOneOf = <T extends string>(list: readonly T[], v: unknown): v is T => ty
 export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): { ok: true; value: LabAction } | { ok: false; error: string } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return { ok: false, error: "body must be a JSON object" };
   const b = body as Record<string, unknown>;
-  const allowed = new Set(["action", "device", "node", "fixture", "url"]);
+  const allowed = new Set(["action", "device", "node", "fixture", "url", "sample"]);
   for (const k of Object.keys(b)) if (!allowed.has(k)) return { ok: false, error: `unknown field '${k}'` };
 
   if (isOneOf(LAB_ACTIONS, b.action)) {
@@ -58,7 +66,8 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
   }
   if (isOneOf(NODE_ACTIONS, b.action)) {
     if (!lab.nodes.some((n) => n.name === b.node)) return { ok: false, error: "unknown node" };
-    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for a node action" };
+    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined || b.sample !== undefined)
+      return { ok: false, error: "unexpected field for a node action" };
     return { ok: true, value: { action: b.action, node: b.node as string } };
   }
   if (!isOneOf(DEVICE_ACTIONS, b.action)) return { ok: false, error: "unknown action" };
@@ -66,6 +75,12 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
   if (b.node !== undefined) return { ok: false, error: "unexpected field for a device action" };
   const device = b.device as string;
 
+  if (b.action === "inject_file") {
+    if (!isOneOf(FILE_SAMPLES, b.sample)) return { ok: false, error: "unknown sample" };
+    if (b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for this action" };
+    return { ok: true, value: { action: "inject_file", device, sample: b.sample } };
+  }
+  if (b.sample !== undefined) return { ok: false, error: "unexpected field 'sample'" };
   if (b.action === "usb") {
     if (!isOneOf(USB_FIXTURES, b.fixture)) return { ok: false, error: "fixture must be 'unknown' or 'allowed'" };
     if (b.url !== undefined) return { ok: false, error: "unexpected field 'url'" };
@@ -115,8 +130,8 @@ async function securityctl(lab: Lab, args: string[]): Promise<{ ok: boolean; mes
   }
 }
 
-async function labProc(lab: Lab, args: string[]): Promise<{ ok: boolean; message: string }> {
-  const r = await run("bash", [path.join(lab.backend, "scripts", "lab-proc.sh"), ...args], lab.backend, 120_000);
+async function labProc(lab: Lab, args: string[], timeoutMs = 120_000): Promise<{ ok: boolean; message: string }> {
+  const r = await run("bash", [path.join(lab.backend, "scripts", "lab-proc.sh"), ...args], lab.backend, timeoutMs);
   const text = lastLine(r.code === 0 ? r.stdout : `${r.stdout}\n${r.stderr}`).replace(/^\[\d\d:\d\d:\d\d\] /, "");
   return { ok: r.code === 0, message: text || (r.code === 0 ? "done" : `lab-proc exited with ${r.code}`) };
 }
@@ -155,6 +170,11 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
         data: replies,
       });
     }
+    if (a.action === "reset_all") {
+      // Etapa fixa: procesele lipsa pornesc, apoi `securityctl lab reset` (agenti in standby,
+      // fisiere curate, cozi goale, incidente inchise, dispozitive `pending` pana la connect).
+      return done(await labProc(lab, ["reset"], 180_000));
+    }
     if ("node" in a) {
       if (a.action === "stop_node") return done(await securityctl(lab, ["lab", "stop-node", "--node", a.node]));
       return done(await labProc(lab, ["start-node", a.node]));
@@ -190,6 +210,8 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
         return done(await securityctl(lab, ["lab", "tamper", "--agent", a.device]));
       case "add_file":
         return done(await securityctl(lab, ["lab", "add-file", "--agent", a.device]));
+      case "inject_file":
+        return done(await securityctl(lab, ["lab", "inject-file", "--agent", a.device, "--sample", a.sample]));
       case "access":
         return done(await securityctl(lab, ["lab", "access", "--agent", a.device]));
       case "arm_restore_fault":

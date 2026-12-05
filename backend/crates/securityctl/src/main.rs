@@ -15,14 +15,18 @@
 //!   demo url-check --agent a3 --url URL
 //!   demo failover --stop-node node-a
 //!   lab tamper|add-file|access --agent a1      (o singura etapa, raspuns JSON)
+//!   lab inject-file --agent a1 --sample ID     (proba inerta: report|notes|eicar|invoice_script|masqueraded_binary)
 //!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
 //!   lab connect|disconnect --agent a1|all      (modul legaturii agentului, raspuns JSON)
+//!   lab reset                                  (toti agentii: standby, fisiere curate, coada goala;
+//!                                               pe nod: incidente inchise, comenzi expirate, pending)
 //! ```
 
 mod client;
 mod demo;
 mod lab;
 mod pki;
+mod samples;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -181,6 +185,15 @@ async fn run(args: Args) -> Result<()> {
             );
             Ok(())
         }
+        ("lab", "inject-file") => {
+            let agent = args.req("--agent")?;
+            let sample = demo::inject_sample(&lab, &agent, &args.req("--sample")?)?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "sample": sample.id, "path": sample.path, "expected": sample.expected })
+            );
+            Ok(())
+        }
         ("lab", "access") => {
             let agent = args.req("--agent")?;
             let (code, body) = client::access(&lab, &agent).await?;
@@ -190,6 +203,11 @@ async fn run(args: Args) -> Result<()> {
         }
         ("lab", verb @ ("connect" | "disconnect")) => {
             let agents = demo::link(&lab, &args.req("--agent")?, verb == "connect").await?;
+            println!("{}", serde_json::json!({ "agents": agents }));
+            Ok(())
+        }
+        ("lab", "reset") => {
+            let agents = demo::lab_reset(&lab).await?;
             println!("{}", serde_json::json!({ "agents": agents }));
             Ok(())
         }

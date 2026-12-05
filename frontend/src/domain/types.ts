@@ -96,6 +96,8 @@ export interface FileChange {
 export interface IncidentView {
   id: string;
   kind: string;
+  /** Evenimentul care l-a deschis. */
+  eventId: string;
   openedAt: number;
   resolvedAt?: number;
   resolvedBy?: string;
@@ -115,6 +117,38 @@ export interface RestoreView {
   sentAt?: number;
   completedAt?: number;
   removed: string[];
+}
+
+export type FileVerdict = "clean" | "suspicious" | "malicious";
+export type ScanStage = "owasp" | "hash" | "yara";
+
+/** O verificare din analiza unui fisier (`ScanCheck`). */
+export interface ScanCheck {
+  stage: ScanStage;
+  id: string;
+  title: string;
+  passed: boolean;
+  /** Severitatea daca verificarea esueaza. */
+  severity: FileVerdict;
+  reference: string;
+  mitre?: string;
+  detail?: string;
+}
+
+/** Analiza unui fisier nou sau modificat, raportata de agent (`EventKind::FileScan`). */
+export interface FileScanView {
+  eventId: string;
+  occurredAt: number;
+  receivedAt: number;
+  path: string;
+  change: "added" | "modified";
+  size: number;
+  sha256: string;
+  verdict: FileVerdict;
+  checks: ScanCheck[];
+  /** Mutat de agent in seiful lui de carantina. */
+  contained: boolean;
+  ruleset: string;
 }
 
 export interface DeviceDetail {
@@ -147,6 +181,8 @@ export interface DeviceDetail {
   restore?: RestoreView;
   /** Preconditiile de reintegrare neindeplinite; lipsa = dispozitivul nu este blocat. */
   reintegrationBlockers?: string[];
+  /** Ultimele analize de fisiere, cele mai recente intai (de la ultima resetare). */
+  fileScans: FileScanView[];
 }
 
 // --- Fluxul de evenimente ---

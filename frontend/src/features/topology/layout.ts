@@ -5,7 +5,7 @@
 
 import type { Edge, Node } from "@xyflow/react";
 import { FLOW_STEPS } from "@/domain/connection";
-import { RESOURCE_ID, STORE_ID, type EndpointDevice, type SystemSnapshot, type Tone } from "@/domain/types";
+import { RESOURCE_ID, STORE_ID, type AccessObservation, type EndpointDevice, type SystemSnapshot, type Tone } from "@/domain/types";
 import { CONNECT_REQUEST_MS, type Flow } from "@/store/console";
 
 export const QUARANTINE_ID = "quarantine";
@@ -30,26 +30,41 @@ export type ZoneData = { kind: "overlay" | "services"; width: number; height: nu
 export type LinkData = {
   a: string;
   b: string;
-  kind: "session" | "infra" | "quarantine" | "failover";
+  kind: "session" | "infra" | "quarantine" | "failover" | "access";
   /** `connecting`: cerere sau handshake in curs (sau redarea lui). */
   status: "active" | "down" | "idle" | "connecting";
   /** Canalul unui dispozitiv blocat ramane deschis, dar nu mai este povestea principala. */
   muted?: boolean;
   tone?: Tone;
   deviceId?: string;
+  /** Proba de acces: decizia resursei si culoarul orizontal, sub zone. */
+  granted?: boolean;
+  label?: string;
+  laneY?: number;
 };
 
 const stack = (count: number, gap: number) => count * CARD.h + Math.max(0, count - 1) * gap;
 
-export function buildNodes(deviceIds: string[], nodeIds: string[]): Node[] {
-  const endpointsH = stack(deviceIds.length, ENDPOINT_GAP);
-  const overlayH = ZONE.head + stack(nodeIds.length, NODE_GAP) + CARD_GAP + CARD.h + ZONE.pad;
+/** Geometria comuna a nodurilor si a muchiilor (culoarul probei de acces). */
+function frame(deviceCount: number, nodeCount: number) {
+  const endpointsH = stack(deviceCount, ENDPOINT_GAP);
+  const overlayH = ZONE.head + stack(nodeCount, NODE_GAP) + CARD_GAP + CARD.h + ZONE.pad;
   const servicesH = ZONE.head + stack(2, CARD_GAP) + ZONE.pad;
-  const mid = Math.max(endpointsH, overlayH, servicesH) / 2;
+  const height = Math.max(endpointsH, overlayH, servicesH);
+  const mid = height / 2;
+  return {
+    endpointsTop: mid - endpointsH / 2,
+    overlayTop: mid - overlayH / 2,
+    overlayH,
+    servicesTop: mid - servicesH / 2,
+    servicesH,
+    /** Sub toate zonele: drumul probei de acces nu trece peste carduri. */
+    laneY: height + 30,
+  };
+}
 
-  const endpointsTop = mid - endpointsH / 2;
-  const overlayTop = mid - overlayH / 2;
-  const servicesTop = mid - servicesH / 2;
+export function buildNodes(deviceIds: string[], nodeIds: string[]): Node[] {
+  const { endpointsTop, overlayTop, overlayH, servicesTop, servicesH } = frame(deviceIds.length, nodeIds.length);
   const nodesTop = overlayTop + ZONE.head;
   const quarantineTop = nodesTop + stack(nodeIds.length, NODE_GAP) + CARD_GAP;
 
@@ -83,8 +98,13 @@ export interface LinkContext {
   flows: Record<string, Flow & { node?: string }>;
   /** Cererile `connect` din consola, inca fara admitere observata. */
   connectRequests: Record<string, number>;
+  /** Ultima decizie a resursei protejate, per dispozitiv. */
+  access: Record<string, AccessObservation>;
   now: number;
 }
+
+/** Cat timp ramane pe harta o decizie de acces. */
+export const ACCESS_VISIBLE_MS = 10_000;
 
 /**
  * Canalul unui endpoint, daca exista unul de desenat:
@@ -166,6 +186,31 @@ export function buildEdges(s: SystemSnapshot, ctx: LinkContext): Edge<LinkData>[
       type: "link",
       data: { a: n.id, b: STORE_ID, kind: "infra", status: n.status === "online" && s.database === "online" ? "idle" : "down" },
     });
+
+  // Proba de acces: endpoint → resursa protejata, direct (mTLS cu certificatul dispozitivului).
+  const { laneY } = frame(s.devices.length, s.nodes.length);
+  for (const d of s.devices) {
+    const obs = ctx.access[d.id];
+    if (!obs || ctx.now - obs.at > ACCESS_VISIBLE_MS) continue;
+    edges.push({
+      id: `access:${d.id}`,
+      source: d.id,
+      sourceHandle: "left",
+      target: RESOURCE_ID,
+      targetHandle: "in",
+      type: "link",
+      data: {
+        a: d.id,
+        b: RESOURCE_ID,
+        kind: "access",
+        status: "active",
+        granted: obs.granted,
+        label: obs.granted ? "granted" : "denied",
+        laneY,
+        deviceId: d.id,
+      },
+    });
+  }
 
   edges.push({
     id: "db:resource",

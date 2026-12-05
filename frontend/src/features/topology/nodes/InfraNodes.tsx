@@ -45,6 +45,7 @@ export const ResourceNode = memo(function ResourceNode() {
   return (
     <>
       <Handle type="source" position={Position.Top} />
+      <Handle id="in" type="target" position={Position.Bottom} />
       <Card icon={<FileLock />} title="Protected resource" {...focus}>
         {name ? (
           <>

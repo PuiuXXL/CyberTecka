@@ -1,7 +1,7 @@
 // Raspunsurile puntii (`server/adminBridge.ts`) → modelul consolei.
 // Regula: o valoare pe care backend-ul nu a raportat-o ramane `undefined`.
 
-import type { DeviceDetail, EndpointDevice, ManifestEntry, RestoreView, SecurityState, SystemSnapshot } from "@/domain/types";
+import type { DeviceDetail, EndpointDevice, FileScanView, ManifestEntry, RestoreView, ScanCheck, SecurityState, SystemSnapshot } from "@/domain/types";
 
 /** Forma exacta a `security_common::admin::DeviceStatus`. */
 export interface DeviceStatusDto {
@@ -121,6 +121,7 @@ interface DetailDto {
   incidents: {
     incident_id: string;
     kind: string;
+    event_id: string;
     created_at: string;
     resolved_at: string | null;
     resolved_by: string | null;
@@ -140,6 +141,22 @@ interface DetailDto {
     removed: string[];
   };
   reintegration_blockers: string[] | null;
+  /** Lipseste la un nod mai vechi. */
+  file_scans?: {
+    event_id: string;
+    occurred_at: string;
+    received_at: string;
+    event: {
+      path: string;
+      change: FileScanView["change"];
+      size: number;
+      sha256: string;
+      verdict: FileScanView["verdict"];
+      checks: (Omit<ScanCheck, "mitre" | "detail"> & { mitre: string | null; detail: string | null })[];
+      contained: boolean;
+      ruleset: string;
+    };
+  }[];
 }
 
 export interface BridgeDetailDto {
@@ -185,6 +202,7 @@ export function mapDetail(dto: BridgeDetailDto, deviceId: string, now: number): 
     incidents: d.incidents.map((i) => ({
       id: i.incident_id,
       kind: i.kind,
+      eventId: i.event_id,
       openedAt: Date.parse(i.created_at),
       resolvedAt: ts(i.resolved_at),
       resolvedBy: opt(i.resolved_by),
@@ -206,5 +224,18 @@ export function mapDetail(dto: BridgeDetailDto, deviceId: string, now: number): 
         }
       : undefined,
     reintegrationBlockers: opt(d.reintegration_blockers),
+    fileScans: (d.file_scans ?? []).map((f) => ({
+      eventId: f.event_id,
+      occurredAt: Date.parse(f.occurred_at),
+      receivedAt: Date.parse(f.received_at),
+      path: f.event.path,
+      change: f.event.change,
+      size: f.event.size,
+      sha256: f.event.sha256,
+      verdict: f.event.verdict,
+      checks: f.event.checks.map((c) => ({ ...c, mitre: opt(c.mitre), detail: opt(c.detail) })),
+      contained: f.event.contained,
+      ruleset: f.event.ruleset,
+    })),
   };
 }

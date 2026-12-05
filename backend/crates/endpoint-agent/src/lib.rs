@@ -2,7 +2,8 @@
 //!
 //! Agentul de endpoint (Alice): identitate stabila persistata, conexiune
 //! mTLS + AHPQ catre unul din cele doua noduri autorizate, coada locala
-//! persistenta, monitorizarea directorului demo (Merkle), snapshot/restore,
+//! persistenta, monitorizarea directorului demo (Merkle) cu analiza fisierelor
+//! noi (OWASP, reputatia hash-ului, YARA), snapshot/restore,
 //! senzori USB si URL, administrare locala prin socket Unix privat.
 
 #![forbid(unsafe_code)]
@@ -13,6 +14,7 @@ pub mod fault;
 pub mod fim;
 pub mod identity;
 pub mod local;
+pub mod scan;
 pub mod session;
 pub mod store;
 pub mod transfer;
@@ -59,6 +61,8 @@ pub struct Agent {
     pub store: store::Store,
     /// Blocklist-ul URL.
     pub blocklist: url_check::Blocklist,
+    /// Analiza fisierelor noi sau modificate (OWASP, hash, YARA).
+    pub scanner: Arc<scan::Scanner>,
     /// Radacina Merkle observata.
     pub observed_root: Mutex<Option<Hex32>>,
     /// Legatura curenta.
@@ -83,6 +87,8 @@ impl Agent {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let store = store::Store::open(&cfg.state_dir.join("queue.db")).await?;
         let blocklist = url_check::Blocklist::load(&cfg.url_blocklist)?;
+        let scanner = Arc::new(scan::Scanner::load(&cfg.scan_dir)?);
+        tracing::info!(ruleset = %scanner.ruleset(), "file analysis ready");
         let mode = if standby {
             LinkMode::Standby
         } else {
@@ -94,6 +100,7 @@ impl Agent {
             identity,
             store,
             blocklist,
+            scanner,
             observed_root: Mutex::new(None),
             link: Mutex::new(LinkStatus::default()),
             wake: Notify::new(),

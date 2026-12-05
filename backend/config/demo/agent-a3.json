@@ -11,5 +11,6 @@
   ],
   "usb_allowlist": [ { "vendor_id": "046d", "product_id": "c52b" } ],
   "url_blocklist": "config/demo/url-blocklist.json",
+  "scan_dir": "config/demo/scan",
   "usb_monitor": true
 }

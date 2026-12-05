@@ -10,10 +10,10 @@ export const HEARTBEAT_MS = 5_000;
 export const LEASE_TTL_MS = 15_000;
 
 export const STATE_META: Record<SecurityState, { label: string; tone: Tone; meaning: string }> = {
-  pending: { label: "Pending", tone: "neutral", meaning: "Enrolled; waiting for an approved baseline." },
+  pending: { label: "Pending", tone: "neutral", meaning: "Not verified yet: trusted once the node sees the approved baseline in a heartbeat, after Connect." },
   trusted: { label: "Trusted", tone: "trusted", meaning: "Approved baseline, no open incident." },
-  suspicious: { label: "Suspicious", tone: "suspicious", meaning: "Unknown USB device or blocklisted URL; the demo resource denies access." },
-  quarantined: { label: "Quarantined", tone: "quarantined", meaning: "Unapproved change in the protected directory; the demo resource denies access." },
+  suspicious: { label: "Suspicious", tone: "suspicious", meaning: "Suspicious file, unknown USB device or blocklisted URL; the demo resource denies access." },
+  quarantined: { label: "Quarantined", tone: "quarantined", meaning: "Malicious file, or an approved file changed or removed; the demo resource denies access." },
   recovering: { label: "Recovering", tone: "recovering", meaning: "Restore requested; blocked until administrative reintegration." },
 };
 

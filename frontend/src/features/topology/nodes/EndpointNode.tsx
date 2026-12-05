@@ -49,6 +49,7 @@ function EndpointNodeImpl({ data }: NodeProps<Node<TopologyNodeData>>) {
   return (
     <>
       <Handle type="source" position={Position.Right} />
+      <Handle id="left" type="source" position={Position.Left} />
       {/* Un singur inel la schimbarea starii, apoi nimic. */}
       <motion.span
         key={`${d.state}-${link}`}

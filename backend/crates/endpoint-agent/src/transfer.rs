@@ -135,7 +135,7 @@ pub struct RestoreSpec {
     pub total_size: u64,
 }
 
-fn staging_dir(agent: &Agent, command_id: Uuid) -> PathBuf {
+pub(crate) fn staging_dir(agent: &Agent, command_id: Uuid) -> PathBuf {
     agent.state_path("restore").join(command_id.to_string())
 }
 

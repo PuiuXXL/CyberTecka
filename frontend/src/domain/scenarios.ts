@@ -13,6 +13,7 @@ export type DeviceActionId =
   | "reintegrate"
   | "tamper"
   | "add_file"
+  | "inject_file"
   | "usb"
   | "url"
   | "access"
@@ -20,10 +21,62 @@ export type DeviceActionId =
   | "restart_agent";
 
 export type NodeActionId = "stop_node" | "start_node";
-export type LabActionId = "disconnect_all";
+export type LabActionId = "disconnect_all" | "reset_all";
+
+export type FileSampleId = "report" | "notes" | "eicar" | "invoice_script" | "masqueraded_binary";
+
+export interface FileSampleInfo {
+  id: FileSampleId;
+  label: string;
+  path: string;
+  /** Ce ar trebui sa decida analiza agentului. */
+  expected: "clean" | "suspicious" | "malicious";
+  /** Ce contine proba si ce ar trebui sa prinda analiza. */
+  about: string;
+}
+
+/** Probele inerte din `securityctl` (`samples.rs`); aceleasi id-uri ca in punte. */
+export const FILE_SAMPLES: FileSampleInfo[] = [
+  {
+    id: "report",
+    label: "Quarterly report",
+    path: "data/q4-report.csv",
+    expected: "clean",
+    about: "A plain CSV export in the data folder. Every check should pass: the device stays trusted.",
+  },
+  {
+    id: "notes",
+    label: "Meeting notes",
+    path: "data/meeting-notes.txt",
+    expected: "clean",
+    about: "A short text file in the data folder. Every check should pass: the device stays trusted.",
+  },
+  {
+    id: "eicar",
+    label: "EICAR test file",
+    path: "data/eicar-test.txt",
+    expected: "malicious",
+    about: "The industry-standard, harmless anti-malware test file. Its hash is on the local reputation list and a YARA rule matches it.",
+  },
+  {
+    id: "invoice_script",
+    label: "Disguised script",
+    path: "data/invoice-2026.pdf.sh",
+    expected: "malicious",
+    about: "A shell script named like a PDF, with a download-and-execute line and a reverse shell to a .invalid host. Inert text, never executed.",
+  },
+  {
+    id: "masqueraded_binary",
+    label: "Masqueraded binary",
+    path: "data/records-backup.csv",
+    expected: "suspicious",
+    about: "An ELF header with a UPX marker saved as .csv. Not a real program: the signature check and a packing rule flag it.",
+  },
+];
 
 export type ActionRequest =
-  | { action: Exclude<DeviceActionId, "usb" | "url">; device: string }
+  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file">; device: string }
+  | { action: "inject_file"; device: string; sample: FileSampleId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeActionId; node: string }
@@ -69,6 +122,12 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
     cli: "securityctl lab disconnect --agent all",
     group: "channel",
   },
+  reset_all: {
+    label: "Reset lab",
+    does: "Brings every endpoint back to its starting point: sessions closed, clean demo files, local queues emptied, incidents closed, pending commands expired. Each device is pending until its next Connect, when the node checks the approved baseline again and marks it trusted.",
+    cli: "./scripts/lab-proc.sh reset",
+    group: "process",
+  },
   reconnect: {
     label: "Start a fresh session",
     does: "The node asks the agent to close the session and open a new mTLS connection with a new AHPQ handshake.",
@@ -91,6 +150,12 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
     label: "Tamper with a file",
     does: "Appends one harmless line to config/app.conf in this agent's demo directory.",
     cli: "securityctl lab tamper --agent {t}",
+    group: "inject",
+  },
+  inject_file: {
+    label: "Drop a file",
+    does: "Writes one inert lab sample into this agent's demo directory. The agent analyses it (OWASP checks, hash reputation, YARA rules) and the node decides from the verdict.",
+    cli: "securityctl lab inject-file --agent {t} --sample <id>",
     group: "inject",
   },
   add_file: {

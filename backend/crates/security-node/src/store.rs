@@ -436,6 +436,7 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
         EventKind::ScanFailed { .. } => "scan_failed",
         EventKind::Usb { .. } => "usb",
         EventKind::Url { .. } => "url",
+        EventKind::FileScan { .. } => "file_scan",
         EventKind::QueueOverflow { .. } => "queue_overflow",
     };
     let inserted = sqlx::query(
@@ -459,9 +460,20 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
                 .bind(f.device_id)
                 .fetch_all(&mut *tx)
                 .await?;
+        let base = baseline(&mut tx, f.device_id).await?;
+        let baseline_paths = match &base {
+            Some((_, snapshot_id, _)) => sqlx::query_scalar("SELECT path FROM snapshot_files WHERE snapshot_id = $1")
+                .bind(snapshot_id)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect(),
+            None => Default::default(),
+        };
         let view = DeviceView {
             state,
-            baseline_root: baseline(&mut tx, f.device_id).await?.map(|b| b.2),
+            baseline_root: base.map(|b| b.2),
+            baseline_paths,
             open_incident_kinds: open,
         };
         if let Decision::Incident { kind, new_state } = policy::decide(&view, &ev.event) {

@@ -215,6 +215,64 @@ revoked() {
 }
 step fault-injection "revocation -> access refused, session closed, no reconnect" revoked
 
+# Reset de laborator: procesele lipsa pornesc (agentul armat se reporneste normal),
+# fisierele revin la fixture, incidentele se inchid, toti agentii in standby si
+# `pending`; `trusted` numai dupa connect. Revocarea nu se anuleaza.
+lab_reset() {
+    bash "$BACKEND/scripts/lab-proc.sh" restart-agent a2 --fault || return 1
+    ctl lab add-file --agent a1 || return 1
+    ctl lab stop-node --node node-b || return 1
+    bash "$BACKEND/scripts/lab-proc.sh" reset || return 1
+    is_running node-b || return 1
+    if tr '\0' '\n' <"/proc/$(cat "$RUN_DIR/agent-a2.pid")/environ" | grep -q '^AHPQ_FAULT_INJECT='; then return 1; fi
+    [ ! -e "$T/.demo/agents/a1/monitored/dropper.sh" ] || return 1
+    local st a i
+    st="$(ctl demo status)"
+    echo "$st"
+    for a in a1 a2 a3; do
+        echo "$st" | grep -E "^$a " | grep -E ' pending +offline ' >/dev/null || return 1
+    done
+    ctl lab connect --agent a1 >/dev/null || return 1
+    ctl lab connect --agent a2 >/dev/null || return 1
+    for i in $(seq 1 30); do
+        st="$(ctl demo status)"
+        if echo "$st" | grep -E '^a1 .* trusted ' >/dev/null && echo "$st" | grep -E '^a2 .* trusted ' >/dev/null; then break; fi
+        sleep 1
+    done
+    echo "$st"
+    ctl access --agent a1 && ctl access --agent a2 && expect_fail ctl access --agent a3
+}
+step e2e "lab reset: clean files, incidents closed, pending until connect, revocation kept" lab_reset
+
+# Analiza fisierelor (politica v2): un fisier normal nu schimba starea; EICAR este
+# izolat de agent si duce la carantina; un binar mascat ca .csv este suspect.
+wait_device() {
+    local agent="$1" state="$2" i
+    for i in $(seq 1 30); do
+        ctl demo status | grep -E "^$agent .* $state " >/dev/null && return 0
+        sleep 1
+    done
+    ctl demo status
+    return 1
+}
+file_analysis() {
+    ctl lab inject-file --agent a1 --sample report || return 1
+    sleep 8
+    ctl demo status | grep -E '^a1 .* trusted ' >/dev/null || return 1
+    ctl access --agent a1 || return 1
+    ctl lab inject-file --agent a2 --sample eicar || return 1
+    wait_device a2 quarantined || return 1
+    [ ! -e "$T/.demo/agents/a2/monitored/data/eicar-test.txt" ] || return 1
+    ls "$T/.demo/agents/a2/state/quarantine/" | grep -- 'eicar-test.txt' >/dev/null || return 1
+    expect_fail ctl access --agent a2 || return 1
+    ctl lab inject-file --agent a1 --sample masqueraded_binary || return 1
+    wait_device a1 suspicious || return 1
+    [ -e "$T/.demo/agents/a1/monitored/data/records-backup.csv" ] || return 1
+    expect_fail ctl access --agent a1 || return 1
+    grep -h 'file analysed' "$LOG_DIR"/agent-a1.log "$LOG_DIR"/agent-a2.log | tail -3
+}
+step e2e "file analysis: clean file stays trusted, EICAR contained + quarantined, masqueraded binary suspicious" file_analysis
+
 # USB real (udev/uevent): adaptorul ruleaza; testul cu hardware fizic este separat.
 if usb_line="$(grep "USB uevent monitor listening" "$LOG_DIR/agent-a1.log" | tail -1)" && [ -n "$usb_line" ]; then
     usb_source="$(echo "$usb_line" | grep -o 'source="[^"]*"' | head -1)"

@@ -16,6 +16,18 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
 | 5 Politică și serviciu protejat | DONE | |
 | 6 USB și phishing | DONE, cu NOT RUN | adaptor udevd (rezervă: kernel); testul cu dispozitiv fizic NOT RUN; ClamAV (opțional) neimplementat |
 | 7 Comenzi, teste, livrare | DONE | harness 24/24 PASS (Docker) |
+| Extensie: reset de laborator | DONE | `lab-proc.sh reset` / `securityctl lab reset`; pas nou în harness |
+| Extensie: analiza fișierelor (politica v2) | DONE | OWASP + hash local + YARA-X în agent, verdict `FileScan`, izolare în seif; pas nou în harness |
+
+## Extensii după MVP (2026-12-05)
+
+- **Reset de laborator.** `scripts/lab-proc.sh reset` pornește procesele lipsă și repornește normal un agent armat cu fault injection. Apoi `securityctl lab reset` lasă fiecare agent în standby, readuce fișierele fixture-ului curat (șterge intrările în plus, inclusiv symlink-uri, fără să le urmeze) și golește coada locală și seiful de carantină. Pe nod, resetul închide incidentele, expiră comenzile, trece dispozitivul în `pending` și se auditează ca `lab_reset`. `trusted` revine numai după ce nodul vede din nou baseline-ul aprobat, la Connect. Revocarea rămâne în vigoare.
+- **Analiza fișierelor, politica v2** (migrația `0004`). Agentul analizează fiecare fișier adăugat sau modificat: verificări OWASP File Upload, reputația SHA-256 dintr-o listă locală, reguli YARA-X cu severitate și cod MITRE ATT&CK. Raportează rezultatul ca eveniment `FileScan`. Fișierele `malicious` sunt mutate în `state/quarantine/` (0400). Pe nod, un fișier nou din afara baseline-ului se doar înregistrează, iar verdictul decide:
+  - `malicious` → `malware_detected`, `quarantined`;
+  - `suspicious` → `suspicious_file`, `suspicious`;
+  - `clean` → nimic.
+
+  Un fișier din baseline modificat sau șters, ori o listă de modificări trunchiată, rămâne `unapproved_change`. Probele sunt inerte (EICAR asamblat la rulare, domenii `.invalid`, un antet ELF care nu e program). Regulile YARA sunt ale laboratorului; nu e o detecție antivirus și ClamAV nu e folosit.
 
 ## Etapa 0 — inventar
 

@@ -11,6 +11,27 @@ import { PULSE_MS, useConsole } from "@/store/console";
 import type { LinkData } from "../layout";
 
 const INK = "236 233 226";
+
+/**
+ * Drumul probei de acces, ortogonal, cu colturi rotunjite: iese pe stanga
+ * endpoint-ului, coboara pe langa coloana agentilor pana la culoarul de sub
+ * zone, merge orizontal si urca in resursa. Nu trece peste niciun card.
+ */
+function lanePath(sx: number, sy: number, tx: number, ty: number, laneY: number): [string, number, number] {
+  const gx = sx - 26;
+  const r = 12;
+  const path = [
+    `M ${sx} ${sy}`,
+    `L ${gx + r} ${sy}`,
+    `Q ${gx} ${sy} ${gx} ${sy + r}`,
+    `L ${gx} ${laneY - r}`,
+    `Q ${gx} ${laneY} ${gx + r} ${laneY}`,
+    `L ${tx - r} ${laneY}`,
+    `Q ${tx} ${laneY} ${tx} ${laneY - r}`,
+    `L ${tx} ${ty}`,
+  ].join(" ");
+  return [path, (gx + tx) / 2, laneY];
+}
 const ink = (alpha: number) => `rgb(${INK} / ${alpha})`;
 
 function PulseDot({ path, pulse, reverse, dur }: { path: string; pulse: Pulse; reverse: boolean; dur: number }) {
@@ -55,7 +76,9 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
   const [path, labelX, labelY] =
     kind === "failover"
       ? getStraightPath({ sourceX, sourceY, targetX, targetY })
-      : getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, curvature: 0.4 });
+      : kind === "access" && data?.laneY !== undefined
+        ? lanePath(sourceX, sourceY, targetX, targetY, data.laneY)
+        : getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, curvature: 0.4 });
   const a = data?.a ?? "";
   const b = data?.b ?? "";
   const pulses = useConsole(useShallow((s) => s.pulses.filter((p) => (p.from === a && p.to === b) || (p.from === b && p.to === a))));
@@ -87,6 +110,11 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
     dash = "5 5";
     width = 1.5;
     flowing = true;
+  } else if (kind === "access") {
+    stroke = data?.granted ? TONE.trusted.hex : TONE.quarantined.hex;
+    dash = "5 5";
+    width = 1.5;
+    flowing = true;
   } else if (kind === "failover") {
     stroke = ink(status === "down" ? 0.12 : 0.26);
     dash = "3 4";
@@ -108,6 +136,20 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
       {pulses.map((p) => (
         <PulseDot key={p.id} path={path} pulse={p} reverse={p.from !== a} dur={PULSE_MS / Math.min(1, speed)} />
       ))}
+      {kind === "access" && data?.label && (
+        <EdgeLabelRenderer>
+          <div
+            className="nodrag nopan pointer-events-none absolute rounded-full border bg-canvas px-2.5 py-[3px] text-[11px] leading-none font-medium"
+            style={{
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              color: data.granted ? TONE.trusted.hex : TONE.quarantined.hex,
+              borderColor: data.granted ? TONE.trusted.hex : TONE.quarantined.hex,
+            }}
+          >
+            Protected resource · {data.label}
+          </div>
+        </EdgeLabelRenderer>
+      )}
       {kind === "failover" && (
         <EdgeLabelRenderer>
           <div

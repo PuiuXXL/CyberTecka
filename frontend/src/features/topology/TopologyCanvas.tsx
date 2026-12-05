@@ -25,7 +25,7 @@ const nodeTypes: NodeTypes = {
   zone: ZoneNode,
 };
 const edgeTypes: EdgeTypes = { link: LinkEdge };
-const FIT = { padding: { x: "72px", y: "40px" }, maxZoom: 1.4 } as const;
+const FIT = { padding: { x: "72px", top: "40px", bottom: "64px" }, maxZoom: 1.4 } as const;
 const NONE: string[] = [];
 
 function Canvas() {
@@ -35,6 +35,7 @@ function Canvas() {
   const flows = useConsole((s) => s.flows);
   const connections = useConsole((s) => s.connections);
   const connectRequests = useConsole((s) => s.connectRequests);
+  const access = useConsole((s) => s.access);
   const now = useNow(1_000);
   const select = useConsole((s) => s.select);
   const flow = useReactFlow();
@@ -48,8 +49,8 @@ function Canvas() {
     const withNode = Object.fromEntries(
       Object.entries(flows).map(([id, f]) => [id, { ...f, node: findAttempt(connections, id, f.attempt)?.node }]),
     );
-    return buildEdges(snapshot, { flows: withNode, connectRequests, now });
-  }, [snapshot, flows, connections, connectRequests, now]);
+    return buildEdges(snapshot, { flows: withNode, connectRequests, access, now });
+  }, [snapshot, flows, connections, connectRequests, access, now]);
 
   // Re-incadreaza la redimensionare (inclusiv cand se deschide panoul lateral)
   // si cand se schimba componenta topologiei.

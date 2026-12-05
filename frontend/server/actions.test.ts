@@ -66,6 +66,26 @@ describe("parseAction: closed list, lab targets only", () => {
     expect(parseAction({ action: "connect_all" }, lab).ok).toBe(false);
   });
 
+  it("accepts inject_file only with a known sample", () => {
+    expect(parseAction({ action: "inject_file", device: "a1", sample: "eicar" }, lab)).toEqual({
+      ok: true,
+      value: { action: "inject_file", device: "a1", sample: "eicar" },
+    });
+    for (const sample of ["", "evil", "../etc/passwd", "eicar; rm -rf /", null, 3, ["eicar"]])
+      expect(parseAction({ action: "inject_file", device: "a1", sample }, lab).ok).toBe(false);
+    expect(parseAction({ action: "inject_file", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "inject_file", device: "a9", sample: "report" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "inject_file", device: "a1", sample: "report", url: "x" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "tamper", device: "a1", sample: "report" }, lab).ok).toBe(false);
+  });
+
+  it("accepts reset_all only without any target or field", () => {
+    expect(parseAction({ action: "reset_all" }, lab)).toEqual({ ok: true, value: { action: "reset_all" } });
+    expect(parseAction({ action: "reset_all", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "reset_all", node: "node-a" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "reset_all", fixture: "clean" }, lab).ok).toBe(false);
+  });
+
   it("refuses non-object bodies", () => {
     for (const body of [null, "rekey", 3, ["rekey"], undefined]) expect(parseAction(body, lab).ok).toBe(false);
   });

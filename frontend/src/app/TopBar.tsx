@@ -1,10 +1,57 @@
-// Bara de sus: marca, ecranul curent si sursa datelor (laboratorul real).
+// Bara de sus: marca, ecranul curent, actiunile pe tot laboratorul si sursa
+// datelor (laboratorul real).
 
-import { Unplug } from "lucide-react";
+import { Loader2, RotateCcw, Unplug } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Dot } from "@/components/status";
+import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
+import { ACTIONS } from "@/domain/scenarios";
 import { ActionButton } from "@/features/inspector/ActionButton";
-import { useConsole } from "@/store/console";
+import { actionKey, useConsole } from "@/store/console";
+
+const RESET = { action: "reset_all" } as const;
+const CONFIRM_MS = 4_000;
+
+/** Reset lab: primul click cere confirmarea, al doilea (in cateva secunde) trimite cererea. */
+function ResetLab() {
+  const busy = useConsole((s) => !!s.busy[actionKey(RESET)]);
+  const act = useConsole((s) => s.act);
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), CONFIRM_MS);
+    return () => clearTimeout(t);
+  }, [armed]);
+  const info = ACTIONS.reset_all;
+  return (
+    <Tip
+      side="bottom"
+      content={
+        <span className="block space-y-1">
+          <span className="block">{info.does}</span>
+          <span className="block font-mono text-[11px] opacity-70">{info.cli}</span>
+        </span>
+      }
+    >
+      <span className="inline-flex">
+        <Button
+          variant={armed ? "danger" : "outline"}
+          size="sm"
+          disabled={busy}
+          onClick={() => {
+            if (!armed) return setArmed(true);
+            setArmed(false);
+            void act(RESET);
+          }}
+        >
+          {busy ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+          {busy ? "Resetting…" : armed ? "Confirm reset" : info.label}
+        </Button>
+      </span>
+    </Tip>
+  );
+}
 
 function Mark() {
   return (
@@ -46,9 +93,10 @@ export function TopBar() {
 
       <span className="flex-1" />
 
-      {anyLinked && (
-        <span className="my-auto mr-5">
-          <ActionButton request={{ action: "disconnect_all" }} icon={<Unplug />} variant="outline" />
+      {connection.state === "ok" && (
+        <span className="my-auto mr-5 flex items-center gap-2">
+          {anyLinked && <ActionButton request={{ action: "disconnect_all" }} icon={<Unplug />} variant="outline" />}
+          <ResetLab />
         </span>
       )}
 

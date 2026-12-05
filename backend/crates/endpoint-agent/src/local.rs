@@ -1,5 +1,6 @@
 //! Socket-ul local privat al agentului (0600, acelasi utilizator OS):
-//! conectare / deconectare, verificare URL, eveniment USB simulat si stare.
+//! conectare / deconectare, verificare URL, eveniment USB simulat, stare si
+//! resetarea de laborator.
 
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use security_common::admin::{self, AgentRequest, AgentResponse, LinkMode};
 use security_common::msg::EventKind;
 use tokio::net::UnixListener;
 
-use crate::{Agent, usb};
+use crate::{Agent, fim, transfer, usb};
 
 async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
     let result: crate::Result<AgentResponse> = async {
@@ -63,6 +64,27 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 Ok(AgentResponse::Manifest {
                     root: agent.root(),
                     entries,
+                })
+            }
+            AgentRequest::LabReset => {
+                agent.set_link_mode(LinkMode::Standby)?;
+                // Rescanarea fixeaza manifestul curent ca ultim observat; un
+                // eveniment produs acum (sau o stare intermediara) se arunca odata cu coada.
+                fim::scan_once(&agent).await?;
+                let (discarded_events, jobs) = agent.store.discard_for_lab_reset().await?;
+                let staged = jobs.into_iter().map(|j| transfer::staging_dir(&agent, j));
+                // Seiful de carantina se goleste: probele izolate nu fac parte din starea initiala.
+                for staging in staged.chain(std::iter::once(agent.state_path(fim::VAULT))) {
+                    if let Err(e) = std::fs::remove_dir_all(&staging)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(error = %e, path = %staging.display(), "lab reset: directory not removed");
+                    }
+                }
+                tracing::warn!(discarded_events, "lab reset: local queue discarded; agent in standby");
+                Ok(AgentResponse::LabReset {
+                    discarded_events,
+                    observed_root: agent.root(),
                 })
             }
             AgentRequest::Status => {

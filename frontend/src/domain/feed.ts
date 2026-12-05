@@ -36,6 +36,8 @@ const INCIDENT_LABEL: Record<string, string> = {
   unsafe_entry: "Unsafe entry in the protected directory",
   usb_unknown: "Unknown USB device",
   url_blocked: "Blocklisted URL",
+  malware_detected: "Malicious file detected",
+  suspicious_file: "Suspicious file",
 };
 export const incidentLabel = (kind: string) => INCIDENT_LABEL[kind] ?? kind;
 
@@ -126,6 +128,13 @@ export function auditToItem(a: AuditDto): FeedItem {
         title: "Reintegration refused",
         detail: Array.isArray(d.reasons) ? d.reasons.map(s).join("; ") : undefined,
       };
+    case "lab_reset":
+      return {
+        ...base,
+        tone: "neutral",
+        title: "Lab reset",
+        detail: `${s(d.incidents_resolved)} incident(s) closed · ${s(d.commands_expired)} command(s) expired · pending until the next Connect`,
+      };
     case "revoked":
       return { ...base, tone: "quarantined", title: "Device revoked" };
     case "connection_rejected":
@@ -142,7 +151,7 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
       return {
         title: "Monitored directory changed",
         detail: `${changes.map((c) => `${c.change} ${c.path}`).join(", ") || "no listed change"} · root ${short(ev.root)}…`,
-        tone: "suspicious",
+        tone: "neutral",
       };
     }
     case "scan_failed":
@@ -162,6 +171,15 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
         detail: `${s(ev.host) || "no host"} · local list v${s(ev.list_version)}, no DNS, no download`,
         tone: ev.verdict === "blocked" ? "suspicious" : "neutral",
       };
+    case "file_scan": {
+      const checks = Array.isArray(ev.checks) ? (ev.checks as { passed: boolean; id: string }[]) : [];
+      const failed = checks.filter((c) => !c.passed).map((c) => c.id.replace(/^(owasp|hash|yara)\./, ""));
+      return {
+        title: `File analysed: ${s(ev.path)} · ${s(ev.verdict)}`,
+        detail: `${failed.length ? `failed ${failed.join(", ")}` : `${checks.length} checks passed`}${ev.contained ? " · moved to the agent quarantine vault" : ""}`,
+        tone: ev.verdict === "malicious" ? "quarantined" : ev.verdict === "suspicious" ? "suspicious" : "neutral",
+      };
+    }
     case "queue_overflow":
       return { title: "Agent queue overflow", detail: `${s(ev.dropped)} event(s) dropped`, tone: "suspicious" };
     default:

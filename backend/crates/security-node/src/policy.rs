@@ -1,19 +1,30 @@
-//! Politica MVP v1: reguli deterministe, fara scoring (etapa 5).
+//! Politica MVP v2: reguli deterministe, fara scoring (etapa 5).
 //!
-//! | Eveniment/conditie                          | Decizie                                  |
-//! |---------------------------------------------|------------------------------------------|
-//! | Baseline aprobat si validat                 | `trusted`, daca nu exista incident deschis|
-//! | Modificare neaprobata in directorul protejat| incident + `quarantined`                 |
-//! | USB necunoscut sau URL din blocklist        | incident + `suspicious`                  |
-//! | Restore verificat                           | ramane blocat pana la reintegrare        |
+//! | Eveniment/conditie                                  | Decizie                                  |
+//! |-----------------------------------------------------|------------------------------------------|
+//! | Baseline aprobat si validat                         | `trusted`, daca nu exista incident deschis|
+//! | Fisier din baseline modificat sau sters             | incident + `quarantined`                 |
+//! | Fisier nou (in afara baseline-ului)                 | numai inregistrare: decide analiza lui   |
+//! | Analiza fisierului: `suspicious`                    | incident `suspicious_file` + `suspicious`|
+//! | Analiza fisierului: `malicious`                     | incident `malware_detected` + `quarantined`|
+//! | USB necunoscut sau URL din blocklist                | incident + `suspicious`                  |
+//! | Restore verificat                                   | ramane blocat pana la reintegrare        |
+//!
+//! v1 trata orice radacina diferita de baseline ca modificare neaprobata. v2
+//! separa integritatea fisierelor aprobate de fisierele noi, analizate de agent
+//! (OWASP, reputatia hash-ului, YARA). O lista de modificari trunchiata nu poate
+//! fi verificata si ramane modificare neaprobata, la fel o radacina schimbata
+//! fara nicio modificare listata.
 //!
 //! Evenimentele informative nu pot reduce starea. Escaladarea nu coboara
 //! niciodata severitatea; `recovering` ramane `recovering` pana la reintegrare.
 
-use security_common::msg::{EventKind, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
+use std::collections::BTreeSet;
+
+use security_common::msg::{EventKind, FileVerdict, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
 
 /// Versiunea politicii aplicate.
-pub const POLICY_VERSION: i32 = 1;
+pub const POLICY_VERSION: i32 = 2;
 
 /// Ce stie politica despre dispozitiv.
 #[derive(Clone, Debug)]
@@ -22,6 +33,8 @@ pub struct DeviceView {
     pub state: SecurityState,
     /// Radacina ultimului baseline aprobat.
     pub baseline_root: Option<Hex32>,
+    /// Caile fisierelor din baseline-ul aprobat.
+    pub baseline_paths: BTreeSet<String>,
     /// Tipurile incidentelor deschise.
     pub open_incident_kinds: Vec<String>,
 }
@@ -59,11 +72,25 @@ pub fn escalate(current: SecurityState, target: SecurityState) -> SecurityState 
 #[must_use]
 pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
     let (kind, target) = match event {
-        EventKind::FileIntegrity { root, .. } => match view.baseline_root {
+        EventKind::FileIntegrity {
+            root,
+            changes,
+            truncated,
+        } => match view.baseline_root {
             Some(b) if *root != b && view.state != SecurityState::Recovering => {
+                // Numai fisiere din afara baseline-ului: le judeca analiza lor (`FileScan`).
+                // O radacina schimbata fara modificari listate nu poate fi atribuita.
+                if !truncated && !changes.is_empty() && changes.iter().all(|c| !view.baseline_paths.contains(&c.path)) {
+                    return Decision::Record;
+                }
                 ("unapproved_change", SecurityState::Quarantined)
             }
             _ => return Decision::Record,
+        },
+        EventKind::FileScan { verdict, .. } => match verdict {
+            FileVerdict::Malicious => ("malware_detected", SecurityState::Quarantined),
+            FileVerdict::Suspicious => ("suspicious_file", SecurityState::Suspicious),
+            FileVerdict::Clean => return Decision::Record,
         },
         EventKind::ScanFailed { violation: true, .. } => match view.baseline_root {
             Some(_) if view.state != SecurityState::Recovering => ("unsafe_entry", SecurityState::Quarantined),
@@ -103,22 +130,113 @@ pub fn trusted_after_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use security_common::merkle::{ChangeKind, FileChange};
     use security_common::msg::UsbDevice;
 
     fn view(state: SecurityState) -> DeviceView {
         DeviceView {
             state,
             baseline_root: Some(Hex32([1; 32])),
+            baseline_paths: ["config/app.conf".to_string(), "data/records.csv".to_string()].into(),
             open_incident_kinds: vec![],
         }
     }
 
     fn fim(root: u8) -> EventKind {
+        fim_changes(root, &[("config/app.conf", ChangeKind::Modified)], false)
+    }
+
+    fn fim_changes(root: u8, changes: &[(&str, ChangeKind)], truncated: bool) -> EventKind {
         EventKind::FileIntegrity {
             root: Hex32([root; 32]),
-            changes: vec![],
-            truncated: false,
+            changes: changes
+                .iter()
+                .map(|(p, c)| FileChange {
+                    path: (*p).to_string(),
+                    change: *c,
+                })
+                .collect(),
+            truncated,
         }
+    }
+
+    fn scan(verdict: FileVerdict) -> EventKind {
+        EventKind::FileScan {
+            path: "data/x.csv".into(),
+            change: ChangeKind::Added,
+            size: 1,
+            sha256: Hex32([0; 32]),
+            verdict,
+            checks: vec![],
+            contained: verdict == FileVerdict::Malicious,
+            ruleset: "test".into(),
+        }
+    }
+
+    #[test]
+    fn new_files_are_judged_by_their_analysis() {
+        use SecurityState::*;
+        // Un fisier nou, in afara baseline-ului, nu mai inseamna carantina.
+        let added = fim_changes(2, &[("data/q4-report.csv", ChangeKind::Added)], false);
+        assert_eq!(decide(&view(Trusted), &added), Decision::Record);
+        let removed_extra = fim_changes(1, &[("data/q4-report.csv", ChangeKind::Removed)], false);
+        assert_eq!(decide(&view(Trusted), &removed_extra), Decision::Record);
+        // Un fisier aprobat sters, sau o lista trunchiata, raman modificare neaprobata.
+        for ev in [
+            fim_changes(2, &[("data/records.csv", ChangeKind::Removed)], false),
+            fim_changes(
+                2,
+                &[
+                    ("data/q4-report.csv", ChangeKind::Added),
+                    ("config/app.conf", ChangeKind::Modified),
+                ],
+                false,
+            ),
+            fim_changes(2, &[("data/q4-report.csv", ChangeKind::Added)], true),
+            fim_changes(2, &[], false),
+        ] {
+            assert_eq!(
+                decide(&view(Trusted), &ev),
+                Decision::Incident {
+                    kind: "unapproved_change",
+                    new_state: Quarantined
+                }
+            );
+        }
+        assert_eq!(decide(&view(Trusted), &scan(FileVerdict::Clean)), Decision::Record);
+        assert_eq!(
+            decide(&view(Trusted), &scan(FileVerdict::Suspicious)),
+            Decision::Incident {
+                kind: "suspicious_file",
+                new_state: Suspicious
+            }
+        );
+        assert_eq!(
+            decide(&view(Trusted), &scan(FileVerdict::Malicious)),
+            Decision::Incident {
+                kind: "malware_detected",
+                new_state: Quarantined
+            }
+        );
+        // Un fisier malitios dupa unul suspect escaladeaza; invers, nu coboara.
+        let mut s = view(Suspicious);
+        s.open_incident_kinds = vec!["suspicious_file".into()];
+        assert_eq!(
+            decide(&s, &scan(FileVerdict::Malicious)),
+            Decision::Incident {
+                kind: "malware_detected",
+                new_state: Quarantined
+            }
+        );
+        let mut q = view(Quarantined);
+        q.open_incident_kinds = vec!["malware_detected".into()];
+        assert_eq!(
+            decide(&q, &scan(FileVerdict::Suspicious)),
+            Decision::Incident {
+                kind: "suspicious_file",
+                new_state: Quarantined
+            }
+        );
     }
 
     fn usb(verdict: UsbVerdict) -> EventKind {
@@ -187,6 +305,7 @@ mod tests {
         // Fara baseline aprobat nu exista "modificare neaprobata".
         let mut pending = view(Pending);
         pending.baseline_root = None;
+        pending.baseline_paths.clear();
         assert_eq!(decide(&pending, &fim(2)), Decision::Record);
     }
 

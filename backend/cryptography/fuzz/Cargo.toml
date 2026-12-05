@@ -1,0 +1,33 @@
+# Tinte cargo-fuzz (README §16.5). Necesita toolchain nightly si cargo-fuzz:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run codec
+#   cargo +nightly fuzz run state_events
+[package]
+name = "ahpq-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ahpq = { path = "../crates/ahpq", features = ["test-hooks"] }
+
+# Workspace separat: nu intra in build-ul stable al proiectului.
+[workspace]
+
+[[bin]]
+name = "codec"
+path = "fuzz_targets/codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_events"
+path = "fuzz_targets/state_events.rs"
+test = false
+doc = false
+bench = false

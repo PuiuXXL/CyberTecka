@@ -1,0 +1,38 @@
+[package]
+name = "ahpq"
+description = "AHPQ2-LAB-2: nucleul criptografic experimental (sans-IO) al protocolului hibrid post-cuantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Carlige de test (fortarea generatiei/bugetelor). Nu se activeaza in productie.
+test-hooks = []
+
+[dependencies]
+sha3.workspace = true
+shake.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
+x25519-dalek.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+# Auto-dependenta: testele de integrare vad carligele `test-hooks`.
+ahpq = { path = ".", features = ["test-hooks"] }
+hex.workspace = true
+shake.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "lwe"
+harness = false
+
+[[bench]]
+name = "records"
+harness = false

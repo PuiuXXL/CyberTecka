@@ -11,9 +11,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use security_common::admin::ScanTrace;
+use security_common::admin::{ScanTrace, UsbLockdown};
 use security_common::limits::{QUEUE_MAX_BYTES, QUEUE_MAX_EVENTS};
-use security_common::msg::{CommandOutcome, EventKind, Hex32, SecurityEvent};
+use security_common::msg::{CommandOutcome, EventKind, Hex32, SecurityEvent, TrustedUsb};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
@@ -232,6 +232,55 @@ impl Store {
             .await
     }
 
+    /// Ultima radacina a continutului analizata `clean` pentru un dispozitiv USB.
+    pub async fn media_verified(&self, key: &str) -> Result<Option<(DateTime<Utc>, Hex32)>> {
+        Ok(self
+            .kv_get(&format!("usbverified:{key}"))
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Retine radacina continutului analizata `clean`.
+    pub async fn set_media_verified(&self, key: &str, at: DateTime<Utc>, root: Hex32) -> Result<()> {
+        self.kv_set(&format!("usbverified:{key}"), &serde_json::to_string(&(at, root))?)
+            .await
+    }
+
+    /// Lockdown-ul USB persistat (supravietuieste repornirii agentului).
+    pub async fn usb_lockdown(&self) -> Result<Option<UsbLockdown>> {
+        Ok(self
+            .kv_get("usblockdown")
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Persista (sau sterge, cu `None`) lockdown-ul USB.
+    pub async fn set_usb_lockdown(&self, lockdown: Option<&UsbLockdown>) -> Result<()> {
+        match lockdown {
+            Some(l) => self.kv_set("usblockdown", &serde_json::to_string(l)?).await,
+            None => {
+                sqlx::query("DELETE FROM kv WHERE key = 'usblockdown'")
+                    .execute(&self.db)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Copia locala a stocului de incredere USB primit de la nod.
+    pub async fn usb_trusted(&self) -> Result<Vec<TrustedUsb>> {
+        Ok(self
+            .kv_get("usbtrusted")
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Inlocuieste copia locala a stocului de incredere USB.
+    pub async fn set_usb_trusted(&self, devices: &[TrustedUsb]) -> Result<()> {
+        self.kv_set("usbtrusted", &serde_json::to_string(devices)?).await
+    }
+
     /// Urmele pastrate, cele mai recente intai.
     pub async fn traces(&self) -> Result<Vec<ScanTrace>> {
         let rows: Vec<String> = sqlx::query_scalar("SELECT body FROM scan_traces ORDER BY seq DESC")
@@ -261,7 +310,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM scan_traces").execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM kv WHERE key LIKE 'media:%'")
+        // Memoria dispozitivelor USB, lockdown-ul si stocul de incredere primit de la nod
+        // (resetul de laborator; nodul le sterge pe ale lui in aceeasi operatie `lab reset`).
+        sqlx::query("DELETE FROM kv WHERE key LIKE 'media:%' OR key LIKE 'usb%'")
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO kv (key, value) VALUES ('dropped_unreported', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
@@ -433,6 +484,58 @@ mod tests {
         assert_eq!(kept.last().unwrap().observed.root, Hex32([5; 32]));
         store.discard_for_lab_reset().await.unwrap();
         assert!(store.traces().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usb_lockdown_and_trust_survive_a_restart_and_reset_clears_them() {
+        let dir = std::env::temp_dir().join(format!("agent-usb-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q.db");
+        let store = Store::open(&path).await.unwrap();
+        let lock = UsbLockdown {
+            since: Utc::now(),
+            event_id: Uuid::new_v4(),
+            device: "Infected stick".into(),
+            reason: "usb.content".into(),
+        };
+        store.set_usb_lockdown(Some(&lock)).await.unwrap();
+        let trusted = TrustedUsb {
+            stick: "unknown_stick".into(),
+            label: "Unknown stick".into(),
+            vendor_id: "1209".into(),
+            product_id: "0002".into(),
+            serial: "FD-1".into(),
+            content_root: Some(Hex32([4; 32])),
+            approved_by: "admin".into(),
+            approved_at: Some(Utc::now()),
+        };
+        store.set_usb_trusted(std::slice::from_ref(&trusted)).await.unwrap();
+        store
+            .set_media_verified("1209:0002:FD-1", Utc::now(), Hex32([4; 32]))
+            .await
+            .unwrap();
+        // Repornirea agentului: aceeasi baza, aceeasi stare.
+        drop(store);
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.usb_lockdown().await.unwrap(), Some(lock));
+        assert_eq!(store.usb_trusted().await.unwrap(), vec![trusted]);
+        assert!(store.media_verified("1209:0002:FD-1").await.unwrap().is_some());
+        store.set_usb_lockdown(None).await.unwrap();
+        assert_eq!(store.usb_lockdown().await.unwrap(), None);
+        store
+            .set_usb_lockdown(Some(&UsbLockdown {
+                since: Utc::now(),
+                event_id: Uuid::new_v4(),
+                device: "x".into(),
+                reason: "y".into(),
+            }))
+            .await
+            .unwrap();
+        store.discard_for_lab_reset().await.unwrap();
+        assert_eq!(store.usb_lockdown().await.unwrap(), None);
+        assert!(store.usb_trusted().await.unwrap().is_empty());
+        assert!(store.media_verified("1209:0002:FD-1").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

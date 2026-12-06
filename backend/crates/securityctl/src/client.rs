@@ -56,6 +56,15 @@ pub async fn device(lab: &Lab, name: &str) -> Result<DeviceStatus> {
         .ok_or_else(|| Error::Failed(format!("{name} is not enrolled")))
 }
 
+/// Detaliile unui dispozitiv (incidente, restaurare, lockdown USB).
+pub async fn detail(lab: &Lab, name: &str) -> Result<admin::DeviceDetail> {
+    match node(lab, &NodeRequest::Detail { device: name.into() }).await? {
+        NodeResponse::Detail { detail } => Ok(*detail),
+        NodeResponse::Refused { message } => Err(Error::Failed(message)),
+        other => Err(Error::Failed(format!("unexpected response {other:?}"))),
+    }
+}
+
 /// Cerere catre socket-ul local al unui agent.
 pub async fn agent(lab: &Lab, name: &str, req: &AgentRequest) -> Result<AgentResponse> {
     let cfg = lab.agent(name)?;

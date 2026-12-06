@@ -4,7 +4,7 @@
 // apoi fiecare fisier trece prin verificarile OWASP, reputatia hash-ului si
 // YARA. Agentul a facut totul in cateva milisecunde; ritmul este al consolei.
 
-import { Check, Pause, Play, RotateCcw, SkipForward, X } from "lucide-react";
+import { Check, Minus, Pause, Play, RotateCcw, SkipForward, X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Mono } from "@/components/status";
 import { StepRow, type StepState } from "@/components/stepper";
@@ -43,10 +43,18 @@ const ms = (us: number) => (us < 1000 ? `${us} µs` : `${(us / 1000).toFixed(1)}
 const fileName = (p: string) => p.split("/").pop() ?? p;
 
 function CheckLine({ c }: { c: ScanCheck }) {
-  const tone = c.passed ? "text-fg-subtle" : VERDICT_TEXT[c.severity];
+  // Esuata cu severitate `clean` = informativa (de exemplu "dispozitiv nou"): nu schimba verdictul.
+  const info = !c.passed && c.severity === "clean";
+  const tone = c.passed ? "text-fg-subtle" : info ? "text-fg-muted" : VERDICT_TEXT[c.severity];
   return (
     <span className="flex items-start gap-1.5">
-      {c.passed ? <Check className="mt-0.5 size-3 shrink-0 text-fg-faint" /> : <X className={cn("mt-0.5 size-3 shrink-0", tone)} />}
+      {c.passed ? (
+        <Check className="mt-0.5 size-3 shrink-0 text-fg-faint" />
+      ) : info ? (
+        <Minus className="mt-0.5 size-3 shrink-0 text-fg-muted" />
+      ) : (
+        <X className={cn("mt-0.5 size-3 shrink-0", tone)} />
+      )}
       <span className="min-w-0">
         <Tip
           content={
@@ -101,6 +109,8 @@ interface Ctx {
   fin?: Tree;
   /** Arborele continutului unui stick (USB). */
   content?: Tree;
+  /** Redare statica din istoric: textul nu descrie starea de acum a dispozitivului. */
+  historical?: boolean;
 }
 
 const FAILED_SHORT = (cs: ScanCheck[]) =>
@@ -132,8 +142,11 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
   switch (step.kind) {
     case "usb_seen":
       return {
-        title: trace.cause === "usb_detached" ? "USB device removed" : "USB device attached",
-        tip: "udev reports the device; for the simulated stick the agent reads the descriptor and the mounted file system. Nothing on it is executed or modified.",
+        title: trace.cause === "usb_detached" ? "USB device removed" : trace.cause === "usb_refused" ? "USB device plugged in while USB is blocked" : "USB device attached",
+        tip:
+          trace.cause === "usb_refused"
+            ? "udev reports the device. USB is blocked on this endpoint, so the agent only reads what the device declares about itself; it does not mount or read it."
+            : "udev reports the device; for the simulated stick the agent reads the descriptor and the mounted file system. Nothing on it is executed or modified.",
         state: "done" as StepState,
         at: clock(trace.at),
         body: media ? (
@@ -150,9 +163,10 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
       };
     case "identify": {
       const leaf = obs?.leaves.find((l) => l.path === media?.device.leafPath);
+      const identity = media?.deviceChecks.find((c) => c.id === "usb.known");
       return {
-        title: "Identify the device",
-        tip: "What the device declares about itself: vendor, product, serial and USB interface classes. These are claims, not proof: a malicious device can copy them. The device's leaf in the inventory tree is the SHA-256 of these claims and of its content root.",
+        title: media?.known ? "Identify the device · known" : "Identify the device · new",
+        tip: "What the device declares about itself: vendor, product, serial and USB interface classes, matched against this endpoint's known devices (its configuration plus the ones an administrator added on the node). These are claims, not proof: a malicious device can copy them, so the content is always checked. The device's leaf in the inventory tree is the SHA-256 of these claims and of its content root.",
         state: "done" as StepState,
         body: media ? (
           <span className="block space-y-0.5">
@@ -161,6 +175,10 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
             </span>
             <span className="block">
               interfaces <Mono className="text-[11px] text-fg-muted">{media.device.interfaces.join(" · ")}</Mono>
+            </span>
+            <span className="block text-fg-subtle">
+              {media.known ? "Known device on this endpoint" : trace.cause === "usb_refused" ? "Not a known device" : "New device: never trusted on this endpoint"}
+              {identity?.detail && !media.known && trace.cause !== "usb_refused" && identity.detail.includes("allowlisted model") ? " · its model is allowlisted, its serial is not" : ""}
             </span>
             {leaf && (
               <span className="block">
@@ -199,6 +217,17 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
       };
     }
     case "files": {
+      if (media?.fastPath)
+        return {
+          title: "Files on the stick · not analysed again",
+          tip: "A known device whose content root equals the root last analysed clean has exactly the same files: the agent recomputed the content tree to know that, and skips the per-file analysis. Any change to any file changes the root and brings back the full analysis.",
+          state: "done" as StepState,
+          body: (
+            <>
+              Same content as the copy verified{media.verified ? ` at ${clock(media.verified.at)}` : ""} · {media.device.files} files
+            </>
+          ),
+        };
       const shown = reveal(trace.analyses.length);
       return {
         title: "Files on the stick",
@@ -296,6 +325,12 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
                       ? `This stick was seen at ${clock(seen.at)} with the same content.`
                       : `This stick was seen at ${clock(seen.at)} with other content (${h6(seen.root)} → ${h6(media?.content.root ?? "")}).`
                     : "First time this stick is seen on this endpoint."}
+                  {media?.known &&
+                    (media.fastPath
+                      ? " Known device, content root equal to the verified copy: the files are not analysed again."
+                      : media.verified
+                        ? ` Known device, content root different from the copy verified at ${clock(media.verified.at)}: every file is analysed again.`
+                        : " Known device without a verified copy yet: every file is analysed.")}
                 </span>
               )}
             </span>
@@ -375,13 +410,16 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
         const v = verdict ?? "clean";
         return {
           title: `Verdict · ${v}`,
-          tip: "The highest severity among the device checks and its files. A clean stick on the allowlist is only recorded; an unknown one is suspicious; malicious content or a disguised keyboard quarantines the endpoint.",
+          tip: "The highest severity among the device checks and its files; being new is informative only. A clean device, new or known, is only recorded (a new one can then be added). Suspicious structure or files mark the endpoint suspicious. Malicious content or a disguised keyboard quarantines the endpoint, ejects the device and blocks USB.",
           state: (v === "clean" ? "done" : "failed") as StepState,
           body: techniques.length ? (
             <>
               MITRE ATT&CK <Mono className={cn("text-[11px]", VERDICT_TEXT[v])}>{techniques.join(" · ")}</Mono>
-              {v !== "clean" && " · nothing on the stick was run; the device stays flagged until it is ejected"}
+              {v === "suspicious" && " · nothing on the stick was run; it stays attached and flagged until it is ejected"}
+              {v === "malicious" && " · nothing on the stick was run"}
             </>
+          ) : v === "clean" && !media?.known ? (
+            "No check failed · new device, not trusted yet: it can be added."
           ) : (
             "No check failed."
           ),
@@ -422,15 +460,48 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
         ),
       };
     }
+    case "eject": {
+      const back = trace.afterContainment?.root === trace.previous?.root;
+      return {
+        title: "Ejected automatically",
+        tip: "The agent removes a malicious device at once, without waiting for the node: it leaves the hardware inventory and the inventory tree is rebuilt without it. Nothing on it was run or modified.",
+        state: "done" as StepState,
+        body: (
+          <>
+            {media?.device.label ?? "The device"} removed from the inventory · root now <Mono className="text-[11px]">{h6(trace.afterContainment?.root ?? "")}</Mono>
+            {back ? ", equal to the root before it was attached." : "."}
+          </>
+        ),
+      };
+    }
+    case "lockdown": {
+      const lock = media?.lockdown;
+      const refused = trace.cause === "usb_refused";
+      return {
+        title: refused ? "Refused · USB is blocked" : "USB communication cut",
+        tip: "Simulated USB lockdown: the agent keeps it in its local state (it survives a restart) and reports it to the node in every heartbeat. On a real host this is deauthorizing the USB ports (sysfs authorized=0) or a USBGuard block rule. While it lasts, every new device is refused and only identified. Only the node lifts it, and only after the USB incident is remediated; Repair problem does it as one of its steps.",
+        state: (refused ? "failed" : "done") as StepState,
+        at: lock && !refused ? clock(lock.since) : undefined,
+        body: refused ? (
+          <>
+            Not mounted, not read{lock ? ` · USB blocked since ${clock(lock.since)} after ${lock.device}` : ""}.
+          </>
+        ) : (
+          <>Every new USB device is now refused and only identified, until the node lifts the lockdown after the incident is repaired.</>
+        ),
+      };
+    }
     case "report": {
       const first = atNode[0];
       return {
         title: "Reported to the node",
         tip: "The agent queues each event locally and sends it over its mutual TLS + AHPQ channel; it is deleted from the queue only after the node confirms it.",
-        state: (first ? "done" : "missing") as StepState,
-        body: first ? (
+        state: (first || (ctx.historical && incident) ? "done" : "missing") as StepState,
+        body: !first && ctx.historical ? (
+          incident ? "Received by the node (it opened the incident)." : "Not in the node's recent scan list."
+        ) : first ? (
           usb ? (
-            "UsbScan event sent over the AHPQ channel."
+            trace.cause === "usb_refused" ? "UsbRefused event sent over the AHPQ channel." : "UsbScan event sent over the AHPQ channel."
           ) : (
             <>
               {atNode.length} event{atNode.length > 1 ? "s" : ""} received by the node · +{Math.max(0, first.receivedAt - first.occurredAt)} ms
@@ -446,10 +517,14 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
     case "decision":
       return {
         title: incident ? `Node decision · ${incidentLabel(incident.kind)}` : "Node decision",
-        tip: "The node applies its fixed policy: a malicious file quarantines the device, a suspicious file marks it suspicious, a clean new file is only recorded. A changed approved file is always quarantine.",
+        tip: usb
+          ? "The node applies its fixed policy: a malicious device quarantines the endpoint and the node records the USB lockdown (only the node can lift it); a suspicious one marks it suspicious; a clean one, new or known, and a refused one are only recorded."
+          : "The node applies its fixed policy: a malicious file quarantines the device, a suspicious file marks it suspicious, a clean new file is only recorded. A changed approved file is always quarantine.",
         state: (incident ? "failed" : atNode.length ? "done" : "missing") as StepState,
         at: incident ? clock(incident.openedAt) : undefined,
-        body: incident ? (
+        body: ctx.historical ? (
+          incident ? `Incident opened · the protected resource denied ${device.name} until reintegration.` : atNode.length ? "Recorded, no incident." : "Not in the node's recent records."
+        ) : incident ? (
           <>
             Incident opened · {device.name} is {STATE_META[device.state].label.toLowerCase()}; the protected resource denies it.
           </>
@@ -487,7 +562,7 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
   const usb = isUsb(trace);
   const kind = script[current]?.kind ?? script.at(-1)?.kind ?? "decision";
   const before = kind === "seen" || kind === "leaf" || kind === "usb_seen" || kind === "identify";
-  const after = kind === "contain" || kind === "report" || kind === "decision" || kind === "baseline";
+  const after = kind === "contain" || kind === "eject" || kind === "lockdown" || kind === "report" || kind === "decision" || kind === "baseline";
   const approvedNow = kind === "baseline" && !!policyVersionFor(detail, trace);
   const showContent = usb && kind === "content";
   const tree = showContent ? content : before ? prev : after && fin ? fin : obs;
@@ -509,7 +584,12 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
   if (trace.media) labels.set(trace.media.device.leafPath, trace.media.device.label);
 
   if (!tree) return <p className="text-xs text-fg-subtle">{(before ? trace.previous?.entries.length : 1) === 0 ? "No device attached before." : "Computing…"}</p>;
-  if (tree.leaves.length === 0) return <p className="text-xs text-fg-subtle">{usb ? "No device attached." : "The directory is empty."}</p>;
+  if (tree.leaves.length === 0)
+    return (
+      <p className="text-xs text-fg-subtle">
+        {trace.cause === "usb_refused" ? "No device attached: the refused device was never mounted." : usb ? "No device attached." : "The directory is empty."}
+      </p>
+    );
   if (tree.leaves.length > MAX_DRAWN) return <p className="text-xs text-fg-subtle">{tree.leaves.length} leaves: too many to draw here.</p>;
   const changed = tree === obs ? changedNodes(obs, prev) : [];
   const depth = tree.levels.length;
@@ -538,12 +618,14 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
 
   const caption = showContent
     ? `${trace.media?.device.label ?? "Stick"} content · root ${live && sub < depth - 1 ? "……" : h6(tree.root)}`
-    : before
+    : trace.cause === "usb_refused"
+      ? `Inventory unchanged · root ${h6(tree.root)} · the refused device was never mounted`
+      : before
       ? `${usb ? "Inventory before" : "Previous scan"} · root ${h6(trace.previous?.root ?? "")}`
       : approvedNow
         ? `Approved baseline · root ${h6(tree.root)}`
         : tree === fin
-          ? `After containment · root ${h6(fin.root)}`
+          ? `${usb ? "After the automatic eject" : "After containment"} · root ${h6(fin.root)}`
           : `${usb ? "Inventory now" : "This scan"} · root ${kind === "rebuild" && live && sub < depth - 1 ? "……" : h6(tree.root)}`;
 
   return (
@@ -572,7 +654,8 @@ function TraceChip({ trace, active, onClick }: { trace: ScanTraceView; active: b
   const verdicts = [...trace.analyses.map((a) => a.verdict), ...(trace.media?.deviceChecks.filter((c) => !c.passed).map((c) => c.severity) ?? [])];
   const worst = verdicts.sort((x, y) => RANK[y] - RANK[x])[0];
   const main = trace.changes[0];
-  const sign = main?.change === "added" ? "+" : main?.change === "removed" ? "−" : "~";
+  const refused = trace.cause === "usb_refused";
+  const sign = refused ? "×" : main?.change === "added" ? "+" : main?.change === "removed" ? "−" : "~";
   return (
     <button
       type="button"
@@ -582,7 +665,7 @@ function TraceChip({ trace, active, onClick }: { trace: ScanTraceView; active: b
         active ? "border-fg/40 text-fg" : "border-line text-fg-subtle hover:text-fg-muted",
       )}
     >
-      <span className={worst ? VERDICT_TEXT[worst] : "text-fg-muted"}>{sign}</span> {trace.media ? trace.media.device.label : fileName(main?.path ?? "")}
+      <span className={refused ? "text-quarantined" : worst ? VERDICT_TEXT[worst] : "text-fg-muted"}>{sign}</span> {trace.media ? trace.media.device.label : fileName(main?.path ?? "")}
       {!trace.media && trace.changes.length > 1 ? ` +${trace.changes.length - 1}` : ""} <span className="text-fg-faint">{clock(trace.at)}</span>
     </button>
   );
@@ -672,5 +755,38 @@ export function ChangeAnalysis({ device, detail, scope }: { device: EndpointDevi
         })}
       </ol>
     </section>
+  );
+}
+
+/**
+ * O urma redata static (istoric, raport): toti pasii vizibili, fara cronometre.
+ * Arborele afisat este cel de la verdict (frunza semnalata si drumul ei pana la
+ * radacina), nu cel de dupa izolare.
+ */
+export function StaticChangeAnalysis({ device, detail, trace }: { device: EndpointDevice; detail: DeviceDetail; trace: ScanTraceView }) {
+  const prev = useTree(trace.previous?.entries);
+  const obs = useTree(trace.observed.entries);
+  const fin = useTree(trace.afterContainment?.entries);
+  const content = useTree(trace.media?.content.entries.length ? trace.media.content.entries : undefined);
+  const script = scriptFor(trace, approvedPaths(detail, trace));
+  const kinds: string[] = script.map((s) => s.kind);
+  const focus = ["verdict", "diff", "roots"].map((k) => kinds.lastIndexOf(k)).find((i) => i >= 0) ?? script.length;
+  const ctx: Ctx = { device, detail, trace, prev, obs, fin, content, historical: true };
+  return (
+    <div>
+      <div className="mb-4">
+        <Stage script={script} current={focus} sub={0} live={false} ctx={ctx} />
+      </div>
+      <ol>
+        {script.map((step, i) => {
+          const d = describe(step, step.ticks, false, ctx);
+          return (
+            <StepRow key={`${step.kind}-${step.analysis ?? ""}`} index={i} state={d.state} title={d.title} tip={d.tip} at={d.at} last={i === script.length - 1} explainMissing>
+              {d.body}
+            </StepRow>
+          );
+        })}
+      </ol>
+    </div>
   );
 }

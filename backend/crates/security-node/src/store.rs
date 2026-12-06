@@ -14,7 +14,7 @@ use security_common::limits::COMMAND_TTL;
 use security_common::merkle::{Manifest, ManifestEntry, file_hash};
 use security_common::msg::{
     BaselineProposal, Command, CommandAction, CommandOutcome, CommandResult, EventKind, FileChunk, FileVerdict,
-    Heartbeat, Hex32, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit,
+    Heartbeat, Hex32, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit, TrustedUsb,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -379,23 +379,79 @@ pub async fn insert_command(tx: &mut Tx, actor: &str, device_id: Uuid, action: &
     Ok(id)
 }
 
+/// Stocul de incredere USB al unui endpoint (decizii ale administratorului).
+pub async fn trusted_usb(tx: &mut Tx, device_id: Uuid) -> Result<Vec<TrustedUsb>> {
+    type Row = (String, String, String, String, String, Vec<u8>, String, DateTime<Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT stick, label, vendor_id, product_id, serial, content_root, approved_by, approved_at \
+         FROM usb_trusted WHERE device_id = $1 ORDER BY approved_at",
+    )
+    .bind(device_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(stick, label, vendor_id, product_id, serial, root, approved_by, approved_at)| TrustedUsb {
+                stick,
+                label,
+                vendor_id,
+                product_id,
+                serial,
+                content_root: hex(Some(root)),
+                approved_by,
+                approved_at: Some(approved_at),
+            },
+        )
+        .collect())
+}
+
 /// Heartbeat: timpul de receptie, radacina observata, coada si epoca AHPQ.
 pub async fn record_heartbeat(db: &PgPool, f: &Fence, hb: &Heartbeat) -> Result<SecurityState> {
     let (mut tx, state) = fenced(db, f).await?;
     let base = baseline(&mut tx, f.device_id).await?;
     let matches = matches!((hb.observed_root, base), (Some(o), Some((_, _, b))) if o == b);
-    sqlx::query(
+    let (lock_event, lock_since): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
         "UPDATE devices SET last_heartbeat_at = now(), observed_root = $2, queue_depth = $3, dropped_events = $4, \
-             verified_root_at = CASE WHEN $5 THEN now() ELSE verified_root_at END \
-         WHERE device_id = $1",
+             verified_root_at = CASE WHEN $5 THEN now() ELSE verified_root_at END, usb_lockdown_reported = $6 \
+         WHERE device_id = $1 RETURNING usb_lockdown_event, usb_lockdown_at",
     )
     .bind(f.device_id)
     .bind(hb.observed_root.as_ref().map(bytes))
     .bind(hb.queue_depth as i64)
     .bind(hb.dropped_events as i64)
     .bind(matches)
-    .execute(&mut *tx)
+    .bind(hb.usb_lockdown)
+    .fetch_one(&mut *tx)
     .await?;
+    // Nodul este autoritatea lockdown-ului USB: daca il are inregistrat si agentul
+    // spune ca nu il aplica (fara o ridicare ceruta), il reimpune.
+    if let (Some(event_id), Some(since)) = (lock_event, lock_since) {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+             AND action->>'action' IN ('usb_lock', 'usb_unlock')",
+        )
+        .bind(f.device_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if policy::reassert_usb_lockdown(true, hb.usb_lockdown, pending > 0) {
+            insert_command(
+                &mut tx,
+                &f.node,
+                f.device_id,
+                &CommandAction::UsbLock { event_id, since },
+            )
+            .await?;
+            audit(
+                &mut tx,
+                &f.node,
+                Some(f.device_id),
+                "usb_lockdown_reasserted",
+                json!({ "event_id": event_id, "reason": "the agent reported no USB lockdown" }),
+            )
+            .await?;
+        }
+    }
     sqlx::query("UPDATE connections SET ahpq_epoch = $2 WHERE connection_id = $1")
         .bind(f.connection_id)
         .bind(hb.ahpq_epoch as i64)
@@ -438,6 +494,7 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
         EventKind::Url { .. } => "url",
         EventKind::FileScan { .. } => "file_scan",
         EventKind::UsbScan { .. } => "usb_scan",
+        EventKind::UsbRefused { .. } => "usb_refused",
         EventKind::QueueOverflow { .. } => "queue_overflow",
     };
     let inserted = sqlx::query(
@@ -498,6 +555,55 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
                 insert_command(&mut tx, &f.node, f.device_id, &CommandAction::Quarantine).await?;
             }
         }
+        // Lockdown-ul USB declansat de agent (stick malitios scos automat): nodul il
+        // inregistreaza; de acum numai nodul il poate ridica.
+        match &ev.event {
+            EventKind::UsbScan { lockdown: true, .. } => {
+                let engaged = sqlx::query(
+                    "UPDATE devices SET usb_lockdown_at = $2, usb_lockdown_event = $3 \
+                     WHERE device_id = $1 AND usb_lockdown_event IS NULL",
+                )
+                .bind(f.device_id)
+                .bind(occurred_at)
+                .bind(ev.event_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if engaged == 1 {
+                    audit(
+                        &mut tx,
+                        &f.node,
+                        Some(f.device_id),
+                        "usb_lockdown_engaged",
+                        json!({ "event_id": ev.event_id, "since": occurred_at }),
+                    )
+                    .await?;
+                }
+            }
+            EventKind::UsbRefused {
+                device,
+                label,
+                lockdown_event,
+                ..
+            } => {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "usb_attach_refused",
+                    json!({
+                        "event_id": ev.event_id,
+                        "label": label,
+                        "vendor_id": device.vendor_id,
+                        "product_id": device.product_id,
+                        "serial": device.serial,
+                        "lockdown_event": lockdown_event,
+                    }),
+                )
+                .await?;
+            }
+            _ => {}
+        }
         // v3: un fisier nou curat pe un dispozitiv trusted -> snapshot cerut; nodul il
         // aproba automat numai daca trece verificarea din `auto_approve`.
         if let EventKind::FileScan {
@@ -543,18 +649,17 @@ pub async fn record_command_result(db: &PgPool, f: &Fence, r: &CommandResult) ->
     } else {
         "failed"
     };
-    let updated = sqlx::query(
+    let updated: Option<Json<CommandAction>> = sqlx::query_scalar(
         "UPDATE commands SET status = $3, completed_at = now(), detail = $4 \
-         WHERE command_id = $1 AND device_id = $2 AND status IN ('pending', 'sent')",
+         WHERE command_id = $1 AND device_id = $2 AND status IN ('pending', 'sent') RETURNING action",
     )
     .bind(r.command_id)
     .bind(f.device_id)
     .bind(status)
     .bind(&r.detail)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if updated == 1 {
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(Json(action)) = updated {
         audit(
             &mut tx,
             &f.node,
@@ -563,6 +668,28 @@ pub async fn record_command_result(db: &PgPool, f: &Fence, r: &CommandResult) ->
             json!({ "command_id": r.command_id, "status": status }),
         )
         .await?;
+        // Agentul a ridicat lockdown-ul cerut de nod: comunicarea USB este din nou permisa.
+        if let (CommandAction::UsbUnlock { event_id }, CommandOutcome::Ok) = (action, r.outcome) {
+            let lifted = sqlx::query(
+                "UPDATE devices SET usb_lockdown_at = NULL, usb_lockdown_event = NULL \
+                 WHERE device_id = $1 AND usb_lockdown_event = $2",
+            )
+            .bind(f.device_id)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if lifted == 1 {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "usb_lockdown_lifted",
+                    json!({ "event_id": event_id, "command_id": r.command_id, "detail": r.detail }),
+                )
+                .await?;
+            }
+        }
     }
     tx.commit().await?;
     Ok(())

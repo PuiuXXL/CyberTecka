@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::merkle::ManifestEntry;
 use crate::merkle::{ChangeKind, FileChange};
-use crate::msg::{FileVerdict, Hex32, ScanCheck, UrlVerdict, UsbVerdict};
+use crate::msg::{FileVerdict, Hex32, ScanCheck, TrustedUsb, UrlVerdict, UsbVerdict};
 
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
@@ -114,6 +114,22 @@ pub enum NodeRequest {
     /// nodul il promoveaza singur la primul heartbeat cu radacina egala cu
     /// baseline-ul aprobat. Auditat ca `lab_reset`.
     LabReset {
+        /// Dispozitivul.
+        device: String,
+    },
+    /// Decizia administratorului: un stick analizat `clean` devine dispozitiv
+    /// de incredere pe acest endpoint. Nodul ia identitatea si radacina
+    /// continutului din ultimul eveniment `UsbScan` al stick-ului (nu din cerere),
+    /// o inregistreaza auditat si trimite agentului lista completa.
+    TrustUsb {
+        /// Dispozitivul (endpoint-ul).
+        device: String,
+        /// Identificatorul stick-ului (`[a-z0-9_]`, cel mult 32).
+        stick: String,
+    },
+    /// Ridica lockdown-ul USB al endpoint-ului; refuzat cat timp incidentul
+    /// USB malitios este deschis. Numai nodul il poate ridica.
+    UsbUnlock {
         /// Dispozitivul.
         device: String,
     },
@@ -286,6 +302,26 @@ pub struct DeviceDetail {
     /// Versiunile baseline-ului (cele mai recente intai), cu caile aprobate.
     #[serde(default)]
     pub baseline_history: Vec<BaselineVersionInfo>,
+    /// Lockdown-ul USB inregistrat de nod, daca este in vigoare.
+    #[serde(default)]
+    pub usb_lockdown: Option<UsbLockdownInfo>,
+    /// Stocul de incredere USB decis pe nod.
+    #[serde(default)]
+    pub usb_trusted: Vec<TrustedUsb>,
+}
+
+/// Lockdown-ul USB, asa cum il vede nodul.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsbLockdownInfo {
+    /// Momentul declansarii (la agent).
+    pub since: DateTime<Utc>,
+    /// Evenimentul `UsbScan` care l-a declansat.
+    pub event_id: Uuid,
+    /// Ce a raportat agentul in ultimul heartbeat (`None` = inca nimic).
+    pub reported_by_agent: Option<bool>,
+    /// O cerere de ridicare asteapta agentul.
+    pub unlock_pending: bool,
 }
 
 /// O versiune aprobata a baseline-ului.
@@ -579,6 +615,40 @@ pub struct HardwareDevice {
     pub verdict: FileVerdict,
     /// Conectarea.
     pub attached_at: DateTime<Utc>,
+    /// Identitatea este in stocul de incredere al endpoint-ului.
+    #[serde(default)]
+    pub known: bool,
+}
+
+/// Lockdown-ul USB al agentului ("comunicarea USB taiata"). Simulat: o stare
+/// persistata a agentului; pe o gazda reala ar corespunde dezautorizarii
+/// porturilor (`authorized=0`) sau unei reguli USBGuard `block`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsbLockdown {
+    /// Momentul declansarii.
+    pub since: DateTime<Utc>,
+    /// Evenimentul `UsbScan` care l-a declansat.
+    pub event_id: Uuid,
+    /// Dispozitivul malitios (eticheta).
+    pub device: String,
+    /// Motivul (verificarile esuate).
+    pub reason: String,
+}
+
+/// Ce s-a intamplat cu un stick conectat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbOutcome {
+    /// Analizat si ramas conectat.
+    #[default]
+    Attached,
+    /// Malitios: scos automat de agent; lockdown USB.
+    Ejected,
+    /// Refuzat: lockdown USB in vigoare; doar identificat.
+    Refused,
+    /// Scos la cerere.
+    Detached,
 }
 
 /// Partea specifica USB a unei urme: dispozitivul, continutul si verificarile lui.
@@ -593,8 +663,23 @@ pub struct MediaTrace {
     pub device_checks: Vec<ScanCheck>,
     /// Ultima data cand acelasi dispozitiv (vid, pid, serie) a fost vazut si radacina continutului atunci.
     pub seen_before: Option<(DateTime<Utc>, Hex32)>,
-    /// Evenimentul `UsbScan`.
+    /// Evenimentul `UsbScan` (sau `UsbRefused`).
     pub event_id: Uuid,
+    /// Identitatea este in stocul de incredere al endpoint-ului.
+    #[serde(default)]
+    pub known: bool,
+    /// Ultima radacina a continutului analizata `clean` pentru acest dispozitiv.
+    #[serde(default)]
+    pub verified: Option<(DateTime<Utc>, Hex32)>,
+    /// Continut egal cu cel verificat: fisierele nu au mai fost analizate.
+    #[serde(default)]
+    pub fast_path: bool,
+    /// Scos automat de agent (verdict `malicious`); `after_containment` este inventarul de dupa.
+    #[serde(default)]
+    pub ejected: bool,
+    /// Lockdown-ul USB declansat de acest dispozitiv sau care l-a refuzat.
+    #[serde(default)]
+    pub lockdown: Option<UsbLockdown>,
 }
 
 /// Ce a produs o urma de scanare.
@@ -610,6 +695,8 @@ pub enum TraceCause {
     UsbAttached,
     /// Un dispozitiv USB deconectat.
     UsbDetached,
+    /// Un dispozitiv USB refuzat in timpul lockdown-ului (doar identificat).
+    UsbRefused,
 }
 
 /// O scanare care a schimbat directorul monitorizat: datele pe care consola
@@ -711,6 +798,12 @@ pub enum AgentResponse {
         entries: Vec<ManifestEntry>,
         /// Dispozitivele conectate.
         devices: Vec<HardwareDevice>,
+        /// Lockdown-ul USB in vigoare, daca exista.
+        #[serde(default)]
+        lockdown: Option<UsbLockdown>,
+        /// Dispozitivele cunoscute: configuratia agentului plus lista primita de la nod.
+        #[serde(default)]
+        known: Vec<TrustedUsb>,
     },
     /// Rezultatul analizei unui stick conectat sau scos.
     UsbScan {
@@ -718,6 +811,15 @@ pub enum AgentResponse {
         verdict: FileVerdict,
         /// Evenimentul pus in coada.
         event_id: Uuid,
+        /// Ce s-a intamplat cu stick-ul.
+        #[serde(default)]
+        outcome: UsbOutcome,
+        /// Identitatea era in stocul de incredere.
+        #[serde(default)]
+        known: bool,
+        /// Continut egal cu cel verificat: fisierele nu au mai fost analizate.
+        #[serde(default)]
+        fast_path: bool,
     },
     /// Ultimele scanari care au schimbat directorul (cele mai recente intai).
     ScanTraces {

@@ -17,9 +17,9 @@ use security_common::limits::LEASE_TTL;
 use security_common::link::{self, Incoming, Reassembler};
 use security_common::merkle::{Manifest, ManifestEntry, file_hash};
 use security_common::msg::{
-    BaselineProposal, Body, ChunkData, CommandAction, Envelope, EventKind, FileChunk, Heartbeat, Hello, Hex32,
-    LeaseStatus, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit, UrlVerdict, UsbAction, UsbDevice,
-    UsbVerdict,
+    BaselineProposal, Body, ChunkData, CommandAction, CommandOutcome, CommandResult, Envelope, EventKind, FileChunk,
+    FileVerdict, Heartbeat, Hello, Hex32, LeaseStatus, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit,
+    UrlVerdict, UsbAction, UsbDevice, UsbVerdict,
 };
 use security_node::store::{self, Acquired, Fence};
 use security_node::{NodeError, NodeState, admin};
@@ -186,6 +186,7 @@ fn heartbeat(root: Option<Hex32>) -> Heartbeat {
         queue_depth: 0,
         dropped_events: 0,
         ahpq_epoch: 0,
+        usb_lockdown: false,
     }
 }
 
@@ -1107,4 +1108,223 @@ async fn real_session_records_six_control_messages_and_public_metadata_only() {
     // Dupa activarea epocii 1 generatiile ratchet-ului pornesc de la 0, separat pe directii.
     assert_eq!((c.gen_agent_to_node, c.gen_node_to_agent), (Some(0), Some(0)));
     drop(h);
+}
+
+fn usb_scan(stick: &str, serial: &str, verdict: FileVerdict, root: u8) -> SecurityEvent {
+    let malicious = verdict == FileVerdict::Malicious;
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: EventKind::UsbScan {
+            action: UsbAction::Attached,
+            device: Box::new(UsbDevice {
+                vendor_id: "1209".into(),
+                product_id: "0002".into(),
+                device_type: "08/06/50".into(),
+                serial: Some(serial.into()),
+                devpath: format!("media/{stick}"),
+            }),
+            interfaces: vec!["08/06/50".into()],
+            content_root: Some(Hex32([root; 32])),
+            files: 1,
+            verdict,
+            checks: vec![],
+            inventory_root: Hex32([0; 32]),
+            simulated: true,
+            label: Some("Test stick".into()),
+            known: false,
+            fast_path: false,
+            ejected: malicious,
+            lockdown: malicious,
+        },
+    }
+}
+
+async fn pending_usb_command(db: &PgPool, id: Uuid, action: &str) -> Option<(Uuid, CommandAction)> {
+    let row: Option<(Uuid, sqlx::types::Json<CommandAction>)> = sqlx::query_as(
+        "SELECT command_id, action FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' = $2 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(action)
+    .fetch_optional(db)
+    .await
+    .unwrap();
+    row.map(|(c, a)| (c, a.0))
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn usb_trust_and_lockdown_are_decided_by_the_node() {
+    let _ = NEEDS_DB;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, creds) = enroll(&st, &ca).await;
+    let f = lease(&db, id, &creds, "node-a").await;
+    let refused = |r: NodeResponse| match r {
+        NodeResponse::Refused { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // Un stick nou, curat: numai inregistrat; administratorul il poate adauga.
+    let clean = usb_scan("unknown_stick", "FD-1", FileVerdict::Clean, 7);
+    store::record_event(&db, &f, chrono::Utc::now(), &clean).await.unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM incidents WHERE device_id = $1", id).await,
+        0
+    );
+    let msg = refused(
+        admin::handle(
+            Arc::clone(&st),
+            NodeRequest::TrustUsb {
+                device: name.clone(),
+                stick: "never_seen".into(),
+            },
+        )
+        .await,
+    );
+    assert!(msg.contains("connect it first"), "{msg}");
+    admin_ok(
+        &st,
+        NodeRequest::TrustUsb {
+            device: name.clone(),
+            stick: "unknown_stick".into(),
+        },
+    )
+    .await;
+    let (_, list) = pending_usb_command(&db, id, "usb_trust_list")
+        .await
+        .expect("trust list pushed");
+    let CommandAction::UsbTrustList { devices } = list else {
+        panic!("trust list");
+    };
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].serial, "FD-1");
+    assert_eq!(
+        devices[0].content_root,
+        Some(Hex32([7; 32])),
+        "root taken from the recorded scan"
+    );
+    assert!(devices[0].approved_by.starts_with("admin("));
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'usb_trusted'",
+            id
+        )
+        .await,
+        1
+    );
+
+    // Un stick malitios: incident, carantina, lockdown inregistrat de nod.
+    let bad = usb_scan("infected_stick", "Z9", FileVerdict::Malicious, 9);
+    store::record_event(&db, &f, chrono::Utc::now(), &bad).await.unwrap();
+    assert_eq!(state_of(&db, id).await, "quarantined");
+    let lock: Option<Uuid> = sqlx::query_scalar("SELECT usb_lockdown_event FROM devices WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(lock, Some(bad.event_id));
+    // Un stick malitios nu poate fi adaugat; in lockdown nici unul curat.
+    let msg = refused(
+        admin::handle(
+            Arc::clone(&st),
+            NodeRequest::TrustUsb {
+                device: name.clone(),
+                stick: "infected_stick".into(),
+            },
+        )
+        .await,
+    );
+    assert!(msg.contains("lockdown"), "{msg}");
+
+    // Agentul spune ca nu aplica lockdown-ul: nodul il reimpune.
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    let (lock_cmd, action) = pending_usb_command(&db, id, "usb_lock")
+        .await
+        .expect("lockdown reasserted");
+    assert!(matches!(action, CommandAction::UsbLock { event_id, .. } if event_id == bad.event_id));
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: lock_cmd,
+            outcome: CommandOutcome::Ok,
+            detail: "USB lockdown in force".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut hb = heartbeat(None);
+    hb.usb_lockdown = true;
+    store::record_heartbeat(&db, &f, &hb).await.unwrap();
+    assert!(
+        pending_usb_command(&db, id, "usb_lock").await.is_none(),
+        "no reassertion while applied"
+    );
+
+    // Numai nodul ridica lockdown-ul, si numai dupa remedierea incidentului USB.
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::UsbUnlock { device: name.clone() }).await);
+    assert!(msg.contains("still open"), "{msg}");
+    assert!(pending_usb_command(&db, id, "usb_unlock").await.is_none());
+    admin_ok(&st, NodeRequest::ResolveIncidents { device: name.clone() }).await;
+    admin_ok(&st, NodeRequest::UsbUnlock { device: name.clone() }).await;
+    let (unlock_cmd, action) = pending_usb_command(&db, id, "usb_unlock").await.expect("unlock queued");
+    assert!(matches!(action, CommandAction::UsbUnlock { event_id } if event_id == bad.event_id));
+    // Cat timp ridicarea asteapta agentul, nodul nu reimpune lockdown-ul.
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    assert!(pending_usb_command(&db, id, "usb_lock").await.is_none());
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(&st), NodeRequest::Detail { device: name.clone() }).await
+    else {
+        panic!("detail");
+    };
+    let info = detail.usb_lockdown.expect("still recorded until the agent applies it");
+    assert!(info.unlock_pending);
+    assert_eq!(detail.usb_trusted.len(), 1);
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: unlock_cmd,
+            outcome: CommandOutcome::Ok,
+            detail: "USB lockdown lifted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let lock: Option<Uuid> = sqlx::query_scalar("SELECT usb_lockdown_event FROM devices WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(lock, None);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'usb_lockdown_lifted'",
+            id
+        )
+        .await,
+        1
+    );
+
+    // Resetul de laborator sterge stocul de incredere si orice lockdown.
+    let again = usb_scan("badusb", "KB", FileVerdict::Malicious, 3);
+    store::record_event(&db, &f, chrono::Utc::now(), &again).await.unwrap();
+    admin_ok(&st, NodeRequest::LabReset { device: name.clone() }).await;
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM usb_trusted WHERE device_id = $1", id).await,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM devices WHERE device_id = $1 AND usb_lockdown_event IS NOT NULL",
+            id
+        )
+        .await,
+        0
+    );
 }

@@ -16,7 +16,11 @@
 //!   demo failover --stop-node node-a
 //!   lab tamper|add-file|access --agent a1      (o singura etapa, raspuns JSON)
 //!   lab inject-file --agent a1 --sample ID     (proba inerta: report|notes|eicar|invoice_script|masqueraded_binary)
-//!   lab usb-insert|usb-eject --agent a1 --stick ID  (company_stick|unknown_stick|infected_stick|badusb)
+//!   lab usb-insert|usb-eject --agent a1 --stick ID  (company_stick|unknown_stick|partner_stick|infected_stick|badusb)
+//!   lab usb-reconnect --agent a1 --stick ID [--content same|changed|infected]  (numai un dispozitiv cunoscut)
+//!   lab usb-trust --agent a1 --stick ID        (decizia administratorului pe nod: stick analizat clean -> de incredere)
+//!   lab usb-unlock --agent a1                  (nodul ridica lockdown-ul USB; refuzat cu incidentul USB deschis)
+//!   lab hardware --agent a1                    (inventarul hardware, lockdown-ul si dispozitivele cunoscute; JSON)
 //!   lab repair --agent a1                      (restore, sesiune noua, remediere, reintegrare; raspuns JSON)
 //!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
 //!   lab connect|disconnect --agent a1|all      (modul legaturii agentului, raspuns JSON)
@@ -198,13 +202,43 @@ async fn run(args: Args) -> Result<()> {
             );
             Ok(())
         }
-        ("lab", "usb-insert") => {
+        ("lab", verb @ ("usb-insert" | "usb-reconnect")) => {
             let agent = args.req("--agent")?;
-            let (stick, result) = demo::insert_stick(&lab, &agent, &args.req("--stick")?).await?;
+            let id = args.req("--stick")?;
+            let (stick, result) = if verb == "usb-insert" {
+                demo::insert_stick(&lab, &agent, &id, sticks::Content::Same).await?
+            } else {
+                let content = args.opt("--content").unwrap_or_else(|| "same".into());
+                let content = sticks::Content::parse(&content)
+                    .ok_or_else(|| Error::Usage("--content must be same, changed or infected".into()))?;
+                demo::reconnect_stick(&lab, &agent, &id, content).await?
+            };
             println!(
                 "{}",
-                serde_json::json!({ "agent": agent, "stick": stick.id, "expected": stick.expected, "result": result })
+                serde_json::json!({ "agent": agent, "stick": stick.id, "label": stick.label, "expected": stick.expected, "result": result })
             );
+            Ok(())
+        }
+        ("lab", "usb-trust") => {
+            let agent = args.req("--agent")?;
+            let stick = args.req("--stick")?;
+            let message = demo::usb_trust(&lab, &agent, &stick).await?;
+            println!(
+                "{}",
+                serde_json::json!({ "agent": agent, "stick": stick, "message": message })
+            );
+            Ok(())
+        }
+        ("lab", "usb-unlock") => {
+            let agent = args.req("--agent")?;
+            let message = demo::usb_unlock(&lab, &agent).await?;
+            println!("{}", serde_json::json!({ "agent": agent, "message": message }));
+            Ok(())
+        }
+        ("lab", "hardware") => {
+            let agent = args.req("--agent")?;
+            let hw = demo::hardware(&lab, &agent).await?;
+            println!("{}", serde_json::to_string(&hw).map_err(security_common::Error::from)?);
             Ok(())
         }
         ("lab", "usb-eject") => {

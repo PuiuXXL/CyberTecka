@@ -186,6 +186,36 @@ export interface HardwareDeviceView {
   files: number;
   verdict: FileVerdict;
   attachedAt: number;
+  /** Identitatea (vendor, product, serie) este in stocul de incredere al endpoint-ului. */
+  known?: boolean;
+}
+
+/**
+ * Lockdown-ul USB ("comunicarea USB taiata"): simulat, o stare persistata a
+ * agentului. Pe o gazda reala: porturi dezautorizate sau o regula USBGuard `block`.
+ */
+export interface UsbLockdownView {
+  since: number;
+  /** Evenimentul `UsbScan` care l-a declansat. */
+  eventId: string;
+  /** Dispozitivul malitios (eticheta). */
+  device: string;
+  /** Verificarile esuate. */
+  reason: string;
+}
+
+/** Un dispozitiv USB de incredere pe endpoint (configuratia agentului sau decizia unui administrator pe nod). */
+export interface KnownUsbView {
+  /** Identificatorul stick-ului simulat (din lista inchisa). */
+  stick: string;
+  label: string;
+  vendorId: string;
+  productId: string;
+  serial: string;
+  /** Radacina continutului analizat `clean` la adaugare; lipsa pentru cele din configuratie. */
+  contentRoot?: string;
+  approvedBy: string;
+  approvedAt?: number;
 }
 
 /** Inventarul hardware: frunzele arborelui si dispozitivele. */
@@ -193,6 +223,10 @@ export interface HardwareView {
   root: string;
   entries: ManifestEntry[];
   devices: HardwareDeviceView[];
+  /** Lockdown-ul USB aplicat acum de agent. */
+  lockdown?: UsbLockdownView;
+  /** Dispozitivele cunoscute de agent. */
+  known?: KnownUsbView[];
 }
 
 /** Partea USB a unei urme: dispozitivul, continutul si verificarile lui. */
@@ -202,6 +236,16 @@ export interface MediaTraceView {
   deviceChecks: ScanCheck[];
   seenBefore?: { at: number; root: string };
   eventId: string;
+  /** Identitatea era in stocul de incredere. */
+  known?: boolean;
+  /** Ultima radacina a continutului analizata `clean` (dispozitive cunoscute). */
+  verified?: { at: number; root: string };
+  /** Continut egal cu cel verificat: fisierele nu au mai fost analizate. */
+  fastPath?: boolean;
+  /** Scos automat de agent (malitios); `afterContainment` este inventarul de dupa. */
+  ejected?: boolean;
+  /** Lockdown-ul declansat de acest dispozitiv sau care l-a refuzat. */
+  lockdown?: UsbLockdownView;
 }
 
 /** O scanare care a schimbat directorul: tot rationamentul agentului, redat pas cu pas. */
@@ -218,8 +262,8 @@ export interface ScanTraceView {
   analyses: TraceAnalysis[];
   integrityEvent?: string;
   manifestUs: number;
-  /** Ce a produs urma: o schimbare, o restaurare sau un dispozitiv USB. */
-  cause: "change" | "restore" | "usb_attached" | "usb_detached";
+  /** Ce a produs urma: o schimbare, o restaurare sau un dispozitiv USB (conectat, scos, refuzat in lockdown). */
+  cause: "change" | "restore" | "usb_attached" | "usb_detached" | "usb_refused";
   /** Pentru USB: manifestele urmei sunt inventarul hardware; aici, stick-ul. */
   media?: MediaTraceView;
 }
@@ -272,6 +316,10 @@ export interface DeviceDetail {
   baselineHistory: BaselineVersion[];
   /** Inventarul hardware; lipsa = agentul nu raspunde. */
   hardware?: HardwareView;
+  /** Lockdown-ul USB inregistrat de nod (autoritatea care il ridica). */
+  usbLockdown?: { since: number; eventId: string; reportedByAgent?: boolean; unlockPending: boolean };
+  /** Stocul de incredere USB decis pe nod. */
+  usbTrusted?: KnownUsbView[];
 }
 
 // --- Fluxul de evenimente ---

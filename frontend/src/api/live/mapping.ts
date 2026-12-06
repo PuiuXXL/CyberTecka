@@ -6,12 +6,14 @@ import type {
   EndpointDevice,
   FileScanView,
   HardwareDeviceView,
+  KnownUsbView,
   ManifestEntry,
   RestoreView,
   ScanCheck,
   ScanTraceView,
   SecurityState,
   SystemSnapshot,
+  UsbLockdownView,
 } from "@/domain/types";
 
 /** Forma exacta a `security_common::admin::DeviceStatus`. */
@@ -153,6 +155,8 @@ interface DetailDto {
   };
   reintegration_blockers: string[] | null;
   baseline_history?: { version: number; root: string; approved_at: string; approved_by: string; paths: string[] }[];
+  usb_lockdown?: { since: string; event_id: string; reported_by_agent: boolean | null; unlock_pending: boolean } | null;
+  usb_trusted?: TrustedUsbDto[];
   /** Lipseste la un nod mai vechi. */
   file_scans?: {
     event_id: string;
@@ -187,7 +191,42 @@ interface HardwareDeviceDto {
   files: number;
   verdict: FileScanView["verdict"];
   attached_at: string;
+  known?: boolean;
 }
+
+/** `security_common::msg::TrustedUsb`. */
+interface TrustedUsbDto {
+  stick: string;
+  label: string;
+  vendor_id: string;
+  product_id: string;
+  serial: string;
+  content_root: string | null;
+  approved_by: string;
+  approved_at: string | null;
+}
+
+/** `security_common::admin::UsbLockdown`. */
+interface UsbLockdownDto {
+  since: string;
+  event_id: string;
+  device: string;
+  reason: string;
+}
+
+const mapKnownUsb = (t: TrustedUsbDto): KnownUsbView => ({
+  stick: t.stick,
+  label: t.label,
+  vendorId: t.vendor_id,
+  productId: t.product_id,
+  serial: t.serial,
+  contentRoot: opt(t.content_root),
+  approvedBy: t.approved_by,
+  approvedAt: ts(t.approved_at),
+});
+
+const mapLockdown = (l: UsbLockdownDto | null | undefined): UsbLockdownView | undefined =>
+  l ? { since: Date.parse(l.since), eventId: l.event_id, device: l.device, reason: l.reason } : undefined;
 
 const mapHardwareDevice = (d: HardwareDeviceDto): HardwareDeviceView => ({
   id: d.id,
@@ -203,6 +242,7 @@ const mapHardwareDevice = (d: HardwareDeviceDto): HardwareDeviceView => ({
   files: d.files,
   verdict: d.verdict,
   attachedAt: Date.parse(d.attached_at),
+  known: d.known ?? false,
 });
 
 interface TraceDto {
@@ -232,6 +272,11 @@ interface TraceDto {
     device_checks: CheckDto[];
     seen_before: [string, string] | null;
     event_id: string;
+    known?: boolean;
+    verified?: [string, string] | null;
+    fast_path?: boolean;
+    ejected?: boolean;
+    lockdown?: UsbLockdownDto | null;
   } | null;
 }
 
@@ -241,7 +286,13 @@ export interface BridgeDetailDto {
   observed: { root: string | null; entries: ManifestEntry[] } | null;
   /** Lipsa sau `null` daca agentul nu raspunde. */
   traces?: TraceDto[] | null;
-  hardware?: { root: string; entries: ManifestEntry[]; devices: HardwareDeviceDto[] } | null;
+  hardware?: {
+    root: string;
+    entries: ManifestEntry[];
+    devices: HardwareDeviceDto[];
+    lockdown?: UsbLockdownDto | null;
+    known?: TrustedUsbDto[];
+  } | null;
 }
 
 const check = (c: CheckDto): ScanCheck => ({ ...c, mitre: opt(c.mitre), detail: opt(c.detail) });
@@ -275,6 +326,11 @@ export function mapTrace(t: TraceDto): ScanTraceView {
           deviceChecks: t.media.device_checks.map(check),
           seenBefore: t.media.seen_before ? { at: Date.parse(t.media.seen_before[0]), root: t.media.seen_before[1] } : undefined,
           eventId: t.media.event_id,
+          known: t.media.known ?? false,
+          verified: t.media.verified ? { at: Date.parse(t.media.verified[0]), root: t.media.verified[1] } : undefined,
+          fastPath: t.media.fast_path ?? false,
+          ejected: t.media.ejected ?? false,
+          lockdown: mapLockdown(t.media.lockdown),
         }
       : undefined,
   };
@@ -353,7 +409,24 @@ export function mapDetail(dto: BridgeDetailDto, deviceId: string, now: number): 
       ruleset: f.event.ruleset,
     })),
     traces: (dto.traces ?? []).map(mapTrace),
-    hardware: dto.hardware ? { root: dto.hardware.root, entries: dto.hardware.entries, devices: dto.hardware.devices.map(mapHardwareDevice) } : undefined,
+    hardware: dto.hardware
+      ? {
+          root: dto.hardware.root,
+          entries: dto.hardware.entries,
+          devices: dto.hardware.devices.map(mapHardwareDevice),
+          lockdown: mapLockdown(dto.hardware.lockdown),
+          known: (dto.hardware.known ?? []).map(mapKnownUsb),
+        }
+      : undefined,
+    usbLockdown: d.usb_lockdown
+      ? {
+          since: Date.parse(d.usb_lockdown.since),
+          eventId: d.usb_lockdown.event_id,
+          reportedByAgent: opt(d.usb_lockdown.reported_by_agent),
+          unlockPending: d.usb_lockdown.unlock_pending,
+        }
+      : undefined,
+    usbTrusted: (d.usb_trusted ?? []).map(mapKnownUsb),
     baselineHistory: (d.baseline_history ?? []).map((b) => ({
       version: b.version,
       root: b.root,

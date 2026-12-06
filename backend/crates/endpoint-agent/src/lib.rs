@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use security_common::admin::LinkMode;
+use security_common::admin::{LinkMode, UsbLockdown};
 use security_common::config::AgentConfig;
 use security_common::msg::{EventKind, Hex32, SecurityEvent};
 use tokio::sync::{Notify, watch};
@@ -66,6 +66,8 @@ pub struct Agent {
     pub scanner: Arc<scan::Scanner>,
     /// Inventarul hardware (stick-urile simulate conectate).
     pub hardware: tokio::sync::Mutex<media::Inventory>,
+    /// Lockdown-ul USB in vigoare (copie a starii persistate in `store`).
+    pub usb_lockdown: Mutex<Option<UsbLockdown>>,
     /// Radacina Merkle observata.
     pub observed_root: Mutex<Option<Hex32>>,
     /// Legatura curenta.
@@ -92,6 +94,11 @@ impl Agent {
         let blocklist = url_check::Blocklist::load(&cfg.url_blocklist)?;
         let scanner = Arc::new(scan::Scanner::load(&cfg.scan_dir)?);
         tracing::info!(ruleset = %scanner.ruleset(), "file analysis ready");
+        // Lockdown-ul USB supravietuieste repornirii: numai nodul il ridica.
+        let usb_lockdown = store.usb_lockdown().await?;
+        if let Some(l) = &usb_lockdown {
+            tracing::warn!(since = %l.since, device = %l.device, "USB lockdown in force: new devices are refused");
+        }
         let mode = if standby {
             LinkMode::Standby
         } else {
@@ -105,6 +112,7 @@ impl Agent {
             blocklist,
             scanner,
             hardware: tokio::sync::Mutex::new(media::Inventory::new()),
+            usb_lockdown: Mutex::new(usb_lockdown),
             observed_root: Mutex::new(None),
             link: Mutex::new(LinkStatus::default()),
             wake: Notify::new(),
@@ -177,6 +185,25 @@ impl Agent {
             .observed_root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = root;
+    }
+
+    /// Lockdown-ul USB in vigoare.
+    #[must_use]
+    pub fn lockdown(&self) -> Option<UsbLockdown> {
+        self.usb_lockdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Persista, apoi aplica, lockdown-ul USB (`None` il ridica).
+    pub async fn set_lockdown(&self, lockdown: Option<UsbLockdown>) -> Result<()> {
+        self.store.set_usb_lockdown(lockdown.as_ref()).await?;
+        *self
+            .usb_lockdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lockdown;
+        Ok(())
     }
 
     /// Copie a starii legaturii.

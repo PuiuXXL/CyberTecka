@@ -16,6 +16,8 @@ export type DeviceActionId =
   | "inject_file"
   | "usb_insert"
   | "usb_eject"
+  | "usb_trust"
+  | "usb_unlock"
   | "repair"
   | "usb"
   | "url"
@@ -77,11 +79,15 @@ export const FILE_SAMPLES: FileSampleInfo[] = [
   },
 ];
 
-export type StickId = "company_stick" | "unknown_stick" | "infected_stick" | "badusb";
+export type StickId = "company_stick" | "unknown_stick" | "partner_stick" | "infected_stick" | "badusb";
+
+/** Continutul unui dispozitiv cunoscut la reconectare (`sticks::Content`). */
+export type UsbContent = "same" | "changed" | "infected";
 
 export interface StickInfo {
   id: StickId;
   label: string;
+  /** Verdictul asteptat ca dispozitiv nou, cu continutul de la livrare. */
   expected: "clean" | "suspicious" | "malicious";
   about: string;
 }
@@ -92,32 +98,47 @@ export const STICKS: StickInfo[] = [
     id: "company_stick",
     label: "Company stick",
     expected: "clean",
-    about: "An allowlisted storage stick (1209:0001) with a few documents. Every check should pass.",
+    about: "A managed storage stick (1209:0001, serial CTK-0001-A1) declared in the endpoint's configuration, with a few documents. It starts as a known device.",
   },
   {
     id: "unknown_stick",
     label: "Unknown stick",
-    expected: "suspicious",
-    about: "A storage stick that is not on the allowlist (1209:0002). Its files are clean, but an unknown device is suspicious until someone reviews it.",
+    expected: "clean",
+    about: "A stick never seen on this endpoint (1209:0002) with a list of holiday photos. Clean: no incident, and you can add it as a known device.",
+  },
+  {
+    id: "partner_stick",
+    label: "Partner stick",
+    expected: "clean",
+    about: "A partner's drive (1209:0003) with a contract summary and a contacts list. Clean: no incident, and you can add it as a known device.",
   },
   {
     id: "infected_stick",
     label: "Infected stick",
     expected: "malicious",
-    about: "Clones the allowlisted identifiers (1209:0001) but carries autorun.inf, a disguised launcher, a dropper script, EICAR and a hidden persistence script. All inert.",
+    about: "Clones the company stick's model (1209:0001) with another serial and carries autorun.inf, a disguised launcher, a dropper script, EICAR and a hidden persistence script. All inert. The agent ejects it and blocks USB.",
   },
   {
     id: "badusb",
     label: "BadUSB stick",
     expected: "malicious",
-    about: "Declares a keyboard next to its storage: it could type commands by itself (keystroke injection). Its only file is a harmless README.",
+    about: "Declares a keyboard next to its storage: it could type commands by itself (keystroke injection). Its only file is a harmless README. The agent ejects it and blocks USB.",
   },
 ];
 
+/** Cum se reconecteaza un dispozitiv cunoscut. */
+export const USB_CONTENTS: { value: UsbContent; label: string; about: string }[] = [
+  { value: "same", label: "As last seen", about: "Same files as when it was last verified: the agent recomputes the content tree, finds the same root and does not analyse the files again." },
+  { value: "changed", label: "Changed elsewhere", about: "Someone added a clean document on another computer: the content root differs, so every file is analysed again, as for a new device." },
+  { value: "infected", label: "Infected elsewhere", about: "The infected stick's payload was copied onto it on another computer: same trusted identity, malicious content. It is treated as malicious: ejected, USB blocked." },
+];
+
 export type ActionRequest =
-  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject">; device: string }
+  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
   | { action: "inject_file"; device: string; sample: FileSampleId }
-  | { action: "usb_insert" | "usb_eject"; device: string; stick: StickId }
+  // Cu `content`: reconectarea unui dispozitiv cunoscut (`securityctl lab usb-reconnect`).
+  | { action: "usb_insert"; device: string; stick: StickId; content?: UsbContent }
+  | { action: "usb_eject" | "usb_trust"; device: string; stick: StickId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeActionId; node: string }
@@ -201,7 +222,7 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
   },
   usb_insert: {
     label: "Insert a stick",
-    does: "Simulates plugging in a USB stick: the agent reads its descriptor and mounted files without running anything, updates its hardware inventory tree and analyses the device and every file.",
+    does: "Simulates plugging in a USB stick: the agent reads its descriptor and mounted files without running anything, builds the content Merkle tree, updates its hardware inventory tree and analyses the device and every file. A malicious stick is ejected at once and USB is blocked; while USB is blocked, a stick is only identified and refused.",
     cli: "securityctl lab usb-insert --agent {t} --stick <id>",
     group: "inject",
   },
@@ -211,9 +232,21 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
     cli: "securityctl lab usb-eject --agent {t} --stick <id>",
     group: "respond",
   },
+  usb_trust: {
+    label: "Add device",
+    does: "An administrator decision on the node: the stick's identity (vendor, product, serial) and its content root, taken from the agent's clean analysis already recorded by the node, become a known device of this endpoint. Audited in PostgreSQL and sent to the agent over AHPQ. The node refuses a device that was not analysed clean.",
+    cli: "securityctl lab usb-trust --agent {t} --stick <id>",
+    group: "respond",
+  },
+  usb_unlock: {
+    label: "Unblock USB",
+    does: "Asks the node to lift the USB lockdown. Only the node can lift it, and it refuses while the malicious USB incident is open. The agent applies the decision over AHPQ.",
+    cli: "securityctl lab usb-unlock --agent {t}",
+    group: "respond",
+  },
   repair: {
     label: "Repair problem",
-    does: "Runs the whole response in order: ejects flagged sticks, restores the last approved baseline if needed, opens a fresh mutual TLS + AHPQ session, marks the incident remediated and asks the node to reintegrate. The node checks every step and can refuse; the repair stops there and says why.",
+    does: "Runs the whole response in order: restarts the agent first if it is not running, ejects flagged sticks, restores the last approved baseline if needed, opens a fresh mutual TLS + AHPQ session, marks the incident remediated, asks the node to lift a USB lockdown, then asks the node to reintegrate. The node checks every step and can refuse; the repair stops there and says why.",
     cli: "securityctl lab repair --agent {t}",
     group: "respond",
   },

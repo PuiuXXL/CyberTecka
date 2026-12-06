@@ -357,14 +357,20 @@ async fn establish(conn: &mut Conn, auth: &DeviceAuth) -> Result<Option<Fence>> 
             Ok(None)
         }
         Acquired::Granted { fence, state } => {
-            conn.status(LeaseStatus::Granted, state, fence.generation).await?;
+            if let Err(e) = conn.status(LeaseStatus::Granted, state, fence.generation).await {
+                // Sesiunea nu a pornit: lease-ul acordat nu ramane activ inca 15 s
+                // (dispozitivul ar parea online fara nicio sesiune).
+                let _ = store::release_lease(&conn.state.db, &fence, "session setup failed").await;
+                return Err(e);
+            }
             Ok(Some(fence))
         }
     }
 }
 
 enum Tick {
-    In(Result<Option<Envelope>>),
+    // In `Box`: un `Envelope` (cu evenimentele USB) depaseste 200 de octeti.
+    In(Box<Result<Option<Envelope>>>),
     Renew,
     Dispatch,
     Kick,
@@ -376,13 +382,13 @@ async fn serve(conn: &mut Conn, fence: &Fence, kick: &tokio::sync::Notify) -> Re
     let mut last_heartbeat = Instant::now();
     loop {
         let tick = tokio::select! {
-            r = conn.recv() => Tick::In(r),
+            r = conn.recv() => Tick::In(Box::new(r)),
             _ = renew.tick() => Tick::Renew,
             _ = dispatch.tick() => Tick::Dispatch,
             () = kick.notified() => Tick::Kick,
         };
         match tick {
-            Tick::In(r) => match r? {
+            Tick::In(r) => match (*r)? {
                 None => return Ok("agent closed the session"),
                 Some(env) => {
                     if matches!(env.body, Body::Heartbeat(_)) {

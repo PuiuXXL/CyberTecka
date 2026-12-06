@@ -9,11 +9,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use security_common::admin::{
     AuditEntry, BaselineInfo, BaselineVersionInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus,
-    FileScanInfo, IncidentInfo, MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
+    FileScanInfo, IncidentInfo, MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry, UsbLockdownInfo,
 };
 use security_common::limits::OFFLINE_AFTER;
 use security_common::merkle::Manifest;
-use security_common::msg::{CommandAction, Hex32, SecurityState};
+use security_common::msg::{CommandAction, EventKind, FileVerdict, Hex32, MAX_TRUSTED_USB, SecurityState};
 use serde_json::json;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -160,7 +160,185 @@ async fn dispatch(state: &NodeState, req: NodeRequest) -> Result<NodeResponse> {
         } => feed(state, after_audit, after_telemetry, limit).await,
         NodeRequest::Detail { device } => detail(state, &device).await,
         NodeRequest::LabReset { device } => lab_reset(state, &device).await,
+        NodeRequest::TrustUsb { device, stick } => trust_usb(state, &device, &stick).await,
+        NodeRequest::UsbUnlock { device } => usb_unlock(state, &device).await,
     }
+}
+
+/// Decizia administratorului: un stick analizat `clean` devine de incredere pe
+/// endpoint. Identitatea si radacina continutului vin din ultimul eveniment
+/// `UsbScan` de conectare al stick-ului (inregistrat de nod), nu din cerere.
+async fn trust_usb(state: &NodeState, device: &str, stick: &str) -> Result<NodeResponse> {
+    if stick.is_empty()
+        || stick.len() > 32
+        || !stick
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(NodeError::Refused("stick id must be 1..32 of [a-z0-9_]".into()));
+    }
+    let actor = actor(state);
+    let (mut tx, id, name, _) = locked(state, device).await?;
+    let lockdown: Option<Uuid> = sqlx::query_scalar("SELECT usb_lockdown_event FROM devices WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if lockdown.is_some() {
+        return Err(NodeError::Refused(format!(
+            "{name} is in USB lockdown: no device can be trusted until the node lifts it"
+        )));
+    }
+    let row: Option<(Uuid, Json<EventKind>)> = sqlx::query_as(
+        "SELECT event_id, payload FROM events WHERE device_id = $1 AND kind = 'usb_scan' \
+         AND payload->>'action' = 'attached' AND payload->'device'->>'devpath' = $2 \
+         ORDER BY occurred_at DESC, received_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(format!("media/{stick}"))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((
+        event_id,
+        Json(EventKind::UsbScan {
+            device: d,
+            content_root: Some(root),
+            verdict,
+            label,
+            ejected,
+            ..
+        }),
+    )) = row
+    else {
+        return Err(NodeError::Refused(format!(
+            "no analysis of {stick} recorded for {name}: connect it first"
+        )));
+    };
+    if verdict != FileVerdict::Clean || ejected {
+        return Err(NodeError::Refused(
+            format!(
+                "the last analysis of {stick} on {name} was {verdict:?}: only a device analysed clean can be trusted"
+            )
+            .to_lowercase(),
+        ));
+    }
+    let Some(serial) = d.serial else {
+        return Err(NodeError::Refused(
+            "a device without a serial number cannot be trusted".into(),
+        ));
+    };
+    let label = label.unwrap_or_else(|| stick.to_string());
+    sqlx::query(
+        "INSERT INTO usb_trusted (device_id, vendor_id, product_id, serial, stick, label, content_root, event_id, approved_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (device_id, vendor_id, product_id, serial) DO UPDATE SET stick = EXCLUDED.stick, label = EXCLUDED.label, \
+             content_root = EXCLUDED.content_root, event_id = EXCLUDED.event_id, approved_by = EXCLUDED.approved_by, approved_at = now()",
+    )
+    .bind(id)
+    .bind(d.vendor_id.to_ascii_lowercase())
+    .bind(d.product_id.to_ascii_lowercase())
+    .bind(&serial)
+    .bind(stick)
+    .bind(&label)
+    .bind(root.0.to_vec())
+    .bind(event_id)
+    .bind(&actor)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| NodeError::Refused(format!("device not trusted: {e}")))?;
+    // Lista trimisa agentului este limitata (`MAX_TRUSTED_USB`); peste limita, tranzactia se anuleaza.
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM usb_trusted WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if total > MAX_TRUSTED_USB as i64 {
+        return Err(NodeError::Refused(format!(
+            "{name} already has {MAX_TRUSTED_USB} trusted USB devices"
+        )));
+    }
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "usb_trusted",
+        json!({
+            "stick": stick,
+            "label": label,
+            "vendor_id": d.vendor_id,
+            "product_id": d.product_id,
+            "serial": serial,
+            "content_root": root,
+            "event_id": event_id,
+        }),
+    )
+    .await?;
+    // Agentul primeste lista completa (idempotent): o comanda persistata, livrata prin AHPQ.
+    let devices = store::trusted_usb(&mut tx, id).await?;
+    let cid = store::insert_command(&mut tx, &actor, id, &CommandAction::UsbTrustList { devices }).await?;
+    tx.commit().await?;
+    Ok(done(
+        format!(
+            "{label} ({}:{} {serial}) trusted on {name}; the agent receives the list over AHPQ",
+            d.vendor_id, d.product_id
+        ),
+        Some(cid),
+    ))
+}
+
+/// Ridicarea lockdown-ului USB: numai nodul o cere, si numai dupa ce incidentul
+/// USB malitios a fost remediat. Agentul o aplica la primirea comenzii.
+async fn usb_unlock(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, _) = locked(state, device).await?;
+    let event: Option<Uuid> = sqlx::query_scalar("SELECT usb_lockdown_event FROM devices WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let open: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND resolved_at IS NULL")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if let Some(reason) = policy::usb_unlock_refusal(event.is_some(), &open) {
+        if event.is_some() {
+            store::audit(
+                &mut tx,
+                &actor,
+                Some(id),
+                "usb_unlock_refused",
+                json!({ "reason": reason }),
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(NodeError::Refused(format!("{name}: {reason}")));
+    }
+    let Some(event_id) = event else {
+        return Err(NodeError::Refused(format!("{name}: no USB lockdown in force")));
+    };
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "SELECT command_id FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' = 'usb_unlock' LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cid) = pending {
+        return Ok(done(format!("USB unlock of {name} already requested"), Some(cid)));
+    }
+    let cid = store::insert_command(&mut tx, &actor, id, &CommandAction::UsbUnlock { event_id }).await?;
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "usb_unlock_requested",
+        json!({ "event_id": event_id, "command_id": cid }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(done(
+        format!("USB lockdown of {name}: lift requested; the agent applies it over AHPQ"),
+        Some(cid),
+    ))
 }
 
 /// Resetarea de laborator a unui dispozitiv. Revocarea nu se anuleaza.
@@ -191,14 +369,22 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    // Stocul de incredere USB si lockdown-ul revin la starea de dupa `demo-up`
+    // (agentul le sterge pe ale lui in acelasi `lab reset`).
+    let usb_trusted_removed = sqlx::query("DELETE FROM usb_trusted WHERE device_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     // Radacina observata se raporteaza din nou la urmatorul heartbeat.
-    sqlx::query(
-        "UPDATE devices SET security_state = 'pending', observed_root = NULL, verified_root_at = NULL, \
-         restore_verified_at = NULL, state_changed_at = CASE WHEN security_state = 'pending' THEN state_changed_at ELSE now() END \
-         WHERE device_id = $1",
+    let usb_lockdown_cleared: bool = sqlx::query_scalar(
+        "UPDATE devices d SET security_state = 'pending', observed_root = NULL, verified_root_at = NULL, \
+         restore_verified_at = NULL, state_changed_at = CASE WHEN d.security_state = 'pending' THEN d.state_changed_at ELSE now() END, \
+         usb_lockdown_at = NULL, usb_lockdown_event = NULL, usb_lockdown_reported = NULL \
+         FROM devices old WHERE d.device_id = $1 AND old.device_id = d.device_id RETURNING old.usb_lockdown_event IS NOT NULL",
     )
     .bind(id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     store::audit(
         &mut tx,
@@ -210,6 +396,8 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
             "incidents_resolved": incidents,
             "commands_expired": commands,
             "policy_baselines_removed": removed_versions,
+            "usb_lockdown_cleared": usb_lockdown_cleared,
+            "usb_trusted_removed": usb_trusted_removed,
         }),
     )
     .await?;
@@ -482,6 +670,30 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
     } else {
         None
     };
+    let (lock_at, lock_event, lock_reported, unlock_pending): (
+        Option<DateTime<Utc>>,
+        Option<Uuid>,
+        Option<bool>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT usb_lockdown_at, usb_lockdown_event, usb_lockdown_reported, \
+                    EXISTS (SELECT 1 FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+                            AND action->>'action' = 'usb_unlock') \
+             FROM devices WHERE device_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let usb_lockdown = match (lock_at, lock_event) {
+        (Some(since), Some(event_id)) => Some(UsbLockdownInfo {
+            since,
+            event_id,
+            reported_by_agent: lock_reported,
+            unlock_pending,
+        }),
+        _ => None,
+    };
+    let usb_trusted = store::trusted_usb(&mut tx, id).await?;
     tx.commit().await?;
     Ok(NodeResponse::Detail {
         detail: Box::new(DeviceDetail {
@@ -519,6 +731,8 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
             restore,
             reintegration_blockers,
             baseline_history,
+            usb_lockdown,
+            usb_trusted,
             file_scans: file_scans
                 .into_iter()
                 .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {

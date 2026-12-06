@@ -24,7 +24,9 @@ export type StepKind =
   | "identify"
   | "content"
   | "device"
-  | "files";
+  | "files"
+  | "eject"
+  | "lockdown";
 
 export interface ScriptStep {
   kind: StepKind;
@@ -64,7 +66,11 @@ export function policyVersionFor(detail: DeviceDetail, trace: ScanTraceView): Ba
     .find((b) => b.approvedAt >= trace.at && b.approvedBy.startsWith("policy") && paths.every((p) => b.paths.includes(p)));
 }
 
-/** Redarea unei schimbari in inventarul hardware (un stick conectat sau scos). */
+/**
+ * Redarea unei schimbari in inventarul hardware: un stick conectat (cu eject
+ * automat si lockdown daca e malitios), scos, sau refuzat in lockdown (doar
+ * identificat, nemontat).
+ */
 function usbScript(trace: ScanTraceView): ScriptStep[] {
   const inventory = Math.max(2, depthFor(trace.observed.entries.length)) + 1;
   if (trace.cause === "usb_detached")
@@ -75,23 +81,32 @@ function usbScript(trace: ScanTraceView): ScriptStep[] {
       { kind: "report", ticks: 2 },
       { kind: "decision", ticks: 2 },
     ];
+  if (trace.cause === "usb_refused")
+    return [
+      { kind: "usb_seen", ticks: 3 },
+      { kind: "identify", ticks: 3 },
+      { kind: "lockdown", ticks: 3 },
+      { kind: "report", ticks: 2 },
+      { kind: "decision", ticks: 2 },
+    ];
   const media = trace.media;
-  return [
+  const steps: ScriptStep[] = [
     { kind: "usb_seen", ticks: 3 },
     { kind: "identify", ticks: 3 },
     { kind: "content", ticks: Math.max(2, depthFor(media?.content.entries.length ?? 0)) + 1 },
     { kind: "rebuild", ticks: inventory },
     { kind: "roots", ticks: 4 },
     { kind: "device", ticks: (media?.deviceChecks.length ?? 0) + 1 },
-    { kind: "files", ticks: trace.analyses.length + 1 },
+    { kind: "files", ticks: media?.fastPath ? 2 : trace.analyses.length + 1 },
     { kind: "verdict", ticks: 3 },
-    { kind: "report", ticks: 3 },
-    { kind: "decision", ticks: 3 },
   ];
+  if (media?.ejected) steps.push({ kind: "eject", ticks: 4 }, { kind: "lockdown", ticks: 3 });
+  steps.push({ kind: "report", ticks: 3 }, { kind: "decision", ticks: 3 });
+  return steps;
 }
 
 export function scriptFor(trace: ScanTraceView, approved: Set<string> = new Set()): ScriptStep[] {
-  if (trace.cause === "usb_attached" || trace.cause === "usb_detached") return usbScript(trace);
+  if (isUsb(trace)) return usbScript(trace);
   const steps: ScriptStep[] = [
     { kind: "seen", ticks: 3 },
     { kind: "leaf", ticks: 3 },
@@ -136,11 +151,14 @@ export function locate(script: ScriptStep[], tick: number): { step: number; sub:
   return { step: script.length, sub: 0 };
 }
 
-/** O urma care merita redata: o schimbare fata de o scanare anterioara (nu inventarul initial, nu o restaurare). */
-export const isReplayable = (t: ScanTraceView) => t.cause !== "restore" && !!t.previous && t.changes.length > 0;
+/**
+ * O urma care merita redata: o schimbare fata de o scanare anterioara (nu inventarul
+ * initial, nu o restaurare), sau un dispozitiv USB refuzat in lockdown (inventarul nu se schimba).
+ */
+export const isReplayable = (t: ScanTraceView) => t.cause === "usb_refused" || (t.cause !== "restore" && !!t.previous && t.changes.length > 0);
 
-/** Urma unei schimbari hardware (USB). */
-export const isUsb = (t: ScanTraceView) => t.cause === "usb_attached" || t.cause === "usb_detached";
+/** Urma unei schimbari hardware (USB), inclusiv un dispozitiv refuzat. */
+export const isUsb = (t: ScanTraceView) => t.cause === "usb_attached" || t.cause === "usb_detached" || t.cause === "usb_refused";
 
 /** Caile aprobate la momentul urmei. */
 export const approvedPaths = (detail: DeviceDetail, trace: ScanTraceView) =>

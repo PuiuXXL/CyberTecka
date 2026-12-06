@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use security_common::admin::{self, AgentRequest, AgentResponse, LinkMode};
+use security_common::admin::{self, AgentRequest, AgentResponse, LinkMode, UsbOutcome};
 use security_common::msg::EventKind;
 use tokio::net::UnixListener;
 
@@ -73,6 +73,10 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 fim::scan_once(&agent).await?;
                 // Stick-urile simulate se scot (fara evenimente: coada se goleste oricum).
                 agent.hardware.lock().await.clear();
+                // Operatie numai de laborator, urmata in `securityctl lab reset` de resetul
+                // nodului (incidente inchise, lockdown si stoc de incredere sterse acolo).
+                // In afara ei, lockdown-ul USB se ridica numai prin comanda `UsbUnlock` a nodului.
+                agent.set_lockdown(None).await?;
                 let (discarded_events, jobs) = agent.store.discard_for_lab_reset().await?;
                 let staged = jobs.into_iter().map(|j| transfer::staging_dir(&agent, j));
                 // Seiful de carantina se goleste: probele izolate nu fac parte din starea initiala.
@@ -90,20 +94,35 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 })
             }
             AgentRequest::UsbAttach { stick } => {
-                let (verdict, event_id) = media::attach(&agent, &stick).await?;
-                Ok(AgentResponse::UsbScan { verdict, event_id })
+                let r = media::attach(&agent, &stick).await?;
+                Ok(AgentResponse::UsbScan {
+                    verdict: r.verdict,
+                    event_id: r.event_id,
+                    outcome: r.outcome,
+                    known: r.known,
+                    fast_path: r.fast_path,
+                })
             }
             AgentRequest::UsbDetach { stick } => {
                 let (verdict, event_id) = media::detach(&agent, &stick).await?;
-                Ok(AgentResponse::UsbScan { verdict, event_id })
+                Ok(AgentResponse::UsbScan {
+                    verdict,
+                    event_id,
+                    outcome: UsbOutcome::Detached,
+                    known: false,
+                    fast_path: false,
+                })
             }
             AgentRequest::Hardware => {
+                let known = media::known_devices(&agent).await?;
                 let inv = agent.hardware.lock().await;
                 let m = media::manifest(&inv)?;
                 Ok(AgentResponse::Hardware {
                     root: security_common::msg::Hex32(m.root()),
                     entries: m.entries().to_vec(),
                     devices: inv.values().map(|a| a.device.clone()).collect(),
+                    lockdown: agent.lockdown(),
+                    known,
                 })
             }
             AgentRequest::ScanTraces => Ok(AgentResponse::ScanTraces {

@@ -22,6 +22,8 @@ export const DEVICE_ACTIONS = [
   "inject_file",
   "usb_insert",
   "usb_eject",
+  "usb_trust",
+  "usb_unlock",
   "repair",
   "usb",
   "url",
@@ -41,13 +43,21 @@ export type LabWideAction = (typeof LAB_ACTIONS)[number];
 export const FILE_SAMPLES = ["report", "notes", "eicar", "invoice_script", "masqueraded_binary"] as const;
 export type FileSample = (typeof FILE_SAMPLES)[number];
 /** Stick-urile simulate din `securityctl` (`crates/securityctl/src/sticks.rs`): lista inchisa. */
-export const STICKS = ["company_stick", "unknown_stick", "infected_stick", "badusb"] as const;
+export const STICKS = ["company_stick", "unknown_stick", "partner_stick", "infected_stick", "badusb"] as const;
 export type StickId = (typeof STICKS)[number];
+/**
+ * Continutul unui dispozitiv cunoscut la reconectare (`sticks::Content`). Prezenta lui
+ * face din `usb_insert` o reconectare: `securityctl` verifica atunci ca stick-ul este in
+ * stocul de incredere al agentului si refuza altfel.
+ */
+export const USB_CONTENTS = ["same", "changed", "infected"] as const;
+export type UsbContent = (typeof USB_CONTENTS)[number];
 
 export type LabAction =
-  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject">; device: string }
+  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
   | { action: "inject_file"; device: string; sample: FileSample }
-  | { action: "usb_insert" | "usb_eject"; device: string; stick: StickId }
+  | { action: "usb_insert"; device: string; stick: StickId; content?: UsbContent }
+  | { action: "usb_eject" | "usb_trust"; device: string; stick: StickId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
   | { action: "url"; device: string; url: string }
   | { action: NodeAction; node: string }
@@ -64,7 +74,7 @@ const isOneOf = <T extends string>(list: readonly T[], v: unknown): v is T => ty
 export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): { ok: true; value: LabAction } | { ok: false; error: string } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return { ok: false, error: "body must be a JSON object" };
   const b = body as Record<string, unknown>;
-  const allowed = new Set(["action", "device", "node", "fixture", "url", "sample", "stick"]);
+  const allowed = new Set(["action", "device", "node", "fixture", "url", "sample", "stick", "content"]);
   for (const k of Object.keys(b)) if (!allowed.has(k)) return { ok: false, error: `unknown field '${k}'` };
 
   if (isOneOf(LAB_ACTIONS, b.action)) {
@@ -73,7 +83,7 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
   }
   if (isOneOf(NODE_ACTIONS, b.action)) {
     if (!lab.nodes.some((n) => n.name === b.node)) return { ok: false, error: "unknown node" };
-    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined || b.sample !== undefined || b.stick !== undefined)
+    if (b.device !== undefined || b.fixture !== undefined || b.url !== undefined || b.sample !== undefined || b.stick !== undefined || b.content !== undefined)
       return { ok: false, error: "unexpected field for a node action" };
     return { ok: true, value: { action: b.action, node: b.node as string } };
   }
@@ -88,12 +98,18 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
     return { ok: true, value: { action: "inject_file", device, sample: b.sample } };
   }
   if (b.sample !== undefined) return { ok: false, error: "unexpected field 'sample'" };
-  if (b.action === "usb_insert" || b.action === "usb_eject") {
+  if (b.action === "usb_insert" || b.action === "usb_eject" || b.action === "usb_trust") {
     if (!isOneOf(STICKS, b.stick)) return { ok: false, error: "unknown stick" };
     if (b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for this action" };
+    if (b.content !== undefined) {
+      if (b.action !== "usb_insert") return { ok: false, error: "unexpected field 'content'" };
+      if (!isOneOf(USB_CONTENTS, b.content)) return { ok: false, error: "content must be 'same', 'changed' or 'infected'" };
+      return { ok: true, value: { action: "usb_insert", device, stick: b.stick, content: b.content } };
+    }
     return { ok: true, value: { action: b.action, device, stick: b.stick } };
   }
   if (b.stick !== undefined) return { ok: false, error: "unexpected field 'stick'" };
+  if (b.content !== undefined) return { ok: false, error: "unexpected field 'content'" };
   if (b.action === "usb") {
     if (!isOneOf(USB_FIXTURES, b.fixture)) return { ok: false, error: "fixture must be 'unknown' or 'allowed'" };
     if (b.url !== undefined) return { ok: false, error: "unexpected field 'url'" };
@@ -157,6 +173,55 @@ const NODE_OPS: Partial<Record<DeviceAction, string>> = {
   resolve: "resolve_incidents",
   reintegrate: "reintegrate",
 };
+
+type StepResult = { ok: boolean; message: string; data?: unknown };
+
+/** Raspunsul `securityctl lab usb-insert|usb-reconnect`, intr-o fraza pentru consola. */
+export function usbMessage(device: string, data: unknown): string | undefined {
+  const d = data as { label?: string; result?: { verdict?: string | null; outcome?: string; known?: boolean; fast_path?: boolean } } | undefined;
+  const r = d?.result;
+  if (!r?.outcome) return undefined;
+  const label = d?.label ?? "Stick";
+  if (r.outcome === "refused") return `${label} refused: USB is blocked on ${device}; the device was only identified, never mounted or read`;
+  if (r.outcome === "ejected") return `${label} is malicious: ejected automatically and USB blocked on ${device} until the incident is repaired`;
+  const who = r.known ? "known device" : "new device";
+  const how = r.fast_path ? "same content as the verified copy, files not analysed again" : "every file analysed";
+  return `${label}: ${r.verdict ?? "not analysed"} · ${who} · ${how}${!r.known && r.verdict === "clean" ? " · not trusted yet" : ""}`;
+}
+
+/** Operatiile folosite de `repair`, injectate pentru teste. */
+export interface RepairIo {
+  /** Socket-ul local al agentului raspunde la `status`. */
+  agentUp: (timeoutMs: number) => Promise<boolean>;
+  /** Etapa fixa `lab-proc.sh restart-agent`. */
+  restartAgent: () => Promise<StepResult>;
+  /** `securityctl lab repair`. */
+  repair: () => Promise<StepResult>;
+  sleep: (ms: number) => Promise<void>;
+}
+
+export const AGENT_READY_MS = 20_000;
+const AGENT_POLL_MS = 500;
+
+/**
+ * Repair problem: `lab repair` vorbeste cu socket-ul local al agentului (conectare,
+ * stick-uri, radacina curenta). Un agent care nu raspunde (oprit, de exemplu in
+ * mijlocul unei restaurari) este repornit intai; restaurarea se reia din jurnalul
+ * lui, iar repararea continua cu ceilalti pasi. Nodul poate refuza oricare pas.
+ */
+export async function repairDevice(io: RepairIo, readyMs = AGENT_READY_MS): Promise<StepResult> {
+  if (await io.agentUp(4_000)) return io.repair();
+  const restarted = await io.restartAgent();
+  if (!restarted.ok) return { ok: false, message: `agent restart failed: ${restarted.message}` };
+  let up = false;
+  for (let waited = 0; !up && waited < readyMs; waited += AGENT_POLL_MS) {
+    await io.sleep(AGENT_POLL_MS);
+    up = await io.agentUp(1_500);
+  }
+  if (!up) return { ok: false, message: `agent restarted but its local socket did not answer within ${readyMs / 1000} s` };
+  const r = await io.repair();
+  return { ...r, message: `agent was not running and was restarted first; ${r.message}` };
+}
 
 /** Executa o actiune deja validata. */
 export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
@@ -225,12 +290,34 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
         return done(await securityctl(lab, ["lab", "add-file", "--agent", a.device]));
       case "inject_file":
         return done(await securityctl(lab, ["lab", "inject-file", "--agent", a.device, "--sample", a.sample]));
-      case "usb_insert":
+      case "usb_insert": {
+        // Fara `content`: un dispozitiv nou. Cu `content`: un dispozitiv cunoscut (verificat de `securityctl`).
+        const args = a.content
+          ? ["lab", "usb-reconnect", "--agent", a.device, "--stick", a.stick, "--content", a.content]
+          : ["lab", "usb-insert", "--agent", a.device, "--stick", a.stick];
+        const r = await securityctl(lab, args);
+        return done({ ...r, message: (r.ok && usbMessage(a.device, r.data)) || r.message });
+      }
       case "usb_eject":
-        return done(await securityctl(lab, ["lab", a.action === "usb_insert" ? "usb-insert" : "usb-eject", "--agent", a.device, "--stick", a.stick]));
+        return done(await securityctl(lab, ["lab", "usb-eject", "--agent", a.device, "--stick", a.stick]));
+      case "usb_trust":
+      case "usb_unlock": {
+        // Decizii ale nodului (auditate in PostgreSQL), livrate agentului prin AHPQ; nodul poate refuza.
+        const args = a.action === "usb_trust" ? ["lab", "usb-trust", "--agent", a.device, "--stick", a.stick] : ["lab", "usb-unlock", "--agent", a.device];
+        const r = await securityctl(lab, args, 60_000);
+        const message = (r.data as { message?: string } | undefined)?.message;
+        return done({ ...r, message: message ?? r.message });
+      }
       case "repair":
-        // Restaurare, sesiune noua, remediere, reintegrare: fiecare pas poate astepta agentul.
-        return done(await securityctl(lab, ["lab", "repair", "--agent", a.device], 180_000));
+        return done(
+          await repairDevice({
+            agentUp: (ms) => call(agent.socket, { op: "status" }, ms).then((r) => r.result === "status", () => false),
+            restartAgent: () => labProc(lab, ["restart-agent", a.device]),
+            // Restaurare, sesiune noua, remediere, reintegrare: fiecare pas poate astepta agentul.
+            repair: () => securityctl(lab, ["lab", "repair", "--agent", a.device], 180_000),
+            sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          }),
+        );
       case "access":
         return done(await securityctl(lab, ["lab", "access", "--agent", a.device]));
       case "arm_restore_fault":

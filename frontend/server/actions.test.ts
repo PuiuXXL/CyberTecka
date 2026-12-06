@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAction } from "./actions.ts";
+import { parseAction, repairDevice, usbMessage, type RepairIo } from "./actions.ts";
 import { sameOrigin, tokenMatches } from "./adminBridge.ts";
 
 const lab = {
@@ -93,6 +93,45 @@ describe("parseAction: closed list, lab targets only", () => {
     expect(parseAction({ action: "repair", device: "a1", stick: "badusb" }, lab).ok).toBe(false);
   });
 
+  it("accepts known-device reconnects only with a fixed content variant", () => {
+    expect(parseAction({ action: "usb_insert", device: "a1", stick: "company_stick", content: "changed" }, lab)).toEqual({
+      ok: true,
+      value: { action: "usb_insert", device: "a1", stick: "company_stick", content: "changed" },
+    });
+    expect(parseAction({ action: "usb_insert", device: "a1", stick: "partner_stick" }, lab).ok).toBe(true);
+    for (const content of ["", "evil", "../x", null, 1, ["same"]])
+      expect(parseAction({ action: "usb_insert", device: "a1", stick: "company_stick", content }, lab).ok).toBe(false);
+    // `content` exista numai pentru o reconectare.
+    expect(parseAction({ action: "usb_eject", device: "a1", stick: "company_stick", content: "same" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_trust", device: "a1", stick: "company_stick", content: "same" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "tamper", device: "a1", content: "same" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "stop_node", node: "node-a", content: "same" }, lab).ok).toBe(false);
+  });
+
+  it("accepts USB trust with a known stick and USB unlock without any extra field", () => {
+    expect(parseAction({ action: "usb_trust", device: "a1", stick: "unknown_stick" }, lab)).toEqual({
+      ok: true,
+      value: { action: "usb_trust", device: "a1", stick: "unknown_stick" },
+    });
+    expect(parseAction({ action: "usb_trust", device: "a1" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_trust", device: "a1", stick: "media/x" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_trust", device: "a9", stick: "unknown_stick" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_unlock", device: "a2" }, lab)).toEqual({ ok: true, value: { action: "usb_unlock", device: "a2" } });
+    expect(parseAction({ action: "usb_unlock", device: "a2", stick: "badusb" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "usb_unlock", device: "a2", node: "node-a" }, lab).ok).toBe(false);
+  });
+
+  it("describes the USB outcome in one sentence", () => {
+    const r = (result: Record<string, unknown>) => ({ label: "Infected stick", result });
+    expect(usbMessage("a2", r({ verdict: "malicious", outcome: "ejected" }))).toMatch(/ejected automatically and USB blocked on a2/);
+    expect(usbMessage("a2", r({ verdict: null, outcome: "refused" }))).toMatch(/refused: USB is blocked/);
+    expect(usbMessage("a1", { label: "Unknown stick", result: { verdict: "clean", outcome: "attached", known: false } })).toMatch(/new device .* not trusted yet/);
+    expect(usbMessage("a1", { label: "Company stick", result: { verdict: "clean", outcome: "attached", known: true, fast_path: true } })).toMatch(
+      /known device · same content/,
+    );
+    expect(usbMessage("a1", undefined)).toBeUndefined();
+  });
+
   it("accepts reset_all only without any target or field", () => {
     expect(parseAction({ action: "reset_all" }, lab)).toEqual({ ok: true, value: { action: "reset_all" } });
     expect(parseAction({ action: "reset_all", device: "a1" }, lab).ok).toBe(false);
@@ -124,5 +163,64 @@ describe("bridge request guards", () => {
     expect(tokenMatches("abc123", "abc12")).toBe(false);
     expect(tokenMatches("abc123", undefined)).toBe(false);
     expect(tokenMatches("abc123", ["abc123"])).toBe(false);
+  });
+});
+
+describe("repair: a stopped agent is restarted first", () => {
+  /** Agentul raspunde dupa `downFor` sonde; jurnalul pastreaza ordinea apelurilor. */
+  function fakeIo(opts: { downFor: number; restartOk?: boolean; repairOk?: boolean }) {
+    const log: string[] = [];
+    let probes = 0;
+    const io: RepairIo = {
+      agentUp: async () => {
+        log.push("probe");
+        return probes++ >= opts.downFor;
+      },
+      restartAgent: async () => {
+        log.push("restart");
+        return { ok: opts.restartOk ?? true, message: opts.restartOk === false ? "unknown agent" : "started agent-a2" };
+      },
+      repair: async () => {
+        log.push("repair");
+        return opts.repairOk === false ? { ok: false, message: "reintegration refused: 1 unresolved incident(s)" } : { ok: true, message: "done", data: { steps: [] } };
+      },
+      sleep: async () => {},
+    };
+    return { io, log };
+  }
+
+  it("runs securityctl lab repair directly when the agent answers", async () => {
+    const { io, log } = fakeIo({ downFor: 0 });
+    expect(await repairDevice(io)).toEqual({ ok: true, message: "done", data: { steps: [] } });
+    expect(log).toEqual(["probe", "repair"]);
+  });
+
+  it("restarts a stopped agent, waits for its socket, then repairs", async () => {
+    const { io, log } = fakeIo({ downFor: 3 });
+    const r = await repairDevice(io);
+    expect(log).toEqual(["probe", "restart", "probe", "probe", "probe", "repair"]);
+    expect(r.ok).toBe(true);
+    expect(r.message).toMatch(/^agent was not running and was restarted first; done$/);
+    expect(r.data).toEqual({ steps: [] });
+  });
+
+  it("keeps the node's refusal after a restart", async () => {
+    const { io } = fakeIo({ downFor: 1, repairOk: false });
+    const r = await repairDevice(io);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/reintegration refused: 1 unresolved incident\(s\)$/);
+  });
+
+  it("stops when the restart fails or the agent never answers", async () => {
+    const failed = fakeIo({ downFor: 1, restartOk: false });
+    expect(await repairDevice(failed.io)).toEqual({ ok: false, message: "agent restart failed: unknown agent" });
+    expect(failed.log).toEqual(["probe", "restart"]);
+
+    const silent = fakeIo({ downFor: Infinity });
+    const r = await repairDevice(silent.io, 2_000);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/did not answer/);
+    expect(silent.log).not.toContain("repair");
+    expect(silent.log.filter((x) => x === "probe")).toHaveLength(1 + 4);
   });
 });

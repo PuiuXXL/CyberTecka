@@ -1,26 +1,29 @@
-// Integritatea unui endpoint: raspunsul la incident (pas cu pas sau cu un
-// singur "Repair problem"), redarea analizelor, arborele Merkle al directorului
+// Integritatea unui endpoint: raspunsul la incident (pasii, numai-citire, si un
+// singur buton "Repair problem"), redarea analizelor, arborele Merkle al directorului
 // protejat si cel al inventarului hardware. Nimic nu avanseaza singur din
-// consola: fiecare pas este o cerere explicita catre nod, iar nodul o poate refuza.
+// consola: repararea este o cerere explicita, iar nodul poate refuza orice pas.
 
-import { FileDiff, FileText, FileWarning, Loader2, Plug, RefreshCw, RotateCcw, ShieldCheck, Usb, Wrench } from "lucide-react";
+import { FileDiff, FileText, FileWarning, Loader2, Usb, Wrench } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Mono } from "@/components/status";
 import { StepRow, type StepState } from "@/components/stepper";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { Tip } from "@/components/ui/tooltip";
+import { isUsb } from "@/domain/analysis";
 import { incidentLabel } from "@/domain/feed";
 import { baselineVerified, needsBaselineRestore } from "@/domain/integrity";
 import { isAccessBlocked } from "@/domain/policy";
-import { FILE_SAMPLES, STICKS, type FileSampleInfo, type StickId, type StickInfo } from "@/domain/scenarios";
+import { repairedAndQuiet } from "@/domain/report";
+import { FILE_SAMPLES, type FileSampleInfo } from "@/domain/scenarios";
 import type { DeviceDetail, EndpointDevice, FileVerdict, IncidentView } from "@/domain/types";
 import { clock } from "@/lib/format";
 import { actionKey, useConsole } from "@/store/console";
 import { ActionButton } from "../inspector/ActionButton";
 import { ChangeAnalysis } from "./ChangeAnalysis";
+import { HardwareInventory, HardwareSimulate, SampleRow } from "./Hardware";
+import { IncidentHistory } from "./History";
 import { MerkleTree } from "./MerkleTree";
-import { h6, MAX_DRAWN, TreeView, useTree } from "./TreeView";
 
 const VERDICT_TEXT: Record<FileVerdict, string> = { clean: "text-trusted", suspicious: "text-suspicious", malicious: "text-quarantined" };
 
@@ -75,6 +78,8 @@ function Changes({ incident }: { incident: IncidentView }) {
   return null;
 }
 
+// Pasii sunt numai-citire: singura actiune este "Repair problem" din antet,
+// iar pasii avanseaza pe masura ce nodul ii inregistreaza.
 interface Stage {
   title: string;
   tip: string;
@@ -82,7 +87,6 @@ interface Stage {
   failed?: boolean;
   at?: string;
   body?: ReactNode;
-  action?: ReactNode;
 }
 
 function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; detail: DeviceDetail; incident: IncidentView }) {
@@ -101,6 +105,9 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
   // Un incident USB: dispozitivul semnalat trebuie scos inainte de orice verificare.
   const stick = incident.kind.startsWith("usb_") ? String((incident.event.device as { devpath?: string } | undefined)?.devpath ?? "").replace(/^media\//, "") : "";
   const stillAttached = !!stick && !!detail.hardware?.devices.some((x) => x.id === stick);
+  const autoEjected = incident.event.ejected === true;
+  // Lockdown-ul USB: agentul il raporteaza in inventar, nodul il tine pana la remediere.
+  const usbLocked = !!detail.hardware?.lockdown || !!detail.usbLockdown;
   const stages: Stage[] = [
     {
       title: `Detected · ${incidentLabel(incident.kind)}`,
@@ -119,14 +126,11 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
     ...(stick
       ? [
           {
-            title: stillAttached ? "Eject the device" : "Device ejected",
-            tip: "The flagged stick is removed first: the agent drops it from its hardware inventory and the inventory root changes back.",
+            title: stillAttached ? "Eject the device" : autoEjected ? "Ejected automatically" : "Device ejected",
+            tip: autoEjected
+              ? "The agent removed the malicious stick at detection, without waiting for the node: it left the hardware inventory and the inventory root changed back."
+              : "The flagged stick is removed first: the agent drops it from its hardware inventory and the inventory root changes back.",
             done: !stillAttached,
-            action: (
-              <ActionButton request={{ action: "usb_eject", device: t, stick: stick as StickId }} icon={<Usb />} variant="default">
-                Eject
-              </ActionButton>
-            ),
           } satisfies Stage,
         ]
       : []),
@@ -142,7 +146,7 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
               {restoreVerified
                 ? "Root recomputed by the agent equals the baseline."
                 : interrupted
-                  ? "The agent stopped mid-restore; it resumes from its journal when restarted."
+                  ? "The agent stopped mid-restore. Repair problem restarts it; the restore resumes from its journal."
                   : restore.status === "failed"
                     ? (restore.detail ?? "The restore was not verified.")
                     : `In progress · ${restore.fileCount} files`}
@@ -153,16 +157,6 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
               )}
             </>
           ) : undefined,
-          // In timpul restaurarii nu se cere inca una; dupa o cadere, agentul se reporneste.
-          action: interrupted ? (
-            <ActionButton request={{ action: "restart_agent", device: t }} icon={<RefreshCw />} variant="default">
-              Restart agent · resume
-            </ActionButton>
-          ) : restore && restore.status !== "failed" ? undefined : (
-            <ActionButton request={{ action: "restore", device: t }} icon={<RotateCcw />} variant="default">
-              Restore baseline
-            </ActionButton>
-          ),
         }
       : {
           title: scanVerified ? "Approved baseline verified" : "Verify the approved baseline",
@@ -177,23 +171,23 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
       done: freshSession || !blocked,
       at: freshSession ? clock(device.session.startedAt) : undefined,
       body: freshSession ? <>lease #{device.leaseGeneration ?? "?"}</> : undefined,
-      action: (
-        <ActionButton request={{ action: "reconnect", device: t }} icon={<RefreshCw />} variant="default">
-          Start fresh session
-        </ActionButton>
-      ),
     },
     {
       title: "Mark remediated",
       tip: "An administrator records that the cause was handled. The node keeps the incident and who closed it.",
       done: open.length === 0,
       at: incident.resolvedAt ? clock(incident.resolvedAt) : undefined,
-      action: (
-        <ActionButton request={{ action: "resolve", device: t }} icon={<Wrench />} variant="default">
-          Mark remediated
-        </ActionButton>
-      ),
     },
+    ...(incident.kind === "usb_malicious"
+      ? [
+          {
+            title: usbLocked ? "USB blocked" : "USB unblocked",
+            tip: "Simulated USB lockdown: while it lasts every new device is refused and only identified. Only the node lifts it, after the USB incident is remediated; Repair problem does it as one of its steps.",
+            done: !usbLocked,
+            body: usbLocked ? <>New USB devices are refused on {t}.</> : undefined,
+          } satisfies Stage,
+        ]
+      : []),
     {
       title: blocked ? "Reintegrate" : "Reintegrated · trusted",
       tip: "The node checks every precondition (baseline root, restore, fresh session, no open incident) and only then returns the device to trusted. Never automatic.",
@@ -209,11 +203,6 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
             ))}
           </span>
         ) : undefined,
-      action: (
-        <ActionButton request={{ action: "reintegrate", device: t }} icon={<ShieldCheck />} variant="go">
-          Reintegrate
-        </ActionButton>
-      ),
     },
   ];
 
@@ -231,7 +220,6 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
             tip={s.tip}
             at={s.at}
             last={i === stages.length - 1}
-            action={i === current && blocked ? s.action : undefined}
           >
             {s.body}
           </StepRow>
@@ -265,101 +253,6 @@ function SampleButton({ device, sample }: { device: string; sample: FileSampleIn
         </Button>
       </span>
     </Tip>
-  );
-}
-
-/** Un stick simulat: un click il "conecteaza"; tooltip-ul spune ce contine. */
-function StickButton({ device, stick, attached }: { device: string; stick: StickInfo; attached: boolean }) {
-  const request = { action: "usb_insert", device, stick: stick.id } as const;
-  const busy = useConsole((s) => !!s.busy[actionKey(request)]);
-  const act = useConsole((s) => s.act);
-  const bad = stick.expected === "malicious";
-  return (
-    <Tip
-      content={
-        <span className="block space-y-1">
-          <span className="block">{stick.about}</span>
-          <span className="block font-mono text-[11px] opacity-70">securityctl lab usb-insert --agent {device} --stick {stick.id}</span>
-        </span>
-      }
-    >
-      <span className="inline-flex">
-        <Button variant={bad ? "danger" : "secondary"} size="sm" disabled={busy || attached} onClick={() => void act(request)}>
-          {busy ? <Loader2 className="animate-spin" /> : <Usb />}
-          {stick.label}
-          {attached && <span className="font-normal opacity-70">· attached</span>}
-        </Button>
-      </span>
-    </Tip>
-  );
-}
-
-/** Inventarul hardware: fiecare dispozitiv conectat este o frunza; radacina se schimba la orice conectare sau scoatere. */
-function HardwareInventory({ device, detail }: { device: EndpointDevice; detail: DeviceDetail }) {
-  const hw = detail.hardware;
-  const tree = useTree(hw?.entries);
-  if (!hw) return (
-    <section className="border-t border-line px-5 py-4">
-      <h3 className="label-caps mb-3">Hardware inventory · Merkle tree</h3>
-      <p className="text-xs leading-relaxed text-fg-muted">Hardware inventory is not available. The agent may be offline.</p>
-    </section>
-  );
-  const byLeaf = new Map(hw.devices.map((d) => [d.leafPath, d]));
-  return (
-    <section className="border-t border-line px-5 pt-4 pb-5">
-      <h3 className="label-caps mb-3">Hardware inventory · Merkle tree</h3>
-      {hw.devices.length === 0 ? (
-        <p className="text-xs text-fg-subtle">
-          No removable media attached · empty tree, root <Mono className="text-[11px]">{h6(hw.root)}</Mono>
-        </p>
-      ) : (
-        <>
-          {tree && tree.leaves.length <= MAX_DRAWN && (
-            <TreeView
-              tree={tree}
-              tone={(level, i) => {
-                if (level > 0) return "normal";
-                const d = byLeaf.get(tree.leaves[i].path);
-                return d?.verdict === "malicious" ? "alert" : d?.verdict === "suspicious" ? "warn" : "normal";
-              }}
-              leafTitle={(i) => byLeaf.get(tree.leaves[i].path)?.label}
-              leafSub={(i) => {
-                const d = byLeaf.get(tree.leaves[i].path);
-                return d ? `${d.vendorId}:${d.productId} · ${d.verdict}` : undefined;
-              }}
-            />
-          )}
-          <p className="mt-2 text-[11px] text-fg-faint">
-            Inventory root {h6(hw.root)} · {hw.devices.length} device{hw.devices.length > 1 ? "s" : ""}
-          </p>
-          <ul className="mt-3 space-y-1.5">
-            {hw.devices.map((d) => (
-              <li key={d.id} className="flex items-center justify-between gap-2 text-xs">
-                <span className="min-w-0">
-                  <span className={VERDICT_TEXT[d.verdict]}>●</span> {d.label} <Mono className="text-[11px] text-fg-muted">{`${d.vendorId}:${d.productId}`}</Mono>
-                  <span className="text-fg-subtle">
-                    {" "}
-                    · {d.files} files · {d.interfaces.join(" ")}
-                  </span>
-                </span>
-                <ActionButton request={{ action: "usb_eject", device: device.name, stick: d.id as StickId }} icon={<Plug />} variant="outline">
-                  Eject
-                </ActionButton>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </section>
-  );
-}
-
-function SampleRow({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex items-start gap-3">
-      <span className="w-[92px] shrink-0 pt-1.5 text-xs text-fg-subtle">{label}</span>
-      <div className="flex flex-wrap gap-2">{children}</div>
-    </div>
   );
 }
 
@@ -397,17 +290,17 @@ function FileFindings({ detail }: { detail: DeviceDetail }) {
 }
 
 export function IntegrityView({ device, detail }: { device: EndpointDevice; detail?: DeviceDetail }) {
-  const [showClosed, setShowClosed] = useState(false);
   const [tree, setTree] = useState<"files" | "hardware">("files");
   const replayId = useConsole((s) => {
     const replay = s.analyses[device.id];
     return replay && replay.tick < replay.total ? replay.traceId : undefined;
   });
-  const replayCause = detail?.traces.find((t) => t.id === replayId)?.cause;
+  const replayTrace = detail?.traces.find((t) => t.id === replayId);
+  const replayUsb = replayTrace ? isUsb(replayTrace) : undefined;
   // Follow a newly started analysis once; manual selection stays in control afterwards.
   useEffect(() => {
-    if (replayId && replayCause) setTree(replayCause === "usb_attached" || replayCause === "usb_detached" ? "hardware" : "files");
-  }, [replayId, replayCause]);
+    if (replayId && replayUsb !== undefined) setTree(replayUsb ? "hardware" : "files");
+  }, [replayId, replayUsb]);
   const analysing = useConsole((s) => {
     const a = s.analyses[device.id];
     return !!a && a.auto && a.tick < a.release;
@@ -417,6 +310,8 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
   // In timpul redarii unei analize, raspunsul la incident apare dupa pasul de decizie.
   const active = incident && (isBlocked(device) || !incident.resolvedAt) && !analysing;
   const standby = device.link?.mode === "standby";
+  // Dupa reparare, fara nimic nou de atunci: arborele si analiza raman numai in History.
+  const quiet = repairedAndQuiet(device, detail, !!replayId || analysing);
 
   return (
     <>
@@ -431,7 +326,13 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
             { value: "hardware", label: <span className="inline-flex items-center gap-1.5"><Usb className="size-3.5" /> Hardware</span> },
           ]}
         />
-        <p className="mt-2 text-xs text-fg-muted">{tree === "files" ? "Files in the monitored directory." : "USB devices in the hardware inventory."}</p>
+        <p className="mt-2 text-xs text-fg-muted">
+          {tree === "hardware"
+            ? "USB devices in the hardware inventory."
+            : quiet
+              ? `Last incident closed at ${clock(incident?.resolvedAt)}. Its Merkle tree and analysis are in History.`
+              : "Files in the monitored directory."}
+        </p>
       </div>
 
       {incident && active && (
@@ -446,7 +347,7 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
         </section>
       )}
 
-      {tree === "files" ? <section className="border-t border-line px-5 pt-4 pb-5">
+      {tree === "files" ? !quiet && <section className="border-t border-line px-5 pt-4 pb-5">
         <h3 className="label-caps mb-3">Merkle tree · monitored directory</h3>
         <MerkleTree
           observed={detail.observed}
@@ -457,8 +358,8 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
         />
       </section> : <HardwareInventory device={device} detail={detail} />}
 
-      {tree === "files" && <FileFindings detail={detail} />}
-      <ChangeAnalysis device={device} detail={detail} scope={tree} />
+      {tree === "files" && !quiet && <FileFindings detail={detail} />}
+      {!quiet && <ChangeAnalysis device={device} detail={detail} scope={tree} />}
 
       {!active && !analysing && (
         <section className="border-t border-line px-5 pt-4 pb-5">
@@ -486,16 +387,7 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
               </ActionButton>
             </SampleRow>
             </> : <>
-            <SampleRow label="Normal stick">
-              {STICKS.filter((x) => x.expected !== "malicious").map((x) => (
-                <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
-              ))}
-            </SampleRow>
-            <SampleRow label="Malicious stick">
-              {STICKS.filter((x) => x.expected === "malicious").map((x) => (
-                <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
-              ))}
-            </SampleRow>
+            <HardwareSimulate device={device} detail={detail} />
             </>}
           </div>
           <p className="mt-3 text-xs leading-relaxed text-fg-subtle">
@@ -503,21 +395,10 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
             {tree === "files" && <> Or put any file in <Mono className="text-[11px] text-fg-muted">backend/.demo/agents/{device.name}/monitored/</Mono>.</>}
             {standby && " The agent analyses it now and reports it once connected."}
           </p>
-          {incident && (
-            <div className="mt-4 text-xs text-fg-subtle">
-              Last incident: {incidentLabel(incident.kind)} · closed {clock(incident.resolvedAt)}{" "}
-              <button type="button" className="text-fg-muted underline-offset-2 hover:underline" onClick={() => setShowClosed((v) => !v)}>
-                {showClosed ? "hide steps" : "show steps"}
-              </button>
-              {showClosed && (
-                <div className="mt-3">
-                  <IncidentSteps device={device} detail={detail} incident={incident} />
-                </div>
-              )}
-            </div>
-          )}
         </section>
       )}
+
+      <IncidentHistory device={device} detail={detail} />
     </>
   );
 }

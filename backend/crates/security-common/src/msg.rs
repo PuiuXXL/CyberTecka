@@ -245,6 +245,9 @@ pub struct Heartbeat {
     pub dropped_events: u64,
     /// Epoca AHPQ curenta a sesiunii.
     pub ahpq_epoch: u64,
+    /// `true` daca agentul aplica acum lockdown-ul USB (nodul il poate reimpune).
+    #[serde(default)]
+    pub usb_lockdown: bool,
 }
 
 /// `SecurityEvent`.
@@ -340,6 +343,38 @@ pub enum EventKind {
         checks: Vec<ScanCheck>,
         /// Radacina Merkle a inventarului hardware dupa schimbare.
         inventory_root: Hex32,
+        /// `true` pentru dispozitivele simulate de laborator.
+        simulated: bool,
+        /// Eticheta declarata (pentru stocul de incredere al nodului).
+        #[serde(default)]
+        label: Option<String>,
+        /// Identitatea (vendor, product, serie) este in stocul de incredere al endpoint-ului.
+        #[serde(default)]
+        known: bool,
+        /// Dispozitiv cunoscut cu radacina continutului egala cu cea verificata:
+        /// fisierele nu au mai fost analizate din nou.
+        #[serde(default)]
+        fast_path: bool,
+        /// Agentul l-a scos automat (verdict `malicious`).
+        #[serde(default)]
+        ejected: bool,
+        /// Agentul a intrat in lockdown USB din cauza acestui dispozitiv.
+        #[serde(default)]
+        lockdown: bool,
+    },
+    /// Un dispozitiv USB conectat in timpul lockdown-ului: refuzat, doar
+    /// identificat (nici montat, nici citit).
+    UsbRefused {
+        /// Identificatorii declarati.
+        device: Box<UsbDevice>,
+        /// Interfetele declarate.
+        interfaces: Vec<String>,
+        /// Eticheta declarata.
+        label: Option<String>,
+        /// De cand este in vigoare lockdown-ul.
+        lockdown_since: DateTime<Utc>,
+        /// Evenimentul `UsbScan` care a declansat lockdown-ul.
+        lockdown_event: Uuid,
         /// `true` pentru dispozitivele simulate de laborator.
         simulated: bool,
     },
@@ -497,6 +532,60 @@ pub enum CommandAction {
     Rekey,
     /// Notificare de carantina (aplicarea este externa agentului).
     Quarantine,
+    /// Stocul de incredere USB al endpoint-ului, decis de administrator pe nod
+    /// (lista completa; inlocuieste copia agentului).
+    UsbTrustList {
+        /// Dispozitivele de incredere (cel mult [`MAX_TRUSTED_USB`]).
+        devices: Vec<TrustedUsb>,
+    },
+    /// Ridica lockdown-ul USB: numai nodul o cere, dupa remedierea incidentului.
+    UsbUnlock {
+        /// Evenimentul care a declansat lockdown-ul (altul = refuz).
+        event_id: Uuid,
+    },
+    /// Reimpune lockdown-ul USB inregistrat de nod (agentul raporteaza ca nu il aplica).
+    UsbLock {
+        /// Evenimentul care l-a declansat.
+        event_id: Uuid,
+        /// Momentul declansarii.
+        since: DateTime<Utc>,
+    },
+}
+
+/// Numarul maxim de dispozitive USB de incredere per endpoint.
+pub const MAX_TRUSTED_USB: usize = 64;
+
+/// Un dispozitiv USB de incredere pe un endpoint: identitatea (vendor, product,
+/// serie) si radacina continutului analizat `clean` cand a fost adaugat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedUsb {
+    /// Identificatorul stick-ului simulat (`[a-z0-9_]`).
+    pub stick: String,
+    /// Eticheta.
+    pub label: String,
+    /// Vendor ID (4 cifre hex, litere mici).
+    pub vendor_id: String,
+    /// Product ID (4 cifre hex, litere mici).
+    pub product_id: String,
+    /// Seria (obligatorie: identitatea nu se reduce la model).
+    pub serial: String,
+    /// Radacina continutului verificat `clean` la adaugare (`None` pentru cele din configuratie).
+    pub content_root: Option<Hex32>,
+    /// Cine a decis (administratorul nodului sau configuratia agentului).
+    pub approved_by: String,
+    /// Momentul deciziei (`None` pentru cele din configuratie).
+    pub approved_at: Option<DateTime<Utc>>,
+}
+
+impl TrustedUsb {
+    /// Aceeasi identitate (vendor, product, serie)?
+    #[must_use]
+    pub fn matches(&self, vendor_id: &str, product_id: &str, serial: Option<&str>) -> bool {
+        self.vendor_id.eq_ignore_ascii_case(vendor_id)
+            && self.product_id.eq_ignore_ascii_case(product_id)
+            && serial == Some(self.serial.as_str())
+    }
 }
 
 impl CommandAction {
@@ -509,6 +598,9 @@ impl CommandAction {
             CommandAction::Reconnect => "reconnect",
             CommandAction::Rekey => "rekey",
             CommandAction::Quarantine => "quarantine",
+            CommandAction::UsbTrustList { .. } => "usb_trust_list",
+            CommandAction::UsbUnlock { .. } => "usb_unlock",
+            CommandAction::UsbLock { .. } => "usb_lock",
         }
     }
 }
@@ -702,7 +794,28 @@ impl Envelope {
         }
         match &self.body {
             Body::Hello(h) => check_text(&h.agent_version),
-            Body::Heartbeat(_) | Body::ProtectedStatus(_) | Body::Command(_) => Ok(()),
+            Body::Heartbeat(_) | Body::ProtectedStatus(_) => Ok(()),
+            Body::Command(c) => match &c.action {
+                CommandAction::UsbTrustList { devices } => {
+                    if devices.len() > MAX_TRUSTED_USB {
+                        return Err(Error::Limit("too many trusted USB devices".into()));
+                    }
+                    for d in devices {
+                        for s in [
+                            &d.stick,
+                            &d.label,
+                            &d.vendor_id,
+                            &d.product_id,
+                            &d.serial,
+                            &d.approved_by,
+                        ] {
+                            check_text(s)?;
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
             Body::SecurityEvent(e) => match &e.event {
                 EventKind::FileIntegrity { changes, .. } => {
                     if changes.len() > MAX_REPORTED_CHANGES {
@@ -734,6 +847,7 @@ impl Envelope {
                     device,
                     interfaces,
                     checks,
+                    label,
                     ..
                 } => {
                     for s in [
@@ -749,7 +863,29 @@ impl Envelope {
                         return Err(Error::Limit("too many interfaces or checks".into()));
                     }
                     interfaces.iter().try_for_each(|i| check_text(i))?;
+                    label.as_deref().map_or(Ok(()), check_text)?;
                     check_scan_checks(checks)
+                }
+                EventKind::UsbRefused {
+                    device,
+                    interfaces,
+                    label,
+                    ..
+                } => {
+                    for s in [
+                        &device.vendor_id,
+                        &device.product_id,
+                        &device.device_type,
+                        &device.devpath,
+                    ] {
+                        check_text(s)?;
+                    }
+                    device.serial.as_deref().map_or(Ok(()), check_text)?;
+                    if interfaces.len() > 16 {
+                        return Err(Error::Limit("too many interfaces".into()));
+                    }
+                    interfaces.iter().try_for_each(|i| check_text(i))?;
+                    label.as_deref().map_or(Ok(()), check_text)
                 }
                 EventKind::FileScan {
                     path, checks, ruleset, ..
@@ -838,6 +974,7 @@ mod tests {
                 queue_depth: 1,
                 dropped_events: 0,
                 ahpq_epoch: 2,
+                usb_lockdown: true,
             }),
         );
         let bytes = env.encode().unwrap();
@@ -912,5 +1049,61 @@ mod tests {
             }),
         );
         assert!(acks.encode().is_err());
+    }
+
+    #[test]
+    fn usb_trust_and_lockdown_messages_are_bounded_and_backward_compatible() {
+        // Evenimente si heartbeat-uri dinaintea campurilor noi (coada locala a unui agent vechi).
+        let old_hb: Heartbeat =
+            serde_json::from_str(r#"{"observed_root":null,"queue_depth":0,"dropped_events":0,"ahpq_epoch":0}"#)
+                .unwrap();
+        assert!(!old_hb.usb_lockdown);
+        let old_scan = r#"{"kind":"usb_scan","action":"attached","device":{"vendor_id":"1209","product_id":"0001",
+            "device_type":"08/06/50","serial":"S","devpath":"media/x"},"interfaces":["08/06/50"],"content_root":null,
+            "files":0,"verdict":"clean","checks":[],"inventory_root":"0000000000000000000000000000000000000000000000000000000000000000",
+            "simulated":true}"#;
+        match serde_json::from_str::<EventKind>(old_scan).unwrap() {
+            EventKind::UsbScan {
+                known,
+                ejected,
+                lockdown,
+                ..
+            } => assert!(!known && !ejected && !lockdown),
+            other => panic!("unexpected {other:?}"),
+        }
+        let id = Uuid::new_v4();
+        let trusted = TrustedUsb {
+            stick: "unknown_stick".into(),
+            label: "Unknown stick".into(),
+            vendor_id: "1209".into(),
+            product_id: "0002".into(),
+            serial: "FD-1".into(),
+            content_root: Some(Hex32([1; 32])),
+            approved_by: "admin".into(),
+            approved_at: None,
+        };
+        assert!(trusted.matches("1209", "0002", Some("FD-1")));
+        assert!(!trusted.matches("1209", "0002", Some("FD-2")));
+        assert!(!trusted.matches("1209", "0002", None));
+        let list = |n: usize| {
+            Envelope::new(
+                id,
+                Body::Command(Command {
+                    command_id: id,
+                    expires_at: Utc::now(),
+                    policy_version: 4,
+                    generation: 1,
+                    action: CommandAction::UsbTrustList {
+                        devices: vec![trusted.clone(); n],
+                    },
+                }),
+            )
+        };
+        assert!(list(2).encode().is_ok());
+        assert!(list(MAX_TRUSTED_USB + 1).encode().is_err());
+        let unlock = CommandAction::UsbUnlock { event_id: id };
+        assert_eq!(unlock.name(), "usb_unlock");
+        let back: CommandAction = serde_json::from_str(&serde_json::to_string(&unlock).unwrap()).unwrap();
+        assert_eq!(back, unlock);
     }
 }

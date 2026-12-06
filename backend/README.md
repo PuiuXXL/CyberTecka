@@ -103,29 +103,43 @@ Un fișier aprobat care se modifică sau se șterge nu se aprobă niciodată aut
 3. restaurează ultima versiune aprobată, când directorul diferă de ea;
 4. deschide o sesiune nouă mTLS + AHPQ;
 5. marchează incidentul remediat;
-6. cere reintegrarea;
-7. face proba de acces.
+6. cere nodului ridicarea blocării USB, dacă un stick malițios a declanșat-o;
+7. cere reintegrarea;
+8. face proba de acces.
 
 Fiecare pas e aceeași operație administrativă, verificată de nod. La primul refuz, repararea se oprește și spune motivul.
 
-**USB simulat.** `securityctl lab usb-insert|usb-eject --agent a1 --stick company_stick|unknown_stick|infected_stick|badusb` scrie descriptorul (ce ar raporta udev) și conținutul în `media_dir`-ul agentului, apoi îi cere agentului analiza (`crates/endpoint-agent/src/media.rs`). Agentul face următoarele:
+**USB simulat (politica v4).** Stick-urile sunt o listă închisă (`crates/securityctl/src/sticks.rs`): `company_stick`, `unknown_stick`, `partner_stick`, `infected_stick`, `badusb`. Comenzile scriu descriptorul (ce ar raporta udev) și conținutul în `media_dir`-ul agentului, apoi îi cer agentului analiza (`crates/endpoint-agent/src/media.rs`):
 
-- **Inventarul hardware:** îl ține ca arbore Merkle. Fiecare dispozitiv e o frunză, cu hash-ul descriptorului și al rădăcinii conținutului, așa că un dispozitiv nou, scos sau cu alt conținut schimbă rădăcina.
+```bash
+securityctl lab usb-insert --agent a1 --stick unknown_stick                     # dispozitiv nou
+securityctl lab usb-reconnect --agent a1 --stick company_stick --content same|changed|infected   # numai unul cunoscut
+securityctl lab usb-trust --agent a1 --stick unknown_stick                      # decizia administratorului, pe nod
+securityctl lab usb-unlock --agent a1                                           # nodul ridică blocarea USB
+securityctl lab usb-eject --agent a1 --stick unknown_stick
+securityctl lab hardware --agent a1                                             # inventar, blocare, dispozitive cunoscute (JSON)
+```
+
+- **Inventarul hardware:** arbore Merkle. Fiecare dispozitiv e o frunză, cu hash-ul descriptorului și al rădăcinii conținutului; conținutul are propriul arbore, cu aceeași formulă (frunză, părinte) ca directorul monitorizat.
+- **Dispozitive cunoscute și noi.** Stocul de încredere al endpoint-ului are două surse: configurația agentului (`usb_trusted`, cu serie: stick-ul companiei) și deciziile unui administrator pe nod. `usb-trust` cere nodului să adauge un stick: nodul ia identitatea (vendor, product, serie) și rădăcina conținutului din ultimul eveniment `UsbScan` al stick-ului, numai dacă verdictul a fost `clean`, le scrie în `usb_trusted` (migrația `0006`), auditează `usb_trusted` și trimite agentului lista completă prin comanda `UsbTrustList`, pe canalul AHPQ. Un dispozitiv cunoscut cu aceeași rădăcină ca ultima copie analizată `clean` trece repede: arborele conținutului se recalculează, fișierele nu se mai analizează. Orice altă situație (dispozitiv nou, cunoscut fără copie verificată sau cu alt conținut) trece prin analiza completă: identificatorii se pot copia, deci conținutul se verifică mereu.
 - **Verificări de dispozitiv:**
-  - allowlist-ul;
+  - identitatea (cunoscut / model din allowlist cu altă serie / nou): informativă, nu schimbă verdictul;
   - interfețele declarate: o tastatură sau o placă de rețea lângă stocare înseamnă BadUSB, T1200;
   - `autorun.inf` (T1091), lansatoarele `.desktop`/`.lnk` (T1204.002) și executabilele ascunse (T1564.001);
   - comparația cu ultima dată când a văzut aceeași serie.
 - **Conținutul:** fiecare fișier trece prin OWASP, hash și YARA, cu tipurile de documente așteptate pe un mediu amovibil.
-- **Siguranța:** nimic de pe stick nu se execută și nu se modifică.
+- **Eject automat și blocare USB.** Un verdict `malicious` scoate dispozitivul din inventar imediat (rădăcina inventarului revine la cea anterioară; urma păstrează inventarul de după, ca la izolarea unui fișier) și pune endpoint-ul în blocare USB („comunicarea USB tăiată”). Blocarea e persistată în starea agentului (rezistă la repornire) și raportată în fiecare heartbeat. Cât durează, orice stick conectat este doar identificat, refuzat și raportat (`UsbRefused`), fără montare sau citire. Este o simulare: nu se ating sysfs, regulile udev, USBGuard sau dispozitive reale; pe o gazdă reală ar corespunde dezautorizării porturilor (`authorized=0`) sau unei reguli USBGuard `block`.
+- **Autoritatea e nodul.** Agentul declanșează blocarea singur, imediat (fail-closed, și fără conexiune). Nodul o înregistrează (`devices.usb_lockdown_*`), o reimpune (`UsbLock`) dacă agentul raportează că nu o aplică și e singurul care o ridică: `UsbUnlock` pleacă numai la o cerere administrativă și numai fără incident `usb_malicious` deschis. Socket-ul local al agentului nu are o operație de deblocare; excepția e resetul de laborator, urmat imediat de resetul nodului.
+- **Siguranța:** nimic de pe stick nu se execută și nu se modifică. Probele sunt inerte (EICAR asamblat la rulare, domenii `.invalid`).
 
 Nodul decide astfel:
 
-- `malicious` → `usb_malicious` și carantină;
-- `suspicious` → `usb_suspicious`;
-- `clean` → doar se înregistrează.
+- `malicious` → `usb_malicious` și carantină (agentul a scos deja stick-ul și a blocat USB-ul);
+- `suspicious` → `usb_suspicious` și `suspicious`; stick-ul rămâne conectat până la eject sau Repair;
+- `clean` (nou sau cunoscut) → doar se înregistrează; unul nou poate fi adăugat;
+- refuzat în blocare → se înregistrează și se auditează `usb_attach_refused`.
 
-Stick-urile folosesc vendor ID-ul 1209 (pid.codes, rezervat testelor). Stick-ul infectat copiază identificatorii unuia aprobat, ca să arate că allowlist-ul singur nu ajunge. Un stick fizic ar fi raportat în continuare doar prin identificatori (adaptorul udev existent), fără citirea conținutului.
+Stick-urile folosesc vendor ID-ul 1209 (pid.codes, rezervat testelor). Stick-ul infectat copiază modelul stick-ului companiei, cu altă serie: modelul din allowlist nu ajunge. Un stick fizic e raportat în continuare doar prin identificatori (adaptorul udev existent), fără citirea conținutului.
 
 **Reset.** `./scripts/lab-proc.sh reset` (sau **Reset lab** din consolă) readuce laboratorul la starea de după `demo-up`. Pornește nodurile, resursa și agenții care lipsesc. Un agent armat cu fault injection e repornit normal. Apoi rulează `securityctl lab reset`, care face trei lucruri pentru fiecare agent:
 
@@ -133,7 +147,7 @@ Stick-urile folosesc vendor ID-ul 1209 (pid.codes, rezervat testelor). Stick-ul 
 - readuce directorul monitorizat la fixture-ul curat: șterge orice intrare în plus, inclusiv symlink-uri, fără să le urmeze;
 - golește coada locală, ca evenimentele de dinainte să nu redeschidă incidente.
 
-Resetul scoate și stick-urile simulate. Pe nod, închide incidentele, expiră comenzile în așteptare, șterge versiunile de baseline aprobate de politică (cele aprobate de un administrator rămân) și trece dispozitivul în `pending`. Totul se auditează ca `lab_reset`. Resetul nu declară nimic `trusted`: la primul heartbeat după Connect, nodul vede rădăcina egală cu baseline-ul aprobat și abia atunci trece dispozitivul în `trusted`. O revocare rămâne în vigoare.
+Resetul scoate și stick-urile simulate, ridică blocarea USB și golește stocul de încredere decis pe nod (pe agent și în `usb_trusted`; stick-ul companiei din configurație rămâne cunoscut). Pe nod, închide incidentele, expiră comenzile în așteptare, șterge versiunile de baseline aprobate de politică (cele aprobate de un administrator rămân) și trece dispozitivul în `pending`. Totul se auditează ca `lab_reset`. Resetul nu declară nimic `trusted`: la primul heartbeat după Connect, nodul vede rădăcina egală cu baseline-ul aprobat și abia atunci trece dispozitivul în `trusted`. O revocare rămâne în vigoare.
 
 Alte comenzi `securityctl`:
 

@@ -49,6 +49,9 @@ const COMMAND_LABEL: Record<string, string> = {
   reconnect: "New session requested",
   rekey: "Full Hybrid Rekey requested",
   quarantine: "Quarantine notice queued",
+  usb_trust_list: "Known USB devices sent to the agent",
+  usb_unlock: "USB lockdown lift sent to the agent",
+  usb_lock: "USB lockdown re-imposed on the agent",
 };
 
 const STATE_TONE = (state: string): Tone => STATE_META[state as SecurityState]?.tone ?? "neutral";
@@ -144,6 +147,31 @@ export function auditToItem(a: AuditDto): FeedItem {
         title: "Lab reset",
         detail: `${s(d.incidents_resolved)} incident(s) closed · ${s(d.commands_expired)} command(s) expired · pending until the next Connect`,
       };
+    case "usb_trusted":
+      return {
+        ...base,
+        tone: "trusted",
+        title: `USB device added: ${s(d.label)}`,
+        detail: `${s(d.vendor_id)}:${s(d.product_id)} · serial ${s(d.serial)} · content root ${short(d.content_root)}… · decided on the node`,
+      };
+    case "usb_lockdown_engaged":
+      return { ...base, tone: "quarantined", title: "USB blocked on the endpoint", detail: "a malicious device was ejected by the agent; only the node can lift the lockdown", correlation: s(d.event_id) };
+    case "usb_lockdown_reasserted":
+      return { ...base, tone: "quarantined", title: "USB lockdown re-imposed", detail: s(d.reason), correlation: s(d.event_id) };
+    case "usb_attach_refused":
+      return {
+        ...base,
+        tone: "suspicious",
+        title: `USB device refused: ${s(d.label)}`,
+        detail: `${s(d.vendor_id)}:${s(d.product_id)} · USB is blocked; identified only, not mounted`,
+        correlation: s(d.event_id),
+      };
+    case "usb_unlock_requested":
+      return { ...base, tone: "neutral", title: "USB lockdown lift requested", detail: "sent to the agent over AHPQ", correlation: s(d.command_id) };
+    case "usb_unlock_refused":
+      return { ...base, tone: "suspicious", title: "USB lockdown lift refused", detail: s(d.reason) };
+    case "usb_lockdown_lifted":
+      return { ...base, tone: "trusted", title: "USB unblocked", detail: "the agent applied the node's decision", correlation: s(d.command_id) };
     case "revoked":
       return { ...base, tone: "quarantined", title: "Device revoked" };
     case "connection_rejected":
@@ -194,10 +222,20 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
       const checks = Array.isArray(ev.checks) ? (ev.checks as { passed: boolean; id: string }[]) : [];
       const failed = checks.filter((c) => !c.passed).map((c) => c.id.replace(/^usb\./, ""));
       const attached = ev.action === "attached";
+      const how = attached ? `${ev.known ? "known" : "new"} device · ${ev.fast_path ? "same content as verified" : `${s(ev.files)} files`}` : "inventory updated";
+      const failedChecks = failed.filter((id) => id !== "known");
       return {
-        title: attached ? `USB stick analysed · ${s(ev.verdict)}` : "USB stick removed",
-        detail: `${s(dev.vendor_id)}:${s(dev.product_id)} · ${attached ? `${s(ev.files)} files` : "inventory updated"}${failed.length ? ` · failed ${failed.join(", ")}` : ""} · inventory root ${short(ev.inventory_root)}…`,
+        title: attached ? `USB stick analysed · ${s(ev.verdict)}${ev.ejected ? " · ejected, USB blocked" : ""}` : "USB stick removed",
+        detail: `${s(dev.vendor_id)}:${s(dev.product_id)} · ${how}${failedChecks.length ? ` · failed ${failedChecks.join(", ")}` : ""} · inventory root ${short(ev.inventory_root)}…`,
         tone: !attached ? "neutral" : ev.verdict === "malicious" ? "quarantined" : ev.verdict === "suspicious" ? "suspicious" : "neutral",
+      };
+    }
+    case "usb_refused": {
+      const dev = (ev.device ?? {}) as Record<string, unknown>;
+      return {
+        title: `USB device refused · ${s(ev.label) || "unknown device"}`,
+        detail: `${s(dev.vendor_id)}:${s(dev.product_id)} · USB is blocked; identified only, not mounted or read`,
+        tone: "suspicious",
       };
     }
     case "queue_overflow":

@@ -80,6 +80,23 @@ pub struct UsbId {
     pub product_id: String,
 }
 
+/// Un dispozitiv USB de incredere declarat in configuratia endpoint-ului
+/// (inventarul dispozitivelor gestionate livrat odata cu endpoint-ul).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsbTrustSeed {
+    /// Identificatorul stick-ului simulat.
+    pub stick: String,
+    /// Eticheta.
+    pub label: String,
+    /// Vendor ID hex.
+    pub vendor_id: String,
+    /// Product ID hex.
+    pub product_id: String,
+    /// Seria.
+    pub serial: String,
+}
+
 /// Configuratia unui agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,8 +115,12 @@ pub struct AgentConfig {
     pub pins_file: PathBuf,
     /// Cele doua noduri, in ordinea preferintei.
     pub nodes: Vec<NodeEndpoint>,
-    /// Allowlist-ul USB local.
+    /// Allowlist-ul USB local (modele: vendor si product).
     pub usb_allowlist: Vec<UsbId>,
+    /// Dispozitivele USB de incredere din configuratie (identitate completa,
+    /// cu serie). Restul stocului de incredere vine de la nod.
+    #[serde(default)]
+    pub usb_trusted: Vec<UsbTrustSeed>,
     /// Blocklist-ul URL local versionat.
     pub url_blocklist: PathBuf,
     /// Porneste ascultatorul real de evenimente udev/uevent.

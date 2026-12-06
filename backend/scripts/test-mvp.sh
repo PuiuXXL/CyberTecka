@@ -326,18 +326,120 @@ baseline_policy() {
 }
 step e2e "baseline v3 policy: a clean new file becomes a new approved baseline version" baseline_policy
 
-# USB simulat: inventar Merkle, verificari de dispozitiv si de continut, apoi reparare.
-usb_sticks() {
-    ctl lab usb-insert --agent a1 --stick company_stick | tee /dev/stderr | grep -q '"verdict":"clean"' || return 1
-    ctl lab usb-insert --agent a2 --stick infected_stick | tee /dev/stderr | grep -q '"verdict":"malicious"' || return 1
-    ctl lab usb-insert --agent a1 --stick badusb | tee /dev/stderr | grep -q '"verdict":"malicious"' || return 1
-    wait_device a2 quarantined || return 1
-    wait_device a1 quarantined || return 1
-    ctl lab repair --agent a1 || return 1
-    ctl lab repair --agent a2 || return 1
-    ctl access --agent a1 && ctl access --agent a2
+# USB simulat: dispozitive noi si cunoscute, eject automat, lockdown USB, reparare.
+hw() { ctl lab hardware --agent "$1"; }
+has() { echo "$1" | grep -q -- "$2"; }
+wait_online() {
+    local i
+    for i in $(seq 1 40); do
+        ctl demo status | grep -E "^$1 .* online " >/dev/null && return 0
+        sleep 1
+    done
+    return 1
 }
-step e2e "USB sticks: clean, infected and BadUSB analysed; repair ejects and reintegrates" usb_sticks
+# Ultima urma USB a agentului (cale relativa: limita AF_UNIX de 108 octeti).
+last_usb_trace() {
+    (cd "$T/.demo/agents/$1/state" && python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect("agent.sock")
+s.sendall(b"{\"op\":\"scan_traces\"}\n")
+buf = b""
+while b"\n" not in buf:
+    chunk = s.recv(65536)
+    if not chunk: break
+    buf += chunk
+t = [t for t in json.loads(buf.split(b"\n")[0])["traces"] if t.get("media")][0]
+print(json.dumps(t))')
+}
+
+# Un stick nou si curat: fara incident; administratorul il adauga (nodul, auditat),
+# apoi reconectat este recunoscut ca dispozitiv cunoscut, cu acelasi continut.
+usb_new_clean_trusted() {
+    local out
+    out="$(ctl lab usb-insert --agent a1 --stick unknown_stick)" && echo "$out" || return 1
+    has "$out" '"verdict":"clean"' && has "$out" '"outcome":"attached"' && has "$out" '"known":false' || return 1
+    sleep 6
+    ctl demo status | grep -E '^a1 .* trusted ' >/dev/null || return 1
+    # Inca necunoscut: nu poate fi "reconectat" ca dispozitiv cunoscut.
+    expect_fail ctl lab usb-reconnect --agent a1 --stick unknown_stick || return 1
+    ctl lab usb-trust --agent a1 --stick unknown_stick || return 1
+    hw a1 | grep -q '"stick":"unknown_stick"' || return 1
+    ctl lab usb-eject --agent a1 --stick unknown_stick || return 1
+    out="$(ctl lab usb-reconnect --agent a1 --stick unknown_stick)" && echo "$out" || return 1
+    has "$out" '"known":true' && has "$out" '"fast_path":true' && has "$out" '"verdict":"clean"' || return 1
+    ctl lab usb-eject --agent a1 --stick unknown_stick
+}
+step e2e "USB new clean stick: no incident; added on the node; reconnected as known (fast path)" usb_new_clean_trusted
+
+# Un dispozitiv cunoscut cu alt continut: analiza completa, ca unul nou.
+usb_known_changed() {
+    local out
+    out="$(ctl lab usb-reconnect --agent a1 --stick company_stick)" && echo "$out" || return 1
+    has "$out" '"known":true' && has "$out" '"verdict":"clean"' || return 1
+    ctl lab usb-eject --agent a1 --stick company_stick || return 1
+    out="$(ctl lab usb-reconnect --agent a1 --stick company_stick)" && echo "$out" || return 1
+    has "$out" '"fast_path":true' || return 1
+    ctl lab usb-eject --agent a1 --stick company_stick || return 1
+    out="$(ctl lab usb-reconnect --agent a1 --stick company_stick --content changed)" && echo "$out" || return 1
+    has "$out" '"known":true' && has "$out" '"fast_path":false' && has "$out" '"verdict":"clean"' || return 1
+    last_usb_trace a1 | python3 -c '
+import json, sys
+t = json.load(sys.stdin); m = t["media"]
+assert m["known"] and not m["fast_path"] and len(t["analyses"]) == 3, t
+c = [c for c in m["device_checks"] if c["id"] == "usb.content"][0]
+assert c["detail"].startswith("changed since the copy verified"), c
+print("rescanned:", [a["path"] for a in t["analyses"]])' || return 1
+    ctl lab usb-eject --agent a1 --stick company_stick || return 1
+    sleep 6
+    ctl demo status | grep -E '^a1 .* trusted ' >/dev/null
+}
+step e2e "USB known device with changed content: analysed again, stays trusted" usb_known_changed
+
+# Un stick nou malitios: incident, eject automat, lockdown USB persistat; urmatoarea
+# conectare este refuzata; nodul refuza ridicarea cu incidentul deschis; repair o ridica.
+usb_malicious_lockdown() {
+    local out
+    out="$(ctl lab usb-insert --agent a2 --stick infected_stick)" && echo "$out" || return 1
+    has "$out" '"verdict":"malicious"' && has "$out" '"outcome":"ejected"' || return 1
+    wait_device a2 quarantined || return 1
+    [ ! -e "$T/.demo/agents/a2/media/infected_stick" ] || return 1
+    hw a2 | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["devices"]==[] and h["lockdown"], h; print("lockdown:", h["lockdown"])' || return 1
+    last_usb_trace a2 | python3 -c '
+import json, sys
+t = json.load(sys.stdin); m = t["media"]
+assert m["ejected"] and m["lockdown"] and t["after_containment"]["root"] == t["previous"]["root"] != t["observed"]["root"], t
+print("auto-ejected: inventory", t["observed"]["root"][:12], "->", t["after_containment"]["root"][:12])' || return 1
+    out="$(ctl lab usb-insert --agent a2 --stick partner_stick)" && echo "$out" || return 1
+    has "$out" '"outcome":"refused"' && has "$out" '"verdict":null' || return 1
+    [ ! -e "$T/.demo/agents/a2/media/partner_stick" ] || return 1
+    # Lockdown-ul supravietuieste repornirii agentului.
+    bash "$BACKEND/scripts/lab-proc.sh" restart-agent a2 || return 1
+    wait_online a2 || return 1
+    hw a2 | python3 -c 'import json,sys; assert json.load(sys.stdin)["lockdown"]' || return 1
+    # Numai nodul il ridica, si nu cu incidentul USB deschis.
+    expect_fail ctl lab usb-unlock --agent a2 || return 1
+    out="$(ctl lab repair --agent a2)" && echo "$out" || return 1
+    has "$out" '^\[PASS\] usb:' || return 1
+    hw a2 | grep -q '"lockdown":null' || return 1
+    out="$(ctl lab usb-insert --agent a2 --stick partner_stick)" && echo "$out" || return 1
+    has "$out" '"outcome":"attached"' && has "$out" '"verdict":"clean"' || return 1
+    ctl lab usb-eject --agent a2 --stick partner_stick || return 1
+    ctl access --agent a2
+}
+step e2e "USB malicious stick: incident, auto-eject, lockdown, next attach refused, repair lifts it" usb_malicious_lockdown
+
+# BadUSB: o tastatura declarata langa stocare; aceeasi reactie.
+usb_badusb() {
+    local out
+    out="$(ctl lab usb-insert --agent a1 --stick badusb)" && echo "$out" || return 1
+    has "$out" '"verdict":"malicious"' && has "$out" '"outcome":"ejected"' || return 1
+    wait_device a1 quarantined || return 1
+    # Iesirea se captureaza intai: `grep -q` ar inchide pipe-ul si ar opri repararea la jumatate.
+    out="$(ctl lab repair --agent a1)" && echo "$out" || return 1
+    has "$out" '^\[PASS\] usb:' || return 1
+    ctl access --agent a1
+}
+step e2e "USB BadUSB stick: malicious, ejected, repair restores access and USB" usb_badusb
 
 # USB real (udev/uevent): adaptorul ruleaza; testul cu hardware fizic este separat.
 if usb_line="$(grep "USB uevent monitor listening" "$LOG_DIR/agent-a1.log" | tail -1)" && [ -n "$usb_line" ]; then

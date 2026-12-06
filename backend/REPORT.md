@@ -22,6 +22,7 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
 | Extensie: baseline actualizat de politică (v3) | DONE | snapshot verificat de nod, versiune nouă aprobată automat numai pentru fișiere noi `clean`; pas nou în harness |
 | Extensie: Repair problem | DONE | `securityctl lab repair`: eject, restore, sesiune nouă, remediere, reintegrare, acces; pas nou în harness |
 | Extensie: USB simulat | DONE | inventar hardware Merkle, verificări de dispozitiv și conținut, `UsbScan`; pas nou în harness; stick fizic: doar identificatori |
+| Extensie: USB cunoscut / nou, eject automat, blocare USB (politica v4) | DONE | stoc de încredere pe nod (`usb_trusted`, migrația `0006`), drum rapid pentru conținut neschimbat, eject automat și blocare persistată, ridicată numai de nod; 4 pași noi în harness |
 
 ## Extensii după MVP (2026-12-05)
 
@@ -41,6 +42,13 @@ Specificația: [`docs/MVP-BACKEND.md`](docs/MVP-BACKEND.md). Ramura: `mvp-backen
   - `suspicious` → `usb_suspicious`.
 
   Un stick fizic rămâne raportat doar prin identificatori. Conținutul lui nu se citește.
+- **Politica v4: dispozitive cunoscute și noi, eject automat, blocare USB** (migrația `0006`).
+  - Identitatea unui stick e informativă: un stick nou și curat nu mai deschide incident (înainte, „necunoscut” însemna `usb_suspicious`, ceea ce ar fi blocat endpoint-ul la orice stick nou). Verdictul vine din interfețe, structură și conținut; `usb_suspicious` rămâne pentru autorun, lansatoare, executabile ascunse sau fișiere suspecte.
+  - Stocul de încredere: configurația agentului (`usb_trusted`, cu serie) plus deciziile administratorului pe nod (`NodeRequest::TrustUsb`). Nodul ia identitatea și rădăcina conținutului din ultimul `UsbScan` `clean` înregistrat (nu din cerere), auditează `usb_trusted` și trimite agentului lista prin comanda `UsbTrustList`. Nodul refuză un stick neanalizat sau ne-`clean` și orice adăugare în timpul blocării.
+  - Un dispozitiv cunoscut cu rădăcina conținutului egală cu ultima copie `clean` nu își mai analizează fișierele; cu alt conținut, trece prin analiza completă.
+  - `malicious` → agentul scoate stick-ul (urma păstrează inventarul de după, egal cu cel anterior) și intră în blocare USB, persistată în SQLite; conectările următoare sunt doar identificate, refuzate și raportate (`UsbRefused`, audit `usb_attach_refused`).
+  - Nodul înregistrează blocarea, o reimpune (`UsbLock`) dacă heartbeat-ul spune că agentul nu o aplică și e singurul care o ridică (`UsbUnlock`), numai fără incident `usb_malicious` deschis. `lab repair` o ridică după remediere; `lab reset` o șterge pe agent și pe nod.
+  - Simulare: nu se ating sysfs, udev, USBGuard sau dispozitive reale.
 - **`scripts/lib.sh`:** am corectat o problemă care exista dinainte. Imediat după pornire, `wait_log` putea declara procesul oprit înainte ca `exec` să înlocuiască subshell-ul.
 
 ## Etapa 0 — inventar
@@ -145,6 +153,7 @@ Simbolurile folosite de servicii:
 | `AHPQ_CONTAINER_RUNTIME=docker ./scripts/test-mvp.sh` (Docker, versiunea curentă) | 0 | **24/24 pași PASS**, plus 2 note manuale (USB fizic, ClamAV) |
 | `./scripts/demo-up.sh` + toate comenzile `demo` pe laboratorul obișnuit (`.demo/`) | 0 | rulate manual, toate PASS |
 | `./scripts/test-mvp.sh` (Docker, după extensii: reset, analiza fișierelor, repair, politica v3, USB) | 0 | **31/31 pași PASS** |
+| `./scripts/test-mvp.sh` (Docker, după politica v4: USB cunoscut/nou, eject automat, blocare USB) | 0 | **34/34 pași PASS**; teste fără DB: 159 passed, 10 ignored; teste DB: 10 passed |
 
 Logurile: `.demo-test/report.md` (raportul harness-ului), `.demo-test/steps/*.log`, `.demo-test/.demo/logs/*.log`, `.demo/logs/*.log`. Toate sunt ignorate de Git.
 

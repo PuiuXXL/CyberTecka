@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use security_common::admin::{AgentRequest, AgentResponse, DeviceStatus, NodeRequest, NodeResponse};
+use security_common::admin::{AgentRequest, AgentResponse, DeviceStatus, NodeRequest, NodeResponse, UsbOutcome};
 use security_common::fsafe::SafeDir;
 use security_common::limits::MAX_FILE_SIZE;
 use security_common::msg::Hex32;
@@ -327,10 +327,12 @@ pub fn inject_sample(lab: &Lab, agent: &str, id: &str) -> Result<&'static crate:
 
 /// "Conecteaza" un stick simulat: descriptorul `<media_dir>/<id>.json` si
 /// continutul `<media_dir>/<id>/` (rescris de la zero), apoi analiza agentului.
+/// Un stick scos automat (malitios) sau refuzat (lockdown) dispare din `media_dir`.
 pub async fn insert_stick(
     lab: &Lab,
     agent: &str,
     id: &str,
+    content: crate::sticks::Content,
 ) -> Result<(&'static crate::sticks::Stick, serde_json::Value)> {
     let stick = crate::sticks::find(id).ok_or_else(|| {
         let known: Vec<&str> = crate::sticks::STICKS.iter().map(|s| s.id).collect();
@@ -342,20 +344,88 @@ pub async fn insert_stick(
         std::fs::remove_dir_all(&root)?;
     }
     let dir = SafeDir::create(&root)?;
-    for (path, data) in stick.files() {
+    for (path, data) in stick.files_with(content) {
         dir.write_file_atomic(path, &data)?;
     }
     std::fs::write(
         media.join(format!("{}.json", stick.id)),
         serde_json::to_vec_pretty(&stick.descriptor()).map_err(|e| Error::Failed(e.to_string()))?,
     )?;
-    match client::agent(lab, agent, &AgentRequest::UsbAttach { stick: stick.id.into() }).await? {
-        AgentResponse::UsbScan { verdict, event_id } => {
-            Ok((stick, serde_json::json!({ "verdict": verdict, "event_id": event_id })))
+    let reply = client::agent(lab, agent, &AgentRequest::UsbAttach { stick: stick.id.into() }).await;
+    let remove = || {
+        let _ = std::fs::remove_dir_all(media.join(stick.id));
+        let _ = std::fs::remove_file(media.join(format!("{}.json", stick.id)));
+    };
+    match reply? {
+        AgentResponse::UsbScan {
+            verdict,
+            event_id,
+            outcome,
+            known,
+            fast_path,
+        } => {
+            // Scos automat sau refuzat: stick-ul nu mai este montat.
+            if matches!(outcome, UsbOutcome::Ejected | UsbOutcome::Refused) {
+                remove();
+            }
+            let verdict = (outcome != UsbOutcome::Refused).then_some(verdict);
+            Ok((
+                stick,
+                serde_json::json!({
+                    "verdict": verdict,
+                    "event_id": event_id,
+                    "outcome": outcome,
+                    "known": known,
+                    "fast_path": fast_path,
+                    "content": content.as_str(),
+                    "lockdown": matches!(outcome, UsbOutcome::Ejected | UsbOutcome::Refused),
+                }),
+            ))
         }
+        AgentResponse::Error { message } => {
+            remove();
+            Err(Error::Failed(format!("{agent}: {message}")))
+        }
+        other => {
+            remove();
+            Err(Error::Failed(format!("{agent}: unexpected answer {other:?}")))
+        }
+    }
+}
+
+/// Inventarul hardware al agentului: dispozitivele, lockdown-ul si dispozitivele cunoscute.
+pub async fn hardware(lab: &Lab, agent: &str) -> Result<AgentResponse> {
+    match client::agent(lab, agent, &AgentRequest::Hardware).await? {
+        r @ AgentResponse::Hardware { .. } => Ok(r),
         AgentResponse::Error { message } => Err(Error::Failed(format!("{agent}: {message}"))),
         other => Err(Error::Failed(format!("{agent}: unexpected answer {other:?}"))),
     }
+}
+
+/// Reconecteaza un dispozitiv cunoscut. Identificatorul trebuie sa fie in
+/// stocul de incredere al agentului (configuratie sau lista primita de la nod).
+pub async fn reconnect_stick(
+    lab: &Lab,
+    agent: &str,
+    id: &str,
+    content: crate::sticks::Content,
+) -> Result<(&'static crate::sticks::Stick, serde_json::Value)> {
+    let AgentResponse::Hardware { known, .. } = hardware(lab, agent).await? else {
+        return Err(Error::Failed(format!("{agent}: no hardware inventory")));
+    };
+    let stick = crate::sticks::find(id).ok_or_else(|| Error::Usage(format!("unknown stick '{id}'")))?;
+    if !known.iter().any(|k| k.stick == stick.id) {
+        let ids: Vec<&str> = known.iter().map(|k| k.stick.as_str()).collect();
+        return Err(Error::Failed(format!(
+            "{id} is not a known device on {agent} (known: {})",
+            if ids.is_empty() {
+                "none".to_string()
+            } else {
+                ids.join(", ")
+            }
+        )));
+    }
+    insert_stick(lab, agent, id, content).await
 }
 
 /// Scoate un stick simulat: agentul il scoate din inventar, apoi fisierele lui dispar.
@@ -370,6 +440,55 @@ pub async fn eject(lab: &Lab, agent: &str, id: &str) -> Result<()> {
     let _ = std::fs::remove_dir_all(media.join(stick.id));
     let _ = std::fs::remove_file(media.join(format!("{}.json", stick.id)));
     Ok(())
+}
+
+/// Lockdown-ul USB raportat acum de agent.
+pub async fn agent_lockdown(lab: &Lab, agent: &str) -> Result<Option<security_common::admin::UsbLockdown>> {
+    match hardware(lab, agent).await? {
+        AgentResponse::Hardware { lockdown, .. } => Ok(lockdown),
+        _ => Ok(None),
+    }
+}
+
+/// Cere nodului ridicarea lockdown-ului USB si asteapta ca agentul sa o aplice.
+pub async fn usb_unlock(lab: &Lab, agent: &str) -> Result<String> {
+    let message = client::node_done(lab, &NodeRequest::UsbUnlock { device: agent.into() }).await?;
+    // Comanda pleaca prin canalul AHPQ: un agent neconectat o primeste la urmatoarea sesiune.
+    if client::device(lab, agent).await?.connectivity == "online" {
+        wait_until(
+            &format!("{agent} USB lockdown lifted"),
+            Duration::from_secs(30),
+            || async { Ok(agent_lockdown(lab, agent).await?.is_none().then_some(())) },
+        )
+        .await?;
+        return Ok(format!("{message}; the agent lifted it"));
+    }
+    Ok(format!("{message}; delivered when the agent connects"))
+}
+
+/// Decizia administratorului: stick-ul devine de incredere pe acest endpoint;
+/// agentul il primeste prin AHPQ (asteptat cand agentul este conectat).
+pub async fn usb_trust(lab: &Lab, agent: &str, id: &str) -> Result<String> {
+    let stick = crate::sticks::find(id).ok_or_else(|| Error::Usage(format!("unknown stick '{id}'")))?;
+    let message = client::node_done(
+        lab,
+        &NodeRequest::TrustUsb {
+            device: agent.into(),
+            stick: stick.id.into(),
+        },
+    )
+    .await?;
+    if client::device(lab, agent).await?.connectivity == "online" {
+        wait_until(&format!("{agent} knows {id}"), Duration::from_secs(30), || async {
+            Ok(match hardware(lab, agent).await? {
+                AgentResponse::Hardware { known, .. } => known.iter().any(|k| k.stick == stick.id).then_some(()),
+                _ => None,
+            })
+        })
+        .await?;
+        return Ok(format!("{message}; the agent stored it"));
+    }
+    Ok(format!("{message}; delivered when the agent connects"))
 }
 
 /// Sterge stick-urile simulate ale unui agent (numai continutul `media_dir`, creat de laborator).

@@ -1,4 +1,4 @@
-//! Politica MVP v3: reguli deterministe, fara scoring (etapa 5).
+//! Politica MVP v4: reguli deterministe, fara scoring (etapa 5).
 //!
 //! | Eveniment/conditie                                  | Decizie                                  |
 //! |-----------------------------------------------------|------------------------------------------|
@@ -7,8 +7,12 @@
 //! | Fisier nou (in afara baseline-ului)                 | numai inregistrare: decide analiza lui   |
 //! | Analiza fisierului: `suspicious`                    | incident `suspicious_file` + `suspicious`|
 //! | Analiza fisierului: `malicious`                     | incident `malware_detected` + `quarantined`|
-//! | USB necunoscut sau URL din blocklist                | incident + `suspicious`                  |
-//! | Stick analizat: `suspicious` / `malicious`          | `usb_suspicious` / `usb_malicious` (carantina)|
+//! | USB fizic necunoscut (doar identificatori) sau URL din blocklist | incident + `suspicious`     |
+//! | Stick analizat `clean` (nou sau cunoscut)           | numai inregistrare; unul nou poate fi adaugat de administrator |
+//! | Stick analizat `suspicious`                         | `usb_suspicious` + `suspicious`          |
+//! | Stick analizat `malicious`                          | `usb_malicious` + `quarantined`; agentul il scoate si intra in lockdown USB |
+//! | Stick refuzat in lockdown (doar identificat)        | numai inregistrare (audit `usb_attach_refused`) |
+//! | Ridicarea lockdown-ului USB                         | numai de nod, fara incident `usb_malicious` deschis |
 //! | Restore verificat                                   | ramane blocat pana la reintegrare        |
 //!
 //! v1 trata orice radacina diferita de baseline ca modificare neaprobata. v2
@@ -21,6 +25,13 @@
 //! in baseline (versiune noua, aprobata de politica), dupa ce nodul primeste
 //! snapshot-ul si verifica diferenta (`store::auto_approve`).
 //!
+//! v4: identitatea unui stick (nou sau cunoscut) este informativa: un stick nou
+//! `clean` nu deschide incident si poate fi adaugat in stocul de incredere de un
+//! administrator; verdictul vine din interfete, structura si continut. Lockdown-ul
+//! USB (comunicarea USB taiata) il declanseaza agentul imediat, fara sa astepte
+//! nodul (fail-closed, si offline); nodul il inregistreaza, il reimpune daca
+//! agentul raporteaza ca nu il aplica si este singurul care il poate ridica.
+//!
 //! Evenimentele informative nu pot reduce starea. Escaladarea nu coboara
 //! niciodata severitatea; `recovering` ramane `recovering` pana la reintegrare.
 
@@ -29,7 +40,7 @@ use std::collections::BTreeSet;
 use security_common::msg::{EventKind, FileVerdict, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
 
 /// Versiunea politicii aplicate.
-pub const POLICY_VERSION: i32 = 3;
+pub const POLICY_VERSION: i32 = 4;
 
 /// Ce stie politica despre dispozitiv.
 #[derive(Clone, Debug)]
@@ -119,6 +130,8 @@ pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
             verdict: UrlVerdict::Blocked,
             ..
         } => ("url_blocked", SecurityState::Suspicious),
+        // Refuzat in lockdown: endpoint-ul este deja blocat de incidentul care l-a declansat.
+        EventKind::UsbRefused { .. } => return Decision::Record,
         _ => return Decision::Record,
     };
     let new_state = escalate(view.state, target);
@@ -127,6 +140,25 @@ pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
         return Decision::Record;
     }
     Decision::Incident { kind, new_state }
+}
+
+/// Ridicarea lockdown-ului USB: refuzata cat timp incidentul USB malitios este
+/// deschis. Intoarce motivul refuzului.
+#[must_use]
+pub fn usb_unlock_refusal(lockdown: bool, open_incident_kinds: &[String]) -> Option<String> {
+    if !lockdown {
+        return Some("no USB lockdown in force".into());
+    }
+    let open = open_incident_kinds.iter().filter(|k| *k == "usb_malicious").count();
+    (open > 0)
+        .then(|| format!("{open} malicious USB incident(s) still open: remediate before lifting the USB lockdown"))
+}
+
+/// Nodul reimpune lockdown-ul cand il are inregistrat, agentul raporteaza ca nu
+/// il aplica si nu exista deja o comanda USB in asteptare (ridicare sau reimpunere).
+#[must_use]
+pub fn reassert_usb_lockdown(recorded: bool, agent_reports: bool, usb_command_pending: bool) -> bool {
+    recorded && !agent_reports && !usb_command_pending
 }
 
 /// `pending -> trusted` dupa aprobare: radacina observata egala cu baseline-ul
@@ -206,7 +238,13 @@ mod tests {
             checks: vec![],
             inventory_root: Hex32([0; 32]),
             simulated: true,
+            label: None,
+            known: false,
+            fast_path: false,
+            ejected: verdict == FileVerdict::Malicious,
+            lockdown: verdict == FileVerdict::Malicious,
         };
+        // Un stick nou si curat: numai inregistrare, fara incident (v4).
         assert_eq!(
             decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Clean)),
             Decision::Record
@@ -230,6 +268,43 @@ mod tests {
             decide(&view(Quarantined), &stick(UsbAction::Detached, FileVerdict::Clean)),
             Decision::Record
         );
+        // Un stick refuzat in lockdown se inregistreaza; nu redeschide si nu reduce nimic.
+        let refused = EventKind::UsbRefused {
+            device: Box::new(UsbDevice {
+                vendor_id: "1209".into(),
+                product_id: "0003".into(),
+                device_type: "08/06/50".into(),
+                serial: Some("P".into()),
+                devpath: "media/partner_stick".into(),
+            }),
+            interfaces: vec!["08/06/50".into()],
+            label: None,
+            lockdown_since: chrono::Utc::now(),
+            lockdown_event: uuid::Uuid::new_v4(),
+            simulated: true,
+        };
+        assert_eq!(decide(&view(Quarantined), &refused), Decision::Record);
+    }
+
+    #[test]
+    fn only_the_node_lifts_the_usb_lockdown_after_remediation() {
+        let open = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        // Incidentul USB malitios inca deschis: refuz, cu motiv.
+        assert!(
+            usb_unlock_refusal(true, &open(&["usb_malicious", "unapproved_change"]))
+                .unwrap()
+                .contains("still open")
+        );
+        // Remediat (alte incidente nu tin lockdown-ul USB): permis.
+        assert_eq!(usb_unlock_refusal(true, &open(&["unapproved_change"])), None);
+        assert_eq!(usb_unlock_refusal(true, &[]), None);
+        // Nimic de ridicat.
+        assert!(usb_unlock_refusal(false, &[]).is_some());
+        // Reimpunerea: nodul are lockdown-ul, agentul spune ca nu il aplica.
+        assert!(reassert_usb_lockdown(true, false, false));
+        assert!(!reassert_usb_lockdown(true, true, false));
+        assert!(!reassert_usb_lockdown(true, false, true));
+        assert!(!reassert_usb_lockdown(false, false, false));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::backoff::{Backoff, with_jitter};
 use crate::error::{AgentError, Result};
-use crate::{Agent, transfer};
+use crate::{Agent, media, transfer};
 
 const INFLIGHT_WINDOW: u32 = 32;
 
@@ -189,6 +189,7 @@ impl Session<'_> {
             queue_depth,
             dropped_events,
             ahpq_epoch: self.agent.link_status().ahpq_epoch,
+            usb_lockdown: self.agent.lockdown().is_some(),
         }))
         .await
     }
@@ -298,6 +299,19 @@ impl Session<'_> {
                 "quarantine acknowledged; access enforcement is external to the agent".into(),
                 None,
             ),
+            // Stocul de incredere si lockdown-ul USB: decizii ale nodului, aplicate local.
+            CommandAction::UsbTrustList { devices } => match media::apply_trust_list(self.agent, &devices).await {
+                Ok(d) => (CommandOutcome::Ok, d, None),
+                Err(e) => (CommandOutcome::Failed, e.to_string(), None),
+            },
+            CommandAction::UsbUnlock { event_id } => match media::unlock(self.agent, event_id).await {
+                Ok((outcome, d)) => (outcome, d, None),
+                Err(e) => (CommandOutcome::Failed, e.to_string(), None),
+            },
+            CommandAction::UsbLock { event_id, since } => match media::lock(self.agent, event_id, since).await {
+                Ok(d) => (CommandOutcome::Ok, d, None),
+                Err(e) => (CommandOutcome::Failed, e.to_string(), None),
+            },
         };
         self.agent
             .store
@@ -387,7 +401,8 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint, mut mode: wat
     s.flush().await?;
     loop {
         enum Tick {
-            In(Result<Option<Envelope>>),
+            // In `Box`: un `Envelope` (cu evenimentele USB) depaseste 200 de octeti.
+            In(Box<Result<Option<Envelope>>>),
             Heartbeat,
             Flush,
             Retry,
@@ -395,7 +410,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint, mut mode: wat
         }
         let retry_at = s.next_retry.map(tokio::time::Instant::from_std);
         let tick = tokio::select! {
-            r = s.recv() => Tick::In(r),
+            r = s.recv() => Tick::In(Box::new(r)),
             _ = heartbeat.tick() => Tick::Heartbeat,
             () = agent.wake.notified() => Tick::Flush,
             () = async { tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)).await },
@@ -403,7 +418,7 @@ async fn connect_and_serve(agent: &Agent, endpoint: &NodeEndpoint, mut mode: wat
             () = standby_requested(&mut mode) => Tick::Standby,
         };
         let end = match tick {
-            Tick::In(r) => match r? {
+            Tick::In(r) => match (*r)? {
                 None => Some(End::Lost("session closed".into())),
                 Some(env) => s.handle(env).await?,
             },

@@ -113,7 +113,10 @@ async function detail(lab: Lab, device: string) {
     // Inventarul hardware (stick-urile simulate conectate) si arborele lui.
     agent
       ? call(agent.socket, { op: "hardware" }, 2_000).then(
-          (r) => (r.result === "hardware" ? { root: r.root, entries: r.entries, devices: r.devices } : null),
+          (r) =>
+            r.result === "hardware"
+              ? { root: r.root, entries: r.entries, devices: r.devices, lockdown: r.lockdown ?? null, known: r.known ?? [] }
+              : null,
           () => null,
         )
       : Promise.resolve(null),

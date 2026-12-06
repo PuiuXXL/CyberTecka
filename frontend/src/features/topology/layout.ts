@@ -34,8 +34,6 @@ export type LinkData = {
   kind: "session" | "infra" | "quarantine" | "failover" | "access";
   /** `connecting`: cerere sau handshake in curs (sau redarea lui). */
   status: "active" | "down" | "idle" | "connecting";
-  /** Canalul unui dispozitiv blocat ramane deschis, dar nu mai este povestea principala. */
-  muted?: boolean;
   tone?: Tone;
   deviceId?: string;
   /** Proba de acces: decizia resursei si culoarul orizontal, sub zone. */
@@ -138,6 +136,10 @@ export function buildEdges(s: SystemSnapshot, ctx: LinkContext): Edge<LinkData>[
   for (const d of s.devices) {
     const link = sessionLink(s, d, ctx);
     if (!link) continue;
+    // Un dispozitiv blocat apare legat numai de „Access blocked”. Canalul de administrare
+    // ramane deschis in laborator, dar nu se deseneaza; un handshake in curs (de exemplu
+    // sesiunea noua din Repair) se vede, iar linia revine la reintegrare.
+    if (isHeld(d.state) && link.status !== "connecting") continue;
     edges.push({
       id: `link:${d.id}`,
       source: d.id,
@@ -149,7 +151,6 @@ export function buildEdges(s: SystemSnapshot, ctx: LinkContext): Edge<LinkData>[
         b: link.node,
         kind: "session",
         status: link.status,
-        muted: isHeld(d.state),
         deviceId: d.id,
       },
     });

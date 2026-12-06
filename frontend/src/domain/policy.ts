@@ -1,6 +1,6 @@
 // Reguli de prezentare si de decizie, aliniate cu backend-ul.
 
-import type { Connectivity, EndpointDevice, SecurityState, Tone } from "./types";
+import type { AccessObservation, Connectivity, EndpointDevice, SecurityState, Tone } from "./types";
 
 /** `OFFLINE_AFTER` din `security_common::limits`. */
 export const OFFLINE_AFTER_MS = 20_000;
@@ -11,6 +11,17 @@ export const LEASE_TTL_MS = 15_000;
 
 /** Incident states that deny access to the protected resource until reintegration. */
 export const isAccessBlocked = (state: SecurityState) => state === "suspicious" || state === "quarantined" || state === "recovering";
+
+/**
+ * O decizie a resursei protejate nu mai descrie dispozitivul dupa ce starea lui s-a schimbat:
+ * „granted” cerea `trusted`, iar un refuz din cauza starii o numeste (`state quarantined`).
+ * Resursa decide numai la cerere, deci o decizie veche nu se actualizeaza singura.
+ */
+export function isAccessOutdated(o: AccessObservation, state: SecurityState): boolean {
+  if (o.granted) return state !== "trusted";
+  const byState = o.reasons.find((reason) => reason.startsWith("state "));
+  return byState !== undefined && byState !== `state ${state}`;
+}
 
 export const STATE_META: Record<SecurityState, { label: string; tone: Tone; meaning: string }> = {
   pending: { label: "Pending", tone: "neutral", meaning: "Not verified yet: trusted once the node sees the approved baseline in a heartbeat, after Connect." },

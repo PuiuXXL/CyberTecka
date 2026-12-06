@@ -5,6 +5,7 @@ import { Lock, MousePointerClick } from "lucide-react";
 import { Note, Section } from "@/components/section";
 import { Pill, Source } from "@/components/status";
 import { HONEST_LIMITS } from "@/domain/ahpq";
+import { isAccessOutdated, STATE_META } from "@/domain/policy";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
@@ -99,11 +100,19 @@ export function ResourcePanel() {
         <ul className="space-y-2">
           {snapshot?.devices.map((d) => {
             const o = access[d.id];
+            const outdated = !!o && isAccessOutdated(o, d.state);
             return (
               <li key={d.id} className="flex items-center gap-3 rounded-lg border border-line px-3 py-2">
                 <span className="w-8 text-[15px] font-bold">{d.name}</span>
                 <span className="min-w-0 flex-1 text-[13px]">
-                  {o ? (
+                  {o && outdated ? (
+                    <span
+                      className="text-fg-faint"
+                      title={`Recorded before ${d.name} became ${STATE_META[d.state].label.toLowerCase()}. The resource only decides on request: probe again for a current decision.`}
+                    >
+                      {o.granted ? "granted" : "denied"} · {clock(o.at)} · <span className="italic">outdated</span>
+                    </span>
+                  ) : o ? (
                     <span className={cn("font-semibold", o.granted ? "text-trusted" : "text-quarantined")}>
                       {o.httpCode ? `HTTP ${o.httpCode} · ` : ""}
                       {o.granted ? "granted" : `denied · ${o.reasons.join(", ")}`}

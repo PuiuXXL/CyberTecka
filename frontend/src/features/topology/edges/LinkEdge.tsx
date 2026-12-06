@@ -104,7 +104,7 @@ function LinkEdgeImpl({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
     } else if (focused) {
       stroke = ink(0.95);
       width = 1.75;
-    } else stroke = ink(data?.muted ? 0.18 : 0.42);
+    } else stroke = ink(0.42);
   } else if (kind === "quarantine") {
     stroke = TONE[data?.tone ?? "quarantined"].hex;
     dash = "5 5";

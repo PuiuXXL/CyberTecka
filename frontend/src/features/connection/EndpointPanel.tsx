@@ -22,7 +22,7 @@ import {
   type ConnectionAttempt,
   type FlowPhase,
 } from "@/domain/connection";
-import { STATE_META } from "@/domain/policy";
+import { isAccessOutdated, STATE_META } from "@/domain/policy";
 import { AHPQ_STEPS } from "@/domain/ahpq";
 import type { Exchange, InspectorTab } from "@/domain/types";
 import { ago, clock, clockMs, shortHash } from "@/lib/format";
@@ -216,11 +216,12 @@ function History({ attempts, current, onPick }: { attempts: ConnectionAttempt[];
   );
 }
 
-/** Ultima decizie a resursei protejate pentru acest endpoint. */
+/** Ultima decizie a resursei protejate pentru acest endpoint, cat timp starea lui nu s-a schimbat. */
 function AccessLine({ deviceId }: { deviceId: string }) {
   const access = useConsole((s) => s.access[deviceId]);
+  const state = useConsole((s) => s.snapshot?.devices.find((d) => d.id === deviceId)?.state);
   const now = useNow(1_000);
-  if (!access || now - access.at > 120_000) return null;
+  if (!access || !state || isAccessOutdated(access, state) || now - access.at > 120_000) return null;
   return (
     <p className={cn("mt-3 text-xs leading-relaxed", access.granted ? "text-trusted" : "text-quarantined")}>
       Protected resource: {access.granted ? "granted" : "denied"}

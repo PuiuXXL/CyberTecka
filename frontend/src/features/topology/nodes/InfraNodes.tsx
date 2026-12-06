@@ -10,7 +10,7 @@ import { ago } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
 import { useConsole } from "@/store/console";
 import { isHeld } from "../layout";
-import { STATE_META } from "@/domain/policy";
+import { isAccessOutdated, STATE_META } from "@/domain/policy";
 import { TONE } from "@/components/tone";
 import type { EndpointDevice, Tone } from "@/domain/types";
 import { Card, Sep, useFocus } from "./shell";
@@ -36,11 +36,12 @@ export const StoreNode = memo(function StoreNode() {
 export const ResourceNode = memo(function ResourceNode() {
   const focus = useFocus("resource");
   const now = useNow(2_000);
+  // Ultima decizie care inca descrie dispozitivul: un „granted” dat inainte de carantina nu se mai arata.
   const last = useConsole((s) => {
     let best: { name: string; at: number; granted: boolean } | undefined;
     for (const d of s.snapshot?.devices ?? []) {
       const o = s.access[d.id];
-      if (o && (!best || o.at > best.at)) best = { name: d.name, at: o.at, granted: o.granted };
+      if (o && !isAccessOutdated(o, d.state) && (!best || o.at > best.at)) best = { name: d.name, at: o.at, granted: o.granted };
     }
     return best ? `${best.name}|${best.at}|${best.granted}` : "";
   });

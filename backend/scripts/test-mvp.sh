@@ -262,13 +262,14 @@ file_analysis() {
     ctl access --agent a1 || return 1
     ctl lab inject-file --agent a2 --sample eicar || return 1
     wait_device a2 quarantined || return 1
-    [ ! -e "$T/.demo/agents/a2/monitored/data/eicar-test.txt" ] || return 1
-    ls "$T/.demo/agents/a2/state/quarantine/" | grep -- 'eicar-test.txt' >/dev/null || return 1
+    # Fiecare injectare are un nume unic (`eicar-test-<stamp>.txt`).
+    if ls "$T/.demo/agents/a2/monitored/data/" | grep -q -- '^eicar-test-.*\.txt$'; then return 1; fi
+    ls "$T/.demo/agents/a2/state/quarantine/" | grep -- 'eicar-test-.*\.txt' >/dev/null || return 1
     expect_fail ctl access --agent a2 || return 1
     ctl lab inject-file --agent a1 --sample masqueraded_binary || return 1
     wait_device a1 suspicious || return 1
-    [ ! -e "$T/.demo/agents/a1/monitored/data/records-backup.csv" ] || return 1
-    ls "$T/.demo/agents/a1/state/quarantine/" | grep -- 'records-backup.csv' >/dev/null || return 1
+    if ls "$T/.demo/agents/a1/monitored/data/" | grep -q -- '^records-backup-.*\.csv$'; then return 1; fi
+    ls "$T/.demo/agents/a1/state/quarantine/" | grep -- 'records-backup-.*\.csv' >/dev/null || return 1
     expect_fail ctl access --agent a1 || return 1
     grep -h 'file analysed' "$LOG_DIR"/agent-a1.log "$LOG_DIR"/agent-a2.log | tail -3
     # Urma pentru consola: EICAR vazut, analizat, izolat (radacina revine la cea anterioara).
@@ -287,7 +288,7 @@ while b"\n" not in buf:
     buf += chunk
 t = json.loads(buf.split(b"\n")[0])["traces"][0]
 a = t["analyses"][0]
-assert a["path"] == "data/eicar-test.txt" and a["verdict"] == "malicious" and a["contained"], a
+assert a["path"].startswith("data/eicar-test-") and a["path"].endswith(".txt") and a["verdict"] == "malicious" and a["contained"], a
 assert t["after_containment"]["root"] == t["previous"]["root"] != t["observed"]["root"], t
 print("trace:", t["previous"]["root"][:12], "->", t["observed"]["root"][:12], "-> contained ->", t["after_containment"]["root"][:12])
 PY

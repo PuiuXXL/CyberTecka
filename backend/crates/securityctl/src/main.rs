@@ -210,10 +210,10 @@ async fn run(args: Args) -> Result<()> {
         }
         ("lab", "inject-file") => {
             let agent = args.req("--agent")?;
-            let sample = demo::inject_sample(&lab, &agent, &args.req("--sample")?)?;
+            let (sample, path) = demo::inject_sample(&lab, &agent, &args.req("--sample")?)?;
             println!(
                 "{}",
-                serde_json::json!({ "agent": agent, "sample": sample.id, "path": sample.path, "expected": sample.expected })
+                serde_json::json!({ "agent": agent, "sample": sample.id, "path": path, "expected": sample.expected })
             );
             Ok(())
         }

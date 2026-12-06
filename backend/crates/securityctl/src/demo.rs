@@ -315,14 +315,16 @@ pub fn inject_extra_file(lab: &Lab, agent: &str) -> Result<&'static str> {
 
 /// Etapa individuala: o proba din lista inchisa (`samples`), scrisa atomic,
 /// cu mod 0644, in directorul demo al agentului. Analiza o face agentul.
-pub fn inject_sample(lab: &Lab, agent: &str, id: &str) -> Result<&'static crate::samples::Sample> {
+pub fn inject_sample(lab: &Lab, agent: &str, id: &str) -> Result<(&'static crate::samples::Sample, String)> {
     let sample = crate::samples::find(id).ok_or_else(|| {
         let known: Vec<&str> = crate::samples::SAMPLES.iter().map(|s| s.id).collect();
         Error::Usage(format!("unknown sample '{id}' (known: {})", known.join(", ")))
     })?;
     let dir = SafeDir::open(&lab.agent(agent)?.monitored_dir)?;
-    dir.write_file_atomic(sample.path, &sample.content())?;
-    Ok(sample)
+    // Cale noua la fiecare apasare: vezi `Sample::unique_path`.
+    let path = sample.unique_path();
+    dir.write_file_atomic(&path, &sample.content())?;
+    Ok((sample, path))
 }
 
 /// "Conecteaza" un stick simulat: descriptorul `<media_dir>/<id>.json` si

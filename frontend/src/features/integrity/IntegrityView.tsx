@@ -380,7 +380,10 @@ function SampleButton({ device, sample }: { device: string; sample: FileSampleIn
 
 /** Severity describes the finding; location describes whether the reported bytes were isolated. */
 function FileFindings({ detail }: { detail: DeviceDetail }) {
-  const latest = new Map([...detail.fileScans].reverse().map((scan) => [scan.path, scan]));
+  // Numai ce a aparut dupa ultimul incident inchis: un verdict vechi, deja reparat, ramane in History,
+  // ca o proba curata apasata dupa Repair sa nu readuca pe ecran fisierele malitioase de dinainte.
+  const closedAt = Math.max(0, ...detail.incidents.map((i) => i.resolvedAt ?? 0));
+  const latest = new Map([...detail.fileScans].filter((scan) => scan.occurredAt > closedAt).reverse().map((scan) => [scan.path, scan]));
   const findings = [...latest.values()].filter((scan) => scan.verdict !== "clean").sort((a, b) => b.occurredAt - a.occurredAt).slice(0, 5);
   if (!findings.length) return null;
   return (

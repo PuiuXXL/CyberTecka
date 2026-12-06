@@ -23,6 +23,17 @@ impl Sample {
     pub fn content(&self) -> Vec<u8> {
         (self.content)()
     }
+
+    /// Calea unei injectari: numele de baza cu un sufix unic inaintea primei
+    /// extensii (`data/q4-report-20261206T104151123.csv`, `invoice-2026-….pdf.sh`
+    /// pastreaza extensia dubla). Fiecare apasare scrie un fisier NOU: o proba
+    /// curata nu rescrie niciodata un fisier deja aprobat in baseline (care ar fi
+    /// `unapproved_change`), iar una malitioasa sau suspecta este mereu o
+    /// schimbare noua, chiar cu continut identic.
+    #[must_use]
+    pub fn unique_path(&self) -> String {
+        unique_path_at(self.path, &Utc::now().format("%Y%m%dT%H%M%S%3f").to_string())
+    }
 }
 
 /// Probele normale primesc momentul crearii: fiecare injectare este o
@@ -116,8 +127,28 @@ pub const SAMPLES: &[Sample] = &[
     },
 ];
 
+/// `dir/nume.ext1.ext2` -> `dir/nume-<stamp>.ext1.ext2`.
+fn unique_path_at(path: &str, stamp: &str) -> String {
+    let (dir, file) = path.rsplit_once('/').map_or(("", path), |(d, f)| (d, f));
+    let (stem, ext) = file.split_once('.').map_or((file, ""), |(s, e)| (s, e));
+    let name = if ext.is_empty() { format!("{stem}-{stamp}") } else { format!("{stem}-{stamp}.{ext}") };
+    if dir.is_empty() { name } else { format!("{dir}/{name}") }
+}
+
 /// Proba cu identificatorul dat.
 #[must_use]
 pub fn find(id: &str) -> Option<&'static Sample> {
     SAMPLES.iter().find(|s| s.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_path_keeps_the_extensions() {
+        assert_eq!(unique_path_at("data/q4-report.csv", "S"), "data/q4-report-S.csv");
+        assert_eq!(unique_path_at("data/invoice-2026.pdf.sh", "S"), "data/invoice-2026-S.pdf.sh");
+        assert_eq!(unique_path_at("notes", "S"), "notes-S");
+    }
 }

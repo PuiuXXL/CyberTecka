@@ -11,7 +11,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use security_common::admin::{ScanTrace, UsbLockdown};
+use security_common::admin::{NetIsolation, ScanTrace, UsbLockdown};
 use security_common::limits::{QUEUE_MAX_BYTES, QUEUE_MAX_EVENTS};
 use security_common::msg::{CommandOutcome, EventKind, Hex32, SecurityEvent, TrustedUsb};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -267,6 +267,27 @@ impl Store {
         }
     }
 
+    /// Izolarea de retea persistata (supravietuieste repornirii agentului).
+    pub async fn net_isolation(&self) -> Result<Option<NetIsolation>> {
+        Ok(self
+            .kv_get("netisolation")
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Persista (sau sterge, cu `None`) izolarea de retea.
+    pub async fn set_net_isolation(&self, isolation: Option<&NetIsolation>) -> Result<()> {
+        match isolation {
+            Some(i) => self.kv_set("netisolation", &serde_json::to_string(i)?).await,
+            None => {
+                sqlx::query("DELETE FROM kv WHERE key = 'netisolation'")
+                    .execute(&self.db)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
     /// Copia locala a stocului de incredere USB primit de la nod.
     pub async fn usb_trusted(&self) -> Result<Vec<TrustedUsb>> {
         Ok(self
@@ -310,9 +331,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM scan_traces").execute(&mut *tx).await?;
-        // Memoria dispozitivelor USB, lockdown-ul si stocul de incredere primit de la nod
-        // (resetul de laborator; nodul le sterge pe ale lui in aceeasi operatie `lab reset`).
-        sqlx::query("DELETE FROM kv WHERE key LIKE 'media:%' OR key LIKE 'usb%'")
+        // Memoria dispozitivelor USB, lockdown-ul, stocul de incredere primit de la nod si
+        // izolarea de retea (resetul de laborator; nodul le sterge pe ale lui in aceeasi
+        // operatie `lab reset`).
+        sqlx::query("DELETE FROM kv WHERE key LIKE 'media:%' OR key LIKE 'usb%' OR key = 'netisolation'")
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO kv (key, value) VALUES ('dropped_unreported', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
@@ -473,6 +495,8 @@ mod tests {
             manifest_us: 1,
             cause: Default::default(),
             media: None,
+            behavior: None,
+            refused: None,
         };
         for n in 0..15u8 {
             store.push_trace(&trace(n)).await.unwrap();
@@ -535,6 +559,37 @@ mod tests {
         assert_eq!(store.usb_lockdown().await.unwrap(), None);
         assert!(store.usb_trusted().await.unwrap().is_empty());
         assert!(store.media_verified("1209:0002:FD-1").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn network_isolation_survives_a_restart_and_only_reset_or_release_clears_it() {
+        let dir = std::env::temp_dir().join(format!("agent-net-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q.db");
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.net_isolation().await.unwrap(), None);
+        let iso = NetIsolation {
+            since: Utc::now(),
+            event_id: Uuid::new_v4(),
+            rule_id: "c2_connection".into(),
+            reason: "127.0.0.66:47444 (lab C2)".into(),
+            allowed: vec!["127.0.0.1:7401".into(), "127.0.0.1:7402".into()],
+        };
+        store.set_net_isolation(Some(&iso)).await.unwrap();
+        // Repornirea agentului: aceeasi baza, aceeasi izolare.
+        drop(store);
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.net_isolation().await.unwrap(), Some(iso.clone()));
+        // Ridicarea (comanda nodului) o sterge.
+        store.set_net_isolation(None).await.unwrap();
+        assert_eq!(store.net_isolation().await.unwrap(), None);
+        // Resetul de laborator o sterge si el; alte chei raman.
+        store.set_net_isolation(Some(&iso)).await.unwrap();
+        store.set_last_manifest("{}").await.unwrap();
+        store.discard_for_lab_reset().await.unwrap();
+        assert_eq!(store.net_isolation().await.unwrap(), None);
+        assert_eq!(store.last_manifest().await.unwrap().as_deref(), Some("{}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

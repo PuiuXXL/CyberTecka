@@ -1,7 +1,8 @@
 // Istoricul incidentelor unui endpoint, inchis implicit. Fiecare incident se
 // deschide intr-o analiza de raport: ce s-a detectat (inregistrarea nodului),
 // momentele raspunsului (jurnalul de audit vazut de consola) si, daca agentul
-// mai pastreaza urma scanarii, arborele Merkle si analiza pas cu pas, statice.
+// mai pastreaza urma scanarii, arborele Merkle si analiza pas cu pas, statice
+// (pentru o detectie de proces: linia procesului si verificarile regulii).
 // "Export report" descarca acelasi continut ca un fisier HTML autonom.
 
 import { ChevronRight, Download, Loader2, X } from "lucide-react";
@@ -10,14 +11,13 @@ import { Dot, Mono, Source } from "@/components/status";
 import { StepRow } from "@/components/stepper";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
-import { isUsb } from "@/domain/analysis";
 import { incidentLabel } from "@/domain/feed";
 import { incidentReports, prepareReport, renderReportHtml, reportFileName, type IncidentReport, type IncidentSeverity } from "@/domain/report";
 import type { DeviceDetail, EndpointDevice, FileVerdict, Tone } from "@/domain/types";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
-import { StaticChangeAnalysis } from "./ChangeAnalysis";
+import { analysisTitle, StaticChangeAnalysis } from "./ChangeAnalysis";
 
 const SEVERITY_TONE: Record<IncidentSeverity, Tone> = { quarantined: "quarantined", suspicious: "suspicious", unclassified: "neutral" };
 const VERDICT_TEXT: Record<FileVerdict, string> = { clean: "text-trusted", suspicious: "text-suspicious", malicious: "text-quarantined" };
@@ -155,7 +155,7 @@ function IncidentAnalysis({ device, detail, report }: { device: EndpointDevice; 
 
       <div>
         <div className="mb-3 flex items-center gap-2">
-          <span className="label-caps">{report.trace && isUsb(report.trace) ? "Hardware change analysis" : "Change analysis"}</span>
+          <span className="label-caps">{report.trace ? analysisTitle(report.trace) : "Change analysis"}</span>
           {report.trace && <Source kind="observed" />}
         </div>
         {report.trace ? (
@@ -193,7 +193,7 @@ function HistoryBody({ device, detail }: { device: EndpointDevice; detail: Devic
                 >
                   <Dot tone={SEVERITY_TONE[r.severity]} className="mt-[7px]" />
                   <span className="min-w-0 flex-1">
-                    <span className="block text-[13px] font-medium text-fg">{incidentLabel(r.incident.kind)}</span>
+                    <span className="block text-[13px] font-medium text-fg">{incidentLabel(r.incident.kind, r.incident.event)}</span>
                     <span className="block text-[11px] text-fg-subtle">
                       <span className="font-mono tabular">
                         {clock(r.incident.openedAt)} → {r.incident.resolvedAt ? clock(r.incident.resolvedAt) : "open"}

@@ -42,7 +42,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 notify = "9.0.0"
-rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "param", "process"] }
 url = "2.5.9"
 # Reguli YARA in agent (implementarea Rust oficiala, VirusTotal); fara module de format.
 yara-x = { version = "1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"] }

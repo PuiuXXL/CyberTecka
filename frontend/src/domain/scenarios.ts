@@ -14,6 +14,7 @@ export type DeviceActionId =
   | "tamper"
   | "add_file"
   | "inject_file"
+  | "behavior"
   | "usb_insert"
   | "usb_eject"
   | "usb_trust"
@@ -79,6 +80,72 @@ export const FILE_SAMPLES: FileSampleInfo[] = [
   },
 ];
 
+export type BehaviorSampleId = "ransomware" | "dropper" | "doc_macro" | "persistence" | "c2_beacon" | "beaconing";
+
+export interface BehaviorSampleInfo {
+  id: BehaviorSampleId;
+  label: string;
+  mitre: string;
+  expected: "suspicious" | "malicious";
+  about: string;
+  /** Proba de retea (faza 3): numai loopback, fara trafic in afara masinii. */
+  network?: boolean;
+}
+
+/** Probele comportamentale (EDR-lite) din `securityctl` (`behavior.rs`); aceleasi id-uri ca in punte. */
+export const BEHAVIOR_SAMPLES: BehaviorSampleInfo[] = [
+  {
+    id: "ransomware",
+    label: "Ransomware",
+    mitre: "T1486",
+    expected: "malicious",
+    about:
+      "Runs as a separate process inside this endpoint's lab folder only, slowly (one file at a time). It writes AES-256 encrypted copies of the monitored files as .locked (random key, thrown away), deletes the originals and leaves a ransom note with a .invalid contact. No network, nothing executable, nothing outside the folder. The agent's ransomware rule (T1486) should see the burst, attribute it to the process that holds the folder open and kill it before it finishes; Repair problem restores the approved baseline.",
+  },
+  {
+    id: "dropper",
+    label: "Dropper",
+    mitre: "T1204.002",
+    expected: "malicious",
+    about:
+      "A separate process writes a harmless shell script into the monitored folder and runs it with /bin/sh; the script only sleeps. The agent sees a process executing a file that arrived seconds ago in a writable data folder (exec_from_writable, T1204.002), kills it (SIGKILL) and reports. Nothing is downloaded, no network, nothing outside the lab folder.",
+  },
+  {
+    id: "doc_macro",
+    label: "Document macro",
+    mitre: "T1059.004",
+    expected: "malicious",
+    about:
+      "A process named invoice-viewer (a stand-in for a document viewer) starts a shell, sh -c 'sleep …', as a macro would. The agent sees a document viewer spawning a shell (shell_from_document, T1059.004) and kills the shell subtree. The viewer keeps running, flagged as the parent; Repair problem asks the node to stop it. Nothing else runs.",
+  },
+  {
+    id: "persistence",
+    label: "Persistence",
+    mitre: "T1547.013",
+    expected: "suspicious",
+    about:
+      "Writes inert text entries to this endpoint's lab home (.demo/agents/<agent>/home, never your real home): a .bashrc line, an autostart .desktop file, a systemd user unit and a crontab line, each running /bin/true. Nothing is installed or enabled. Installers write these too, so the verdict is suspicious: no kill. Repair problem has the node stop the writer and move the entries to the agent's quarantine vault.",
+  },
+  {
+    id: "c2_beacon",
+    label: "C2 beacon",
+    mitre: "T1071.001",
+    expected: "malicious",
+    network: true,
+    about:
+      "Starts a stand-in C2 server on 127.0.0.66:47444 (loopback only, listed in the lab threat-intel file) and a beacon process that connects every second with a fixed harmless HTTP POST (Host c2.lab.invalid, never resolved). Nothing leaves this machine. The agent sees the connection to a known C2 address (c2_connection, T1071.001 + T1571 non-standard port), kills the beacon and isolates the host: only the Security Nodes stay reachable. Everything exits by itself within 30 s.",
+  },
+  {
+    id: "beaconing",
+    label: "Beaconing",
+    mitre: "T1071",
+    expected: "suspicious",
+    network: true,
+    about:
+      "Same shape against 127.0.0.67:47445, an address that is not in the threat-intel list: a beacon checks in every second. After four connections with low jitter the agent reports beaconing (T1071), suspicious: no kill, no isolation; Repair problem has the node stop it. Loopback only, exits by itself within 30 s.",
+  },
+];
+
 export type StickId = "company_stick" | "unknown_stick" | "partner_stick" | "infected_stick" | "badusb";
 
 /** Continutul unui dispozitiv cunoscut la reconectare (`sticks::Content`). */
@@ -134,8 +201,9 @@ export const USB_CONTENTS: { value: UsbContent; label: string; about: string }[]
 ];
 
 export type ActionRequest =
-  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
+  | { action: Exclude<DeviceActionId, "usb" | "url" | "inject_file" | "behavior" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
   | { action: "inject_file"; device: string; sample: FileSampleId }
+  | { action: "behavior"; device: string; sample: BehaviorSampleId }
   // Cu `content`: reconectarea unui dispozitiv cunoscut (`securityctl lab usb-reconnect`).
   | { action: "usb_insert"; device: string; stick: StickId; content?: UsbContent }
   | { action: "usb_eject" | "usb_trust"; device: string; stick: StickId }
@@ -220,6 +288,12 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
     cli: "securityctl lab inject-file --agent {t} --sample <id>",
     group: "inject",
   },
+  behavior: {
+    label: "Run a behavior sample",
+    does: "Starts one inert lab sample as a separate process, marked with this endpoint's name and running inside its lab folder only. The agent's behavior rules (EDR-lite, MITRE ATT&CK-mapped) judge what it does; the node decides from the verdict.",
+    cli: "securityctl lab behavior --agent {t} --sample <id>",
+    group: "inject",
+  },
   usb_insert: {
     label: "Insert a stick",
     does: "Simulates plugging in a USB stick: the agent reads its descriptor and mounted files without running anything, builds the content Merkle tree, updates its hardware inventory tree and analyses the device and every file. A malicious stick is ejected at once and USB is blocked; while USB is blocked, a stick is only identified and refused.",
@@ -246,7 +320,7 @@ export const ACTIONS: Record<DeviceActionId | NodeActionId | LabActionId, Action
   },
   repair: {
     label: "Repair problem",
-    does: "Runs the whole response in order: restarts the agent first if it is not running, ejects flagged sticks, restores the last approved baseline if needed, opens a fresh mutual TLS + AHPQ session, marks the incident remediated, asks the node to lift a USB lockdown, then asks the node to reintegrate. The node checks every step and can refuse; the repair stops there and says why.",
+    does: "Runs the whole response in order: restarts the agent first if it is not running, has the node stop flagged lab processes still running, has the agent move persistence entries to its quarantine vault, ejects flagged sticks, restores the last approved baseline if needed, opens a fresh mutual TLS + AHPQ session, marks the incident remediated, asks the node to lift a USB lockdown, then asks the node to reintegrate. The node checks every step and can refuse; the repair stops there and says why.",
     cli: "securityctl lab repair --agent {t}",
     group: "respond",
   },

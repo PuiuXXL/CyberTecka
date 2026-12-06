@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "source": "CyberTecka lab threat intel (inert, loopback only)",
+  "entries": [
+    {
+      "indicator": "127.0.0.66:47444",
+      "label": "lab C2 (inert)",
+      "mitre": ["T1071.001", "T1571"],
+      "note": "stand-in C2 of the c2_beacon sample: a local listener in the loopback range that answers plain HTTP on a non-standard port; never a real host"
+    }
+  ]
+}

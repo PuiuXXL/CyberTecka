@@ -21,13 +21,20 @@
 //!   lab usb-trust --agent a1 --stick ID        (decizia administratorului pe nod: stick analizat clean -> de incredere)
 //!   lab usb-unlock --agent a1                  (nodul ridica lockdown-ul USB; refuzat cu incidentul USB deschis)
 //!   lab hardware --agent a1                    (inventarul hardware, lockdown-ul si dispozitivele cunoscute; JSON)
-//!   lab repair --agent a1                      (restore, sesiune noua, remediere, reintegrare; raspuns JSON)
+//!   lab behavior --agent a1 --sample ID        (proba comportamentala inerta, proces copil separat; JSON:
+//!                                               ransomware|dropper|doc_macro|persistence|c2_beacon|beaconing)
+//!   lab net-release --agent a1                 (nodul ridica izolarea de retea; refuzat cu incidentul deschis)
+//!   lab processes --agent a1                   (tabela proceselor endpoint-ului, perimetrul de laborator; JSON)
+//!   lab kill --agent a1 --pid P --start-time S (oprire ordonata de nod: numai un proces raportat; JSON)
+//!   lab repair --agent a1                      (opreste procesele semnalate, persistenta, restore, sesiune noua,
+//!                                               remediere, USB, izolarea de retea, reintegrare; raspuns JSON)
 //!   lab stop-node --node node-a                (o singura etapa, raspuns JSON)
 //!   lab connect|disconnect --agent a1|all      (modul legaturii agentului, raspuns JSON)
 //!   lab reset                                  (toti agentii: standby, fisiere curate, coada goala;
 //!                                               pe nod: incidente inchise, comenzi expirate, pending)
 //! ```
 
+mod behavior;
 mod client;
 mod demo;
 mod lab;
@@ -130,6 +137,14 @@ fn admin_device_request(op: &str, device: String) -> Result<NodeRequest> {
 }
 
 async fn run(args: Args) -> Result<()> {
+    // Procesul copil al unei probe comportamentale: ruleaza in directorul de laborator
+    // al agentului, fara configuratia laboratorului (vezi `behavior::run`).
+    if args.word(0) == "sample-run" {
+        let role = behavior::Role::parse(args.opt("--role").as_deref())?;
+        let out = behavior::child(&args.req("--sample")?, &args.req("--dir")?, role)?;
+        println!("{}", serde_json::json!({ "result": out }));
+        return Ok(());
+    }
     let lab_path = PathBuf::from(args.opt("--lab").unwrap_or_else(|| "config/demo/lab.json".into()));
     let lab = lab::Lab::load(&lab_path)?;
     match (args.word(0), args.word(1)) {
@@ -235,6 +250,12 @@ async fn run(args: Args) -> Result<()> {
             println!("{}", serde_json::json!({ "agent": agent, "message": message }));
             Ok(())
         }
+        ("lab", "net-release") => {
+            let agent = args.req("--agent")?;
+            let message = demo::net_release(&lab, &agent).await?;
+            println!("{}", serde_json::json!({ "agent": agent, "message": message }));
+            Ok(())
+        }
         ("lab", "hardware") => {
             let agent = args.req("--agent")?;
             let hw = demo::hardware(&lab, &agent).await?;
@@ -249,6 +270,42 @@ async fn run(args: Args) -> Result<()> {
                 "{}",
                 serde_json::json!({ "agent": agent, "stick": stick, "ejected": true })
             );
+            Ok(())
+        }
+        ("lab", "behavior") => {
+            // O singura operatie CLI: asteptarea sincrona a copilului (cel mult 30 s) nu blocheaza altceva.
+            let out =
+                tokio::task::block_in_place(|| behavior::run(&lab, &args.req("--agent")?, &args.req("--sample")?))?;
+            println!("{out}");
+            Ok(())
+        }
+        ("lab", "processes") => {
+            let agent = args.req("--agent")?;
+            match client::agent(&lab, &agent, &security_common::admin::AgentRequest::Processes).await? {
+                security_common::admin::AgentResponse::Processes { table } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&table).map_err(security_common::Error::from)?
+                    );
+                    Ok(())
+                }
+                security_common::admin::AgentResponse::Error { message } => Err(Error::Failed(message)),
+                other => Err(Error::Failed(format!("unexpected answer {other:?}"))),
+            }
+        }
+        ("lab", "kill") => {
+            // Oprirea o ordona nodul (comanda AHPQ, auditata); agentul reverifica procesul.
+            let agent = args.req("--agent")?;
+            let pid: u32 = args
+                .req("--pid")?
+                .parse()
+                .map_err(|_| Error::Usage("--pid must be a number".into()))?;
+            let start_time: u64 = args
+                .req("--start-time")?
+                .parse()
+                .map_err(|_| Error::Usage("--start-time must be a number".into()))?;
+            let out = repair::kill_ordered(&lab, &agent, pid, start_time).await?;
+            println!("{out}");
             Ok(())
         }
         ("lab", "repair") => {

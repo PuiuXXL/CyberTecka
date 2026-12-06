@@ -32,17 +32,26 @@ fn stamp() -> String {
 }
 
 pub(crate) fn report() -> Vec<u8> {
+    report_at(&stamp())
+}
+
+/// Raportul CSV cu un moment dat: fix pentru continutul unui stick, ca doua
+/// conectari "la fel" sa aiba aceeasi radacina indiferent de secunda.
+pub(crate) fn report_at(stamp: &str) -> Vec<u8> {
     format!(
-        "region,quarter,revenue_eur,orders\nnorth,2026-Q4,120400,311\nsouth,2026-Q4,95210,264\nwest,2026-Q4,88730,240\n# exported {}\n",
-        stamp()
+        "region,quarter,revenue_eur,orders\nnorth,2026-Q4,120400,311\nsouth,2026-Q4,95210,264\nwest,2026-Q4,88730,240\n# exported {stamp}\n"
     )
     .into_bytes()
 }
 
 pub(crate) fn notes() -> Vec<u8> {
+    notes_at(&stamp())
+}
+
+/// Notitele cu un moment dat (vezi [`report_at`]).
+pub(crate) fn notes_at(stamp: &str) -> Vec<u8> {
     format!(
-        "Weekly sync, {}\n- release checklist reviewed\n- backup window moved to 02:00\n- next review on Monday\n",
-        stamp()
+        "Weekly sync, {stamp}\n- release checklist reviewed\n- backup window moved to 02:00\n- next review on Monday\n"
     )
     .into_bytes()
 }

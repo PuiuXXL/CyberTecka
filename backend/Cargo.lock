@@ -2267,8 +2267,10 @@ dependencies = [
 name = "securityctl"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "ahpq-transport",
  "chrono",
+ "getrandom 0.4.3",
  "rustix",
  "security-common",
  "serde",

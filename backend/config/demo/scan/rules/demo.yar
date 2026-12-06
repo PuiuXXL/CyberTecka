@@ -66,3 +66,19 @@ rule ELF_Packed_UPX {
   condition:
     uint32(0) == 0x464c457f and $upx
 }
+
+rule Ransom_Note {
+  meta:
+    description = "Ransom note: says the files were encrypted and asks for contact or payment for the key"
+    severity = "suspicious"
+    mitre = "T1486"
+    reference = "MITRE ATT&CK T1486 Data Encrypted for Impact (ransom note left next to the encrypted files)"
+  strings:
+    $encrypted = /your (important |personal )?(files|documents|data) (have been|has been|were|are) encrypted/ nocase
+    $key = /(decrypt|decryption|private) key/ nocase
+    $pay = /\b(bitcoin|btc|monero|xmr)\b/ nocase
+    $contact = /contact[^\n]{0,40}@[a-z0-9.\-]+/ nocase
+    $onion = /[a-z2-7]{16,56}\.onion/ nocase
+  condition:
+    filesize < 64KB and $encrypted and 2 of ($key, $pay, $contact, $onion)
+}

@@ -13,6 +13,7 @@
   "usb_trusted": [ { "stick": "company_stick", "label": "Company stick", "vendor_id": "1209", "product_id": "0001", "serial": "CTK-0001-A1" } ],
   "url_blocklist": "config/demo/url-blocklist.json",
   "scan_dir": "config/demo/scan",
+  "threat_intel": "config/demo/threat-intel.json",
   "media_dir": ".demo/agents/a3/media",
   "usb_monitor": true
 }

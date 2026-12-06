@@ -130,6 +130,10 @@ pub struct AgentConfig {
     pub scan_dir: PathBuf,
     /// Unde apar stick-urile simulate ("montate"): `<id>.json` si `<id>/`.
     pub media_dir: PathBuf,
+    /// Lista locala de threat intel (EDR-lite, faza 3: regula `c2_connection`);
+    /// fara ea regula nu are ce potrivi.
+    #[serde(default)]
+    pub threat_intel: Option<PathBuf>,
     /// Adresa sursa locala pentru conexiunile catre noduri (optional; gazde
     /// cu mai multe adrese). Identitatea nu depinde de ea.
     #[serde(default)]

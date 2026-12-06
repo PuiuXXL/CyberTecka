@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapStatus, type BridgeStatusDto, type DeviceStatusDto } from "../api/live/mapping";
+import { mapActivity, mapBehaviorEvent, mapDetail, mapProcessTable, mapTrace, mapStatus, type BridgeStatusDto, type DeviceStatusDto } from "../api/live/mapping";
 import {
   auditToItem,
   emptyExchanges,
@@ -153,6 +153,31 @@ describe("feed mapping keeps provenance and correlation", () => {
     expect(telemetryToItem(control("init", "zz", 0, 0, 0, [1])[0])).toBeNull();
   });
 
+  it("maps behavior detections, labels the incident and never claims an unattributed process", () => {
+    const ev = (event: Record<string, unknown>): TelemetryDto => ({
+      id: ++tid,
+      at: new Date(3000).toISOString(),
+      node: "node-a",
+      device_id: DEV,
+      connection_id: CONN,
+      kind: "security_event",
+      detail: { event_id: "eb", duplicate: false, event },
+    });
+    const item = telemetryToItem(
+      ev({ kind: "behavior", rule_id: "ransomware", title: "t", mitre: ["T1486"], verdict: "malicious", evidence: [], paths: ["a", "b", "c"], process: null }),
+    )!;
+    expect(item).toMatchObject({ tone: "quarantined", title: "Behavior detected: Ransomware behavior · T1486 · malicious", kind: "event_behavior" });
+    expect(item.detail).toBe("MITRE ATT&CK T1486 · 3 files involved · process not attributed");
+    expect(auditToItem(audit(10, "incident_opened", { kind: "behavior_ransomware", event_id: "eb" }, 1000)).detail).toBe("Ransomware behavior · T1486");
+    const folded = auditToItem(audit(12, "incidents_folded", { event_id: "e1", rule_id: "ransomware", incidents: [{ kind: "suspicious_file" }, { kind: "unapproved_change" }] }, 1000));
+    expect(folded.title).toBe("Incidents folded into the behavior detection");
+    expect(folded.detail).toContain("suspicious_file, unapproved_change");
+    expect(auditToItem(audit(13, "process_kill_refused", { pid: 4242, reason: "not named by a behavior detection of this device" }, 1000)).title).toBe("Process kill refused");
+    expect(auditToItem(audit(11, "baseline_auto_approval_refused", { path: "README_DECRYPT.txt", reason: "named by a behavior detection" }, 1000)).title).toBe(
+      "Baseline not updated by policy",
+    );
+  });
+
   it("explains only meaningful, non-background items", () => {
     expect(momentForItem(auditToItem(audit(1, "command_result", { command_id: "c", status: "acked" }, 0)))).toBeNull();
     const m = momentForItem(auditToItem(audit(2, "state_changed", { from: "trusted", to: "quarantined", reason: "unapproved_change" }, 0)))!;
@@ -233,6 +258,18 @@ describe("status mapping never invents values", () => {
     ...over,
   });
 
+  it("reads the EDR-lite heartbeat counters only when the node reports them", () => {
+    expect(mapStatus(dto([device({})])).devices[0]).toMatchObject({ flaggedProcesses: undefined, persistencePending: undefined });
+    expect(mapStatus(dto([device({ flagged_processes: 1, persistence_pending: 0 })])).devices[0]).toMatchObject({ flaggedProcesses: 1, persistencePending: 0 });
+    expect(mapStatus(dto([device({ flagged_processes: null })])).devices[0].flaggedProcesses).toBeUndefined();
+  });
+
+  it("reads the network isolation recorded by the node only when it is reported", () => {
+    expect(mapStatus(dto([device({})])).devices[0].netIsolatedSince).toBeUndefined();
+    expect(mapStatus(dto([device({ net_isolated_since: null })])).devices[0].netIsolatedSince).toBeUndefined();
+    expect(mapStatus(dto([device({ net_isolated_since: "2026-12-06T03:45:25Z" })])).devices[0].netIsolatedSince).toBe(Date.parse("2026-12-06T03:45:25Z"));
+  });
+
   it("keeps lease generation, AHPQ epoch and directional ratchet generations distinct", () => {
     const d = mapStatus(dto([device({})])).devices[0];
     expect(d.leaseGeneration).toBe(3);
@@ -297,5 +334,318 @@ describe("status mapping never invents values", () => {
     expect(kinds).toEqual(expect.arrayContaining(["node_down", "device_offline", "agent_stopped"]));
     expect(next.devices[0].connectivity).toBe("reconnecting");
     expect(infer(prev, prev).items).toEqual([]);
+  });
+});
+
+describe("behavior trace mapping (agent scan_traces, node detail)", () => {
+  const H = (c: string) => c.repeat(64);
+  it("maps the rule, the burst files and absent values as undefined", () => {
+    const t = mapTrace({
+      id: "t1",
+      at: "2026-12-06T02:17:09.133Z",
+      previous: { root: H("1"), entries: [] },
+      observed: { root: H("2"), entries: [] },
+      after_containment: null,
+      changes: [{ path: "a.locked", change: "added" }],
+      analyses: [],
+      integrity_event: null,
+      manifest_us: 10,
+      cause: "behavior",
+      behavior: {
+        event_id: "eb",
+        rule_id: "ransomware",
+        title: "Ransomware behavior: files encrypted in a burst",
+        mitre: ["T1486"],
+        verdict: "malicious",
+        evidence: ["e"],
+        response: ["r"],
+        process: null,
+        burst: {
+          window_ms: 10000,
+          min_files: 3,
+          min_evidence: 2,
+          entropy_threshold: 7.2,
+          entropy_min_bytes: 512,
+          first_at: "2026-12-06T02:17:09.133Z",
+          last_at: "2026-12-06T02:17:09.633Z",
+          affected: 3,
+          evidence_files: 3,
+          files: [
+            { path: "a", change: "removed", at: "2026-12-06T02:17:09.133Z", size: null, entropy: null, encrypted: false, container: null, renamed_from: null, ransom_extension: false, ransom_note: false, verdict: null, contained: false },
+            { path: "a.locked", change: "added", at: "2026-12-06T02:17:09.133Z", size: 621, entropy: 7.69, encrypted: true, container: null, renamed_from: "a", ransom_extension: true, ransom_note: false, verdict: "suspicious", contained: true },
+          ],
+        },
+      },
+    });
+    expect(t.cause).toBe("behavior");
+    expect(t.behavior?.process).toBeUndefined();
+    expect(t.behavior?.burst?.lastAt! - t.behavior?.burst?.firstAt!).toBe(500);
+    expect(t.behavior?.burst?.files[0]).toMatchObject({ path: "a", size: undefined, entropy: undefined, verdict: undefined, renamedFrom: undefined });
+    expect(t.behavior?.burst?.files[1]).toMatchObject({ renamedFrom: "a", encrypted: true, ransomExtension: true, contained: true });
+    const b = mapBehaviorEvent({
+      event_id: "eb",
+      occurred_at: "2026-12-06T02:17:09.150Z",
+      received_at: "2026-12-06T02:17:09.170Z",
+      event: { rule_id: "ransomware", title: "t", mitre: ["T1486"], verdict: "suspicious", evidence: [] },
+    });
+    expect(b).toMatchObject({ ruleId: "ransomware", verdict: "suspicious", paths: [], response: [], process: undefined });
+    expect(b.receivedAt - b.occurredAt).toBe(20);
+  });
+});
+
+describe("process telemetry mapping (EDR-lite phase 2)", () => {
+  it("maps the agent's process table and drops entries it cannot identify", () => {
+    const t = mapProcessTable({
+      endpoint: "a1",
+      sampled_at: "2026-12-06T03:00:00.000Z",
+      poll_ms: 400,
+      scope: "Lab scope: …",
+      processes: [
+        {
+          pid: 4321,
+          ppid: 4300,
+          start_time: 998877,
+          started_at: "2026-12-06T02:59:58.000Z",
+          uid: 1000,
+          name: "invoice-viewer",
+          exe: "/x/securityctl",
+          exe_sha256: null,
+          cmdline: "invoice-viewer sample-run",
+          cwd: "/x/.demo/agents/a1",
+          marked: true,
+          state: "running",
+          ended_at: null,
+          flags: [
+            { rule_id: "shell_from_document", verdict: "malicious", mitre: ["T1059.004"], event_id: "e1", role: "parent", at: "2026-12-06T02:59:59.000Z" },
+            { rule_id: "x", verdict: "benign", mitre: [], role: "actor" },
+          ],
+          kill: null,
+        },
+        { pid: 4330, ppid: 4321, start_time: 998900, name: "sh", marked: true, state: "killed", flags: [], kill: { at: "2026-12-06T02:59:59.100Z", by: "agent", rule_id: "shell_from_document", signal: "SIGKILL", detail: "subtree" } },
+        { name: "no pid" },
+        "garbage",
+      ],
+      persistence: [
+        { path: ".bashrc", mechanism: "Shell startup file", mitre: "T1546.004", change: "modified", sha256: "ab", size: 3, excerpt: null, seen_at: "2026-12-06T03:00:00.000Z", event_id: null, state: "removed", removed_at: "2026-12-06T03:01:00.000Z" },
+        { mechanism: "no path" },
+      ],
+    })!;
+    expect(t).toMatchObject({ endpoint: "a1", pollMs: 400 });
+    expect(t.processes).toHaveLength(2);
+    expect(t.processes[0]).toMatchObject({ pid: 4321, startTime: 998877, exeSha256: undefined, marked: true, state: "running", kill: undefined, endedAt: undefined });
+    // Un verdict necunoscut nu devine o detectie.
+    expect(t.processes[0].flags).toEqual([{ ruleId: "shell_from_document", verdict: "malicious", mitre: ["T1059.004"], eventId: "e1", role: "parent", at: Date.parse("2026-12-06T02:59:59.000Z") }]);
+    expect(t.processes[1]).toMatchObject({ state: "killed", kill: { by: "agent", signal: "SIGKILL", detail: "subtree" }, uid: undefined, cwd: undefined });
+    expect(t.persistence).toEqual([
+      expect.objectContaining({ path: ".bashrc", change: "modified", state: "removed", excerpt: undefined, eventId: undefined, removedAt: Date.parse("2026-12-06T03:01:00.000Z") }),
+    ]);
+    // Senzorul oprit (fail-closed): motivul ajunge in consola.
+    expect(mapProcessTable({ endpoint: "a1", processes: [], error: "Process sensor disabled (fail-closed)" })?.error).toBe("Process sensor disabled (fail-closed)");
+    expect(mapProcessTable({ endpoint: "a1", processes: [] })?.error).toBeUndefined();
+    expect(mapProcessTable(null)).toBeUndefined();
+    expect(mapProcessTable([])).toBeUndefined();
+  });
+
+  it("keeps the table off the detail when the agent does not answer", () => {
+    const base = {
+      detail: {
+        device_id: DEV,
+        connection: null,
+        baseline: null,
+        incidents: [],
+        restore: null,
+        reintegration_blockers: null,
+      },
+      observed: null,
+    };
+    const none = mapDetail({ ...base, processes: null }, DEV, 0);
+    expect("error" in none ? none : none.processes).toBeUndefined();
+    const some = mapDetail({ ...base, processes: { endpoint: "a1", processes: [], persistence: [] } }, DEV, 0);
+    expect("error" in some ? undefined : some.processes).toEqual({ endpoint: "a1", sampledAt: undefined, pollMs: undefined, scope: undefined, processes: [], persistence: [] });
+  });
+
+  it("maps the process part of a behavior trace and the lineage of the event", () => {
+    const a = mapActivity({
+      lineage: [{ pid: 1, ppid: 0, start_time: 1, name: "cybertecka-lab-sample", marked: true, state: "exited", flags: [] }, { pid: 2, ppid: 1, start_time: 2, name: "sh", marked: true, state: "killed", flags: [] }],
+      target: { path: "/x/monitored/a.sh", location: "monitored", relative: "a.sh", via: "interpreter argument", interpreter: "/usr/bin/sh", sha256: null, size: 40, age_s: 0.3, analysis: "suspicious", contained: true, stick: null, stick_verdict: null },
+      checks: [{ id: "c", title: "In a writable folder", matched: true, detail: "monitored", mitre: ["T1204.002"] }, { nope: 1 }],
+      attribution: null,
+      kill: { at: "2026-12-06T03:00:00.000Z", by: "agent", signal: "SIGKILL", targets: [{ pid: 2, start_time: 2, name: "sh", outcome: "killed", detail: "" }, { name: "no pid" }], summary: "s" },
+      persistence: null,
+    })!;
+    expect(a.lineage.map((p) => p.name)).toEqual(["cybertecka-lab-sample", "sh"]);
+    expect(a.target).toMatchObject({ location: "monitored", sha256: undefined, ageS: 0.3, analysis: "suspicious", contained: true, stick: undefined });
+    expect(a.checks).toHaveLength(2);
+    expect(a.checks[1]).toEqual({ id: "", title: "check", matched: false, detail: "", mitre: [] });
+    expect(a.kill?.targets).toHaveLength(1);
+    expect(a.persistence).toEqual([]);
+    expect(a.attribution).toBeUndefined();
+    expect(mapActivity(undefined)).toBeUndefined();
+    const b = mapBehaviorEvent({
+      event_id: "eb",
+      occurred_at: "2026-12-06T02:17:09.150Z",
+      received_at: "2026-12-06T02:17:09.170Z",
+      event: {
+        rule_id: "shell_from_document",
+        title: "t",
+        mitre: ["T1059.004"],
+        verdict: "malicious",
+        evidence: [],
+        process: { pid: 3, start_time: 30, exe: "/usr/bin/bash", exe_sha256: null, cmdline: null, ppid: 2 },
+        lineage: [{ pid: 1, start_time: 10, exe: null, exe_sha256: null, cmdline: null, ppid: null }, { start_time: 9 }],
+      },
+    });
+    expect(b.process).toMatchObject({ pid: 3, ppid: 2 });
+    expect(b.lineage).toEqual([{ pid: 1, startTime: 10, exe: undefined, exeSha256: undefined, cmdline: undefined, ppid: undefined }]);
+  });
+
+  it("maps per-process connections, the network isolation and the network sensor (phase 3)", () => {
+    const t = mapProcessTable({
+      endpoint: "a1",
+      processes: [
+        {
+          pid: 77,
+          ppid: 1,
+          start_time: 70,
+          name: "cybertecka-beacon",
+          marked: true,
+          state: "killed",
+          flags: [],
+          connections: [
+            { proto: "tcp", local: "127.0.0.1:50000", remote: "127.0.0.66:47444", state: "established", direction: "outbound", inode: 9, first_seen: "2026-12-06T03:45:25.147Z", last_seen: "2026-12-06T03:45:25.147Z", open: true, ioc: "lab C2 (inert)", node: false, refused: false },
+            { proto: "tcp", local: "127.0.0.1:50001" },
+            { remote: 5 },
+          ],
+          destinations: [{ remote: "127.0.0.66:47444", connections: 1, first_seen: "2026-12-06T03:45:25.147Z", last_seen: "2026-12-06T03:45:25.147Z", ioc: "lab C2 (inert)", mean_interval_ms: null, jitter: null }, { connections: 2 }],
+        },
+        { pid: 78, ppid: 1, start_time: 71, name: "old-agent-process", marked: true, state: "running", flags: [] },
+      ],
+      persistence: [],
+      isolation: { since: "2026-12-06T03:45:25.149Z", event_id: "ev-c2", rule_id: "c2_connection", reason: "beacon to 127.0.0.66:47444", allowed: ["127.0.0.1:7401", 7402] },
+      network: { poll_ms: 200, intel: "lab intel v1 (1 entry)", entries: ["127.0.0.66:47444 · lab C2 (inert)"], scope: "Network sensor: …" },
+    })!;
+    const p = t.processes[0];
+    // Fara destinatie: ignorata; valorile neraportate raman `undefined`, nu zero.
+    expect(p.connections).toEqual([
+      {
+        proto: "tcp",
+        local: "127.0.0.1:50000",
+        remote: "127.0.0.66:47444",
+        state: "established",
+        direction: "outbound",
+        inode: 9,
+        firstSeen: Date.parse("2026-12-06T03:45:25.147Z"),
+        lastSeen: Date.parse("2026-12-06T03:45:25.147Z"),
+        open: true,
+        ioc: "lab C2 (inert)",
+        node: false,
+        refused: false,
+      },
+    ]);
+    expect(p.destinations).toEqual([expect.objectContaining({ remote: "127.0.0.66:47444", connections: 1, ioc: "lab C2 (inert)", meanIntervalMs: undefined, jitter: undefined })]);
+    expect(t.processes[1]).toMatchObject({ connections: [], destinations: [] });
+    expect(t.isolation).toEqual({ since: Date.parse("2026-12-06T03:45:25.149Z"), eventId: "ev-c2", ruleId: "c2_connection", reason: "beacon to 127.0.0.66:47444", allowed: ["127.0.0.1:7401"] });
+    expect(t.network).toEqual({ pollMs: 200, intel: "lab intel v1 (1 entry)", entries: ["127.0.0.66:47444 · lab C2 (inert)"], scope: "Network sensor: …" });
+    expect(mapProcessTable({ endpoint: "a1", processes: [], persistence: [], isolation: { since: "x" } })!.isolation).toBeUndefined();
+  });
+
+  it("maps a refused-connection trace and the node's isolation record", () => {
+    const tr = mapTrace({
+      id: "t-r",
+      at: "2026-12-06T05:11:58.951Z",
+      previous: null,
+      observed: { root: "aa", entries: [] },
+      after_containment: null,
+      changes: [],
+      analyses: [],
+      integrity_event: null,
+      manifest_us: 0,
+      cause: "net_refused",
+      behavior: null,
+      refused: {
+        event_id: "ev-r",
+        connection: { proto: "tcp", local: "127.0.0.1:50968", remote: "127.0.0.67:47445", state: "established", direction: "outbound", inode: 1, first_seen: "2026-12-06T05:11:58.949Z", last_seen: "2026-12-06T05:11:58.949Z", open: true, ioc: null, node: false, refused: true },
+        lineage: [{ pid: 9, ppid: 1, start_time: 90, name: "cybertecka-beacon", marked: true, state: "killed", flags: [] }],
+        isolation: { since: "2026-12-06T03:45:25.149Z", event_id: "ev-c2", rule_id: "c2_connection", reason: "r", allowed: [] },
+        kill: { at: "2026-12-06T05:11:58.951Z", by: "agent", signal: "SIGKILL", targets: [{ pid: 9, start_time: 90, name: "cybertecka-beacon", outcome: "killed", detail: "" }], summary: "killed 1 process" },
+      },
+    });
+    expect(tr.cause).toBe("net_refused");
+    expect(tr.refused).toMatchObject({ eventId: "ev-r", connection: { remote: "127.0.0.67:47445", refused: true, ioc: undefined }, isolation: { eventId: "ev-c2" }, kill: { summary: "killed 1 process" } });
+    expect(tr.refused!.lineage.map((x) => x.name)).toEqual(["cybertecka-beacon"]);
+    // Fara conexiune: nu se inventeaza una.
+    expect(
+      mapTrace({ id: "t2", at: "2026-12-06T05:00:00Z", previous: null, observed: { root: "aa", entries: [] }, after_containment: null, changes: [], analyses: [], integrity_event: null, manifest_us: 0, cause: "net_refused", refused: { event_id: "x" } }).refused,
+    ).toBeUndefined();
+    const base = {
+      detail: { device_id: DEV, connection: null, baseline: null, incidents: [], restore: null, reintegration_blockers: null },
+      observed: null,
+    };
+    const none = mapDetail(base, DEV, 0);
+    expect("error" in none ? "error" : [none.netIsolation, none.netRefused]).toEqual([undefined, []]);
+    const some = mapDetail(
+      {
+        ...base,
+        detail: {
+          ...base.detail,
+          net_isolation: { since: "2026-12-06T03:45:25.149Z", event_id: "ev-c2", rule_id: "c2_connection", reported_by_agent: null, release_pending: true },
+          net_refused: [{ event_id: "ev-r", occurred_at: "2026-12-06T05:11:58.951Z", received_at: "2026-12-06T05:11:58.990Z", event: { kind: "net_refused", remote: "127.0.0.67:47445", outcome: "killed", detail: "d", process: { pid: 9, start_time: 90 } } }],
+        },
+      },
+      DEV,
+      0,
+    );
+    if ("error" in some) throw new Error(some.error);
+    expect(some.netIsolation).toEqual({ since: Date.parse("2026-12-06T03:45:25.149Z"), eventId: "ev-c2", ruleId: "c2_connection", reportedByAgent: undefined, releasePending: true });
+    expect(some.netRefused).toEqual([
+      expect.objectContaining({ eventId: "ev-r", receivedAt: Date.parse("2026-12-06T05:11:58.990Z"), remote: "127.0.0.67:47445", outcome: "killed", process: expect.objectContaining({ pid: 9 }) }),
+    ]);
+  });
+
+  it("labels the node's network isolation audit entries and the refused-connection event", () => {
+    expect(auditToItem(audit(30, "net_isolation_engaged", { event_id: "e", rule_id: "c2_connection" }, 1000))).toMatchObject({
+      title: "Network isolated (simulated)",
+      tone: "quarantined",
+      correlation: "e",
+    });
+    // Izolarea e simulata: conexiunea nu e refuzata, procesul e oprit dupa ce s-a conectat.
+    expect(auditToItem(audit(31, "net_connection_refused", { pid: 9, remote: "127.0.0.67:47445", outcome: "killed" }, 1000))).toMatchObject({
+      title: "Connection during isolation: 127.0.0.67:47445",
+      detail: "pid 9 · the process connected, then the agent killed it (simulated isolation, no firewall)",
+    });
+    expect(auditToItem(audit(35, "net_connection_refused", { pid: 9, remote: "127.0.0.67:47445", outcome: "refused" }, 1000)).detail).toBe(
+      "pid 9 · the process connected and could not be killed by the agent",
+    );
+    expect(auditToItem(audit(36, "net_isolation_adopted", { event_id: "x", rule_id: "c2_connection" }, 1000))).toMatchObject({
+      title: "Network isolation adopted by the node",
+      tone: "quarantined",
+      correlation: "x",
+    });
+    expect(auditToItem(audit(32, "net_release_refused", { reason: "still open" }, 1000)).title).toBe("Network isolation lift refused");
+    expect(auditToItem(audit(33, "net_isolation_lifted", { command_id: "c" }, 1000))).toMatchObject({ title: "Network isolation lifted", tone: "trusted" });
+    expect(auditToItem(audit(34, "command_created", { action: "net_release", command_id: "c" }, 1000)).title).toBe("Network isolation lift sent to the agent");
+  });
+
+  it("labels the node's process and persistence audit entries", () => {
+    expect(auditToItem(audit(20, "process_kill_requested", { pid: 101, name: "invoice-viewer", command_id: "c9" }, 1000))).toMatchObject({
+      title: "Flagged process: kill ordered by the node",
+      detail: "pid 101 · invoice-viewer · sent to the agent over AHPQ",
+      correlation: "c9",
+    });
+    expect(auditToItem(audit(21, "process_killed", { pid: 101, command_id: "c9" }, 1000)).title).toBe("Flagged process killed");
+    expect(auditToItem(audit(22, "process_kill_refused", { pid: 101, reason: "pid reused" }, 1000)).detail).toBe("pid 101 · pid reused");
+    expect(auditToItem(audit(23, "persistence_removal_requested", { paths: [".bashrc", "crontab"] }, 1000)).detail).toBe("2 artifacts · sent to the agent over AHPQ");
+    // Formele reale ale nodului: `outcome` = `acked` sau `failed` (security-node store.rs).
+    expect(auditToItem(audit(24, "persistence_removed", { paths: [".bashrc"], outcome: "acked", detail: ".bashrc: restored" }, 1000))).toMatchObject({
+      title: "Persistence moved to the agent's vault",
+      detail: ".bashrc",
+      tone: "recovering",
+    });
+    expect(auditToItem(audit(26, "persistence_removed", { paths: [".bashrc"], outcome: "failed", detail: "unsafe filesystem entry: home" }, 1000))).toMatchObject({
+      title: "Persistence removal failed",
+      detail: ".bashrc · unsafe filesystem entry: home",
+      tone: "suspicious",
+    });
+    expect(auditToItem(audit(25, "command_created", { action: "kill_process", command_id: "c9" }, 1000)).title).toBe("Process kill sent to the agent");
   });
 });

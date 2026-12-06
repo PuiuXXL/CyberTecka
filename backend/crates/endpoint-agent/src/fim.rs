@@ -8,10 +8,23 @@
 //! dovedeste ca endpoint-ul este curat.
 //!
 //! Fiecare fisier adaugat sau modificat fata de scanarea anterioara este
-//! analizat (OWASP, reputatia hash-ului, YARA) si raportat ca `FileScan`. Un
-//! fisier `suspicious` sau `malicious` este mutat in seiful de carantina al agentului
-//! (`state/quarantine`, fisiere 0400, niciodata executate) inainte ca
-//! manifestul sa fie raportat. Prima scanare (inventarul) nu se analizeaza.
+//! analizat (OWASP, reputatia hash-ului, YARA, entropia) si raportat ca
+//! `FileScan`. Un fisier `suspicious` sau `malicious` este mutat in seiful de
+//! carantina al agentului (`state/quarantine`, fisiere 0400, niciodata executate)
+//! inainte ca manifestul sa fie raportat. Prima scanare (inventarul) nu se analizeaza.
+//!
+//! Schimbarile si masuratorile fiecarei scanari alimenteaza apoi regula
+//! comportamentala de ransomware (`behavior`). O detectie pleaca la nod ca
+//! eveniment `Behavior` inaintea evenimentelor `FileScan` si `FileIntegrity` ale
+//! aceleiasi scanari: nodul pune intai endpoint-ul in carantina si leaga de
+//! incidentul comportamental analizele fisierelor implicate, iar o aprobare
+//! automata de baseline (politica v3) nu mai poate porni din ele.
+//!
+//! Faza 2: o scanare care vede schimbari cere intai o esantionare a proceselor
+//! (un proces care ruleaza un fisier abia scris este raportat inaintea analizei
+//! fisierului), iar un val de ransomware se atribuie procesului din perimetru
+//! care tine deschis directorul monitorizat; cu verdict `malicious`, agentul il
+//! opreste (SIGKILL) inainte sa termine.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -21,14 +34,15 @@ use std::time::Instant;
 
 use chrono::Utc;
 use notify::{RecursiveMode, Watcher};
-use security_common::admin::{ManifestView, ScanTrace, TraceAnalysis, TraceCause};
+use security_common::admin::{BehaviorTrace, ManifestView, ScanTrace, TraceAnalysis, TraceCause};
 use security_common::fsafe::SafeDir;
 use security_common::limits::{MAX_FILE_SIZE, MAX_REPORTED_CHANGES, RECONCILE_INTERVAL, WATCH_DEBOUNCE};
 use security_common::merkle::{ChangeKind, FileChange, Manifest};
-use security_common::msg::{EventKind, FileVerdict, Hex32, ScanCheck, ScanStage};
+use security_common::msg::{BehaviorDraft, EventKind, FileVerdict, Hex32, ScanCheck, ScanStage};
 use security_common::{Error, snapshot};
 
 use crate::Agent;
+use crate::behavior::{self, Finding, Observation};
 use crate::error::Result;
 use crate::scan::{Report, Scanner};
 use uuid::Uuid;
@@ -59,9 +73,25 @@ fn micros(since: Instant) -> u64 {
 /// Muta un fisier semnalat in seif: copia (octetii analizati) se scrie 0400
 /// cu `O_EXCL`, apoi fisierul se sterge din directorul monitorizat.
 fn contain(dir: &SafeDir, vault: &Path, rel: &str, data: &[u8]) -> security_common::Result<String> {
+    contain_as(dir, vault, rel, data, rel)
+}
+
+/// Ca [`contain`], cu eticheta data in numele copiei din seif (de exemplu
+/// `home__.bashrc` pentru un artefact de persistenta).
+pub(crate) fn contain_as(
+    dir: &SafeDir,
+    vault: &Path,
+    rel: &str,
+    data: &[u8],
+    label: &str,
+) -> security_common::Result<String> {
     std::fs::create_dir_all(vault)?;
     std::fs::set_permissions(vault, std::fs::Permissions::from_mode(0o700))?;
-    let name = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%S%.3f"), rel.replace('/', "__"));
+    let name = format!(
+        "{}-{}",
+        Utc::now().format("%Y%m%dT%H%M%S%.3f"),
+        label.replace('/', "__")
+    );
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -122,6 +152,7 @@ fn analyse(scanner: &Scanner, dir: &Path, vault: &Path, targets: Vec<(FileChange
                         mitre: None,
                         detail: Some(e.to_string().chars().take(400).collect()),
                     }],
+                    entropy: None,
                 },
                 change,
                 size,
@@ -136,6 +167,126 @@ async fn manifest_of(dir: std::path::PathBuf) -> Result<security_common::Result<
     tokio::task::spawn_blocking(move || snapshot::manifest(&SafeDir::open(&dir)?))
         .await
         .map_err(|e| crate::AgentError::Protocol(format!("scan task: {e}")))
+}
+
+/// Observatiile unei scanari pentru regula comportamentala: fiecare schimbare,
+/// cu entropia, verdictul si izolarea masurate de analiza fisierului.
+fn observations(at: chrono::DateTime<Utc>, seen: &[FileChange], results: &[Analysed]) -> Vec<Observation> {
+    let analysed: std::collections::HashMap<&str, &Analysed> =
+        results.iter().map(|a| (a.change.path.as_str(), a)).collect();
+    seen.iter()
+        .map(|c| {
+            let a = analysed.get(c.path.as_str());
+            Observation {
+                at,
+                path: c.path.clone(),
+                change: c.change,
+                size: a.map(|a| a.size),
+                entropy: a.and_then(|a| a.report.entropy),
+                verdict: a.map(|a| a.report.verdict),
+                contained: a.is_some_and(|a| a.contained),
+            }
+        })
+        .collect()
+}
+
+/// Raspunsul local la o detectie, asa cum il raporteaza agentul (text in engleza,
+/// afisat de consola). Atribuirea si oprirea procesului se adauga de [`crate::edr`].
+fn local_response(results: &[Analysed]) -> Vec<String> {
+    let flagged = results
+        .iter()
+        .filter(|a| a.report.verdict != FileVerdict::Clean)
+        .count();
+    let contained = results.iter().filter(|a| a.contained).count();
+    let mut out = Vec::new();
+    if contained > 0 {
+        out.push(format!(
+            "isolated {contained} flagged new file{} (encrypted copies, ransom note) in the agent's read-only quarantine vault",
+            if contained == 1 { "" } else { "s" }
+        ));
+    }
+    if flagged > contained {
+        out.push(format!(
+            "{} flagged file{} could not be isolated and stay in place",
+            flagged - contained,
+            if flagged - contained == 1 { "" } else { "s" }
+        ));
+    }
+    out.push(format!(
+        "no baseline update: snapshot requests are refused until {} s after the last change of the burst, \
+         and the node never auto-approves the files named in this event",
+        behavior::WINDOW_MS / 1000
+    ));
+    out.push(
+        "approved files are not repaired locally: restoring the approved baseline is the node's decision".to_string(),
+    );
+    out
+}
+
+/// Pune in coada evenimentul `Behavior` si intoarce partea comportamentala a urmei.
+async fn raise_behavior(
+    agent: &Agent,
+    f: Finding,
+    results: &[Analysed],
+    attribution: &crate::edr::Attribution,
+    untouched: usize,
+) -> Result<BehaviorTrace> {
+    let progress = format!(
+        "after {} existing file{} of the folder were hit; {untouched} file{} left untouched",
+        f.burst.affected,
+        if f.burst.affected == 1 { "" } else { "s" },
+        if untouched == 1 { "" } else { "s" }
+    );
+    // Atribuirea si oprirea intai: raspunsul local face parte din eveniment.
+    let proc = crate::edr::ransomware_process(agent, attribution, f.verdict, &progress).await;
+    let mut response = local_response(results);
+    response.splice(0..0, proc.response.iter().cloned());
+    let event = BehaviorDraft {
+        rule_id: behavior::RULE_ID.into(),
+        title: behavior::TITLE.into(),
+        mitre: vec![behavior::MITRE.into()],
+        verdict: f.verdict,
+        evidence: f.evidence,
+        paths: f.paths,
+        process: proc.process.clone(),
+        lineage: proc.lineage.clone(),
+        response,
+    }
+    .into_event()?;
+    let EventKind::Behavior {
+        rule_id,
+        title,
+        mitre,
+        verdict,
+        evidence,
+        response,
+        ..
+    } = event.clone()
+    else {
+        unreachable!("BehaviorDraft builds a Behavior event");
+    };
+    tracing::warn!(
+        rule = %rule_id,
+        ?verdict,
+        affected = f.burst.affected,
+        evidence = f.burst.evidence_files,
+        pid = proc.process.as_ref().map(|p| p.pid),
+        "behavior detected: ransomware burst (T1486)"
+    );
+    let event_id = agent.raise(event).await?;
+    proc.flag(agent, verdict, event_id).await;
+    Ok(BehaviorTrace {
+        event_id,
+        rule_id,
+        title,
+        mitre,
+        verdict,
+        evidence,
+        response,
+        process: proc.process,
+        burst: Some(f.burst),
+        activity: proc.activity,
+    })
 }
 
 /// O scanare: analizeaza fisierele noi sau modificate, actualizeaza radacina
@@ -169,59 +320,109 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
         .last_manifest()
         .await?
         .and_then(|j| serde_json::from_str(&j).ok());
-    if let Some(prev) = previous.as_ref().filter(|p| p.root() != manifest.root()) {
-        let targets: Vec<(FileChange, Hex32, u64)> = manifest
-            .diff(prev)
-            .into_iter()
-            .filter(|c| c.change != ChangeKind::Removed)
-            .take(MAX_REPORTED_CHANGES)
-            .filter_map(|c| {
-                let e = manifest.entries().iter().find(|e| e.path == c.path)?;
-                Some((c, e.file_hash, e.size))
-            })
-            .collect();
-        if !targets.is_empty() {
-            let (scanner, d, vault) = (Arc::clone(&agent.scanner), dir.clone(), agent.state_path(VAULT));
-            let results = tokio::task::spawn_blocking(move || analyse(&scanner, &d, &vault, targets))
-                .await
-                .map_err(|e| crate::AgentError::Protocol(format!("analysis task: {e}")))?;
-            let ruleset = agent.scanner.ruleset();
-            let mut contained_any = false;
-            for a in results {
-                contained_any |= a.contained;
-                tracing::info!(path = %a.change.path, verdict = ?a.report.verdict, contained = a.contained, "file analysed");
-                let event_id = agent
-                    .raise(EventKind::FileScan {
-                        path: a.change.path.clone(),
-                        change: a.change.change,
-                        size: a.size,
-                        sha256: a.report.sha256,
-                        verdict: a.report.verdict,
-                        checks: a.report.checks.clone(),
-                        contained: a.contained,
-                        ruleset: ruleset.clone(),
-                    })
-                    .await?;
-                analyses.push(TraceAnalysis {
-                    event_id,
-                    path: a.change.path,
-                    change: a.change.change,
-                    size: a.size,
-                    sha256: a.report.sha256,
-                    verdict: a.report.verdict,
-                    checks: a.report.checks,
-                    contained: a.contained,
-                    duration_us: a.duration_us,
-                });
-            }
-            // Fisierele izolate nu mai fac parte din director.
-            if contained_any {
-                manifest = match manifest_of(dir.clone()).await? {
-                    Ok(m) => m,
-                    Err(e) => return failed(e).await,
-                };
-            }
+    // Schimbarile vazute fata de scanarea anterioara (nu la inventarul initial).
+    let seen = previous
+        .as_ref()
+        .filter(|p| p.root() != manifest.root())
+        .map(|p| manifest.diff(p))
+        .unwrap_or_default();
+    // Faza 2: procesele intai (un fisier abia scris si rulat se raporteaza ca
+    // executie inaintea analizei lui), apoi analiza fisierelor.
+    if !seen.is_empty() {
+        crate::edr::poll(agent).await;
+    }
+    let mut results = Vec::new();
+    let targets: Vec<(FileChange, Hex32, u64)> = seen
+        .iter()
+        .filter(|c| c.change != ChangeKind::Removed)
+        .take(MAX_REPORTED_CHANGES)
+        .filter_map(|c| {
+            let e = manifest.entries().iter().find(|e| e.path == c.path)?;
+            Some((c.clone(), e.file_hash, e.size))
+        })
+        .collect();
+    if !targets.is_empty() {
+        let (scanner, d, vault) = (Arc::clone(&agent.scanner), dir.clone(), agent.state_path(VAULT));
+        results = tokio::task::spawn_blocking(move || analyse(&scanner, &d, &vault, targets))
+            .await
+            .map_err(|e| crate::AgentError::Protocol(format!("analysis task: {e}")))?;
+    }
+    for a in &results {
+        agent.remember_file(
+            &a.change.path,
+            crate::edr::RecentFile {
+                at,
+                verdict: a.report.verdict,
+                failed: a
+                    .report
+                    .checks
+                    .iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| c.id.clone())
+                    .collect(),
+                sha256: a.report.sha256,
+                size: a.size,
+                contained: a.contained,
+            },
+        );
+    }
+    // Regula comportamentala: schimbarile si masuratorile acestei scanari, in fereastra
+    // glisanta; cu atribuirea procesului care tine deschis directorul (faza 2).
+    let (finding, attribution) = if seen.is_empty() {
+        (None, crate::edr::Attribution::default())
+    } else {
+        let since = at - chrono::TimeDelta::milliseconds(behavior::WINDOW_MS);
+        let attribution = crate::edr::attribute_folder(agent, since).await;
+        let observations = observations(at, &seen, &results);
+        let f = agent.behavior().observe_with(at, observations, attribution.strong);
+        (f, attribution)
+    };
+    let behavior = match finding {
+        Some(f) => {
+            let untouched = observed
+                .entries()
+                .iter()
+                .filter(|e| !f.burst.files.iter().any(|b| b.path == e.path))
+                .count();
+            Some(raise_behavior(agent, f, &results, &attribution, untouched).await?)
         }
+        None => None,
+    };
+    let ruleset = agent.scanner.ruleset();
+    let mut contained_any = false;
+    for a in results {
+        contained_any |= a.contained;
+        tracing::info!(path = %a.change.path, verdict = ?a.report.verdict, contained = a.contained, "file analysed");
+        let event_id = agent
+            .raise(EventKind::FileScan {
+                path: a.change.path.clone(),
+                change: a.change.change,
+                size: a.size,
+                sha256: a.report.sha256,
+                verdict: a.report.verdict,
+                checks: a.report.checks.clone(),
+                contained: a.contained,
+                ruleset: ruleset.clone(),
+            })
+            .await?;
+        analyses.push(TraceAnalysis {
+            event_id,
+            path: a.change.path,
+            change: a.change.change,
+            size: a.size,
+            sha256: a.report.sha256,
+            verdict: a.report.verdict,
+            checks: a.report.checks,
+            contained: a.contained,
+            duration_us: a.duration_us,
+        });
+    }
+    // Fisierele izolate nu mai fac parte din director.
+    if contained_any {
+        manifest = match manifest_of(dir.clone()).await? {
+            Ok(m) => m,
+            Err(e) => return failed(e).await,
+        };
     }
     let root = Hex32(manifest.root());
     agent.set_root(Some(root));
@@ -260,8 +461,14 @@ pub async fn scan_once(agent: &Agent) -> Result<Option<Hex32>> {
             analyses,
             integrity_event,
             manifest_us,
-            cause: TraceCause::Change,
+            cause: if behavior.is_some() {
+                TraceCause::Behavior
+            } else {
+                TraceCause::Change
+            },
             media: None,
+            behavior,
+            refused: None,
         };
         if let Err(e) = agent.store.push_trace(&trace).await {
             tracing::warn!(error = %e, "scan trace not stored");

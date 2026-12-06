@@ -5,8 +5,9 @@
 //! ruta. Dispozitivul se identifica din certificatul client (rol `agent`,
 //! amprenta), iar decizia se ia din PostgreSQL la **fiecare** cerere, fara a
 //! crede starea declarata de agent. Acces numai pentru: dispozitiv inrolat,
-//! certificat autorizat, heartbeat recent, lease activ si `trusted`. Baza de
-//! date indisponibila inseamna refuz.
+//! certificat autorizat, heartbeat recent, lease activ, `trusted` si fara izolare
+//! de retea inregistrata (EDR-lite, faza 3). Baza de date indisponibila inseamna
+//! refuz.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +33,7 @@ struct AccessRow {
     security_state: String,
     recent_heartbeat: bool,
     active_lease: bool,
+    net_isolated: bool,
 }
 
 /// Decizia de acces si motivele refuzului.
@@ -39,7 +41,8 @@ async fn decide(db: &PgPool, device: Uuid, fingerprint: &Hex32) -> (bool, Vec<&'
     let row: Result<Option<AccessRow>, sqlx::Error> = sqlx::query_as(
         "SELECT d.enrollment = 'active' AS enrolled, c.active AS cert_active, d.security_state, \
                 (d.last_heartbeat_at > now() - make_interval(secs => $3)) IS TRUE AS recent_heartbeat, \
-                (l.expires_at > now()) IS TRUE AS active_lease \
+                (l.expires_at > now()) IS TRUE AS active_lease, \
+                d.net_isolation_event IS NOT NULL AS net_isolated \
          FROM devices d \
          LEFT JOIN device_certificates c ON c.device_id = d.device_id AND c.fingerprint = $2 \
          LEFT JOIN device_leases l ON l.device_id = d.device_id \
@@ -75,6 +78,10 @@ async fn decide(db: &PgPool, device: Uuid, fingerprint: &Hex32) -> (bool, Vec<&'
             }
             if !r.active_lease {
                 reasons.push("no active lease");
+            }
+            // EDR-lite (faza 3): o gazda izolata de retea nu primeste acces nici daca starea s-ar schimba.
+            if r.net_isolated {
+                reasons.push("network isolated");
             }
             (reasons.is_empty(), reasons)
         }

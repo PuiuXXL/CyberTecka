@@ -44,6 +44,24 @@ const EXPLAIN: Record<string, { title: string; explain: string; tab?: InspectorT
     explain: "The agent rebuilt the Merkle tree of the directory and the root no longer matches. It sent the changed paths and the new root over the AHPQ channel.",
     tab: "integrity",
   },
+  event_behavior: {
+    title: "A behavior rule fires on the endpoint",
+    explain:
+      "EDR-lite: the agent's lab rules, mapped to MITRE ATT&CK, watch its folder scans, its lab processes (unprivileged /proc sampling) and their connections (/proc/net). Ransomware (T1486), execution from a writable folder, a document viewer spawning a shell, persistence, a connection to a known C2 address and beaconing each report one detection with the process and what the agent did locally. In this lab each agent only sees its own lab processes.",
+    tab: "integrity",
+  },
+  event_net_refused: {
+    title: "A connection during isolation: the process is killed",
+    explain:
+      "While the host is isolated, the agent kills any lab process that opens a connection to anything but the Security Nodes and reports it once per process and destination. This is a simulation without root: nothing blocks the connection, the process is killed right after it connects. On a real host, firewall rules (nftables or WFP) allowing only the nodes would block it before the handshake. The node records it without a new incident.",
+    tab: "integrity",
+  },
+  net_isolation_engaged: {
+    title: "The host is isolated from the network",
+    explain:
+      "A malicious network detection made the agent isolate the host at once (simulated: only the Security Nodes stay reachable; the agent's own AHPQ channel keeps working). The node records it, re-imposes it if the agent stops applying it, and lifts it only after the incident is remediated.",
+    tab: "integrity",
+  },
   event_usb: {
     title: "The agent reports a USB device",
     explain: "The agent compares the vendor and product identifiers with its local allowlist. It reports identifiers only; it does not scan the device's content.",
@@ -101,7 +119,8 @@ export function momentForItem(item: FeedItem): Moment | null {
     if (item.tone === "quarantined")
       spec = {
         title: "The device is quarantined",
-        explain: "Quarantine is recorded in PostgreSQL. From now on the demo protected resource denies this device. The endpoint is not cut off from the network.",
+        explain:
+          "Quarantine is recorded in PostgreSQL. From now on the demo protected resource denies this device. The endpoint is not cut off from the network by quarantine alone; only a malicious network detection adds the (simulated) network isolation.",
         tab: "response",
       };
     else if (item.tone === "suspicious")

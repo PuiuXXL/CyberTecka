@@ -1,4 +1,4 @@
-//! Politica MVP v4: reguli deterministe, fara scoring (etapa 5).
+//! Politica MVP v5: reguli deterministe, fara scoring (etapa 5).
 //!
 //! | Eveniment/conditie                                  | Decizie                                  |
 //! |-----------------------------------------------------|------------------------------------------|
@@ -14,6 +14,16 @@
 //! | Stick refuzat in lockdown (doar identificat)        | numai inregistrare (audit `usb_attach_refused`) |
 //! | Ridicarea lockdown-ului USB                         | numai de nod, fara incident `usb_malicious` deschis |
 //! | Restore verificat                                   | ramane blocat pana la reintegrare        |
+//! | Detectie comportamentala `malicious` (EDR-lite)     | incident `behavior_<regula>` + `quarantined` |
+//! | Detectie comportamentala `suspicious`               | incident `behavior_<regula>` + `suspicious` |
+//! | Analiza / integritate pentru fisiere numite de un incident comportamental `malicious` deschis | numai inregistrare (legate de acel incident) |
+//! | Snapshot cu fisiere noi numite de o detectie comportamentala | niciodata aprobat automat (v3)  |
+//! | Incidente de fisier din ultimele 30 s, cu toate fisierele numite de o detectie `malicious` | inchise ca parte a ei (faza 2) |
+//! | Ordin de oprire a unui proces (`kill_process`)      | numai un proces numit de o detectie a dispozitivului (faza 2) |
+//! | Detectie de retea `malicious` (`c2_connection`, `beaconing` catre un IOC) | incident `behavior_<regula>` + `quarantined`; izolarea de retea a gazdei, inregistrata de nod (faza 3) |
+//! | Conexiune refuzata in izolare (`net_refused`)       | numai inregistrare (audit `net_connection_refused`) |
+//! | Ridicarea izolarii de retea                         | numai de nod, cu incidentul care a declansat-o remediat (faza 3) |
+//! | Reintegrare                                         | in plus: niciun proces semnalat in viata, nicio persistenta ramasa (faza 2), izolarea de retea ridicata (faza 3) |
 //!
 //! v1 trata orice radacina diferita de baseline ca modificare neaprobata. v2
 //! separa integritatea fisierelor aprobate de fisierele noi, analizate de agent
@@ -32,15 +42,46 @@
 //! nodul (fail-closed, si offline); nodul il inregistreaza, il reimpune daca
 //! agentul raporteaza ca nu il aplica si este singurul care il poate ridica.
 //!
+//! v5 (EDR-lite, faza 1): evenimentul generic `Behavior` (regula, tehnici MITRE
+//! ATT&CK, verdict, dovezi, fisiere, proces, raspunsul local). Prima regula este
+//! `ransomware` (T1486): un val de fisiere existente rescrise sau redenumite cu
+//! continut criptat, in fereastra agentului. Incidentul este `behavior_<regula>`.
+//! Analizele si schimbarile de integritate ale fisierelor numite de un incident
+//! comportamental `malicious` deschis se inregistreaza fara incident nou: un atac,
+//! un incident. Carantina este deja nivelul maxim, deci corelarea nu reduce nimic;
+//! fisierele nenumite (lista agentului este limitata) deschid incidentele obisnuite.
+//!
+//! v5, faza 2 (aceeasi versiune): regulile pe procese (`exec_from_writable`,
+//! `shell_from_document`, `persistence`) refolosesc evenimentul `Behavior`, deci
+//! incidentele lor sunt tot `behavior_<regula>`. Nodul ordona oprirea unui proces
+//! (`KillProcess`) si mutarea persistentei in seif (`RemovePersistence`); agentul
+//! reverifica tot. Un val vazut in mai multe scanari poate deschide incidente de
+//! fisier inaintea detectiei: cele din [`FOLD_WINDOW`] ale caror fisiere sunt toate
+//! numite de detectia `malicious` se inchid ca parte a ei.
+//!
+//! v5, faza 3 (aceeasi versiune): regulile de retea (`c2_connection`, `beaconing`)
+//! deschid tot `behavior_<regula>`. Un verdict `malicious` al unei reguli de retea
+//! izoleaza gazda ([`security_common::msg::isolating_rule`]): agentul o aplica
+//! imediat, nodul o inregistreaza, o reimpune daca agentul raporteaza ca nu o aplica
+//! si este singurul care o ridica, numai cu incidentul care a declansat-o remediat.
+//! Un dispozitiv izolat nu este niciodata reintegrat (nici promovat la `trusted`).
+//!
 //! Evenimentele informative nu pot reduce starea. Escaladarea nu coboara
 //! niciodata severitatea; `recovering` ramane `recovering` pana la reintegrare.
 
 use std::collections::BTreeSet;
 
-use security_common::msg::{EventKind, FileVerdict, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict};
+use security_common::msg::{
+    BehaviorVerdict, EventKind, FileVerdict, Hex32, SecurityState, UrlVerdict, UsbAction, UsbVerdict,
+};
+use uuid::Uuid;
 
 /// Versiunea politicii aplicate.
-pub const POLICY_VERSION: i32 = 4;
+pub const POLICY_VERSION: i32 = 5;
+
+/// Incidentele de fisier mai noi decat atat se pot inchide ca parte a unei detectii
+/// comportamentale malitioase care le numeste toate fisierele.
+pub const FOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Ce stie politica despre dispozitiv.
 #[derive(Clone, Debug)]
@@ -53,6 +94,8 @@ pub struct DeviceView {
     pub baseline_paths: BTreeSet<String>,
     /// Tipurile incidentelor deschise.
     pub open_incident_kinds: Vec<String>,
+    /// Fisierele numite de incidentele comportamentale `malicious` deschise.
+    pub behavior_paths: BTreeSet<String>,
 }
 
 /// Decizia pentru un eveniment nou (deja deduplicat).
@@ -62,8 +105,8 @@ pub enum Decision {
     Record,
     /// Incident nou si escaladare.
     Incident {
-        /// Tipul incidentului.
-        kind: &'static str,
+        /// Tipul incidentului (`behavior_<regula>` pentru detectiile comportamentale).
+        kind: String,
         /// Starea noua (dupa escaladare).
         new_state: SecurityState,
     },
@@ -87,7 +130,9 @@ pub fn escalate(current: SecurityState, target: SecurityState) -> SecurityState 
 /// Decizia pentru un eveniment.
 #[must_use]
 pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
-    let (kind, target) = match event {
+    // Legat de un incident comportamental deschis: acelasi atac, fara incident nou.
+    let covered = |path: &String| view.behavior_paths.contains(path);
+    let (kind, target): (String, SecurityState) = match event {
         EventKind::FileIntegrity {
             root,
             changes,
@@ -99,7 +144,10 @@ pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
                 if !truncated && !changes.is_empty() && changes.iter().all(|c| !view.baseline_paths.contains(&c.path)) {
                     return Decision::Record;
                 }
-                ("unapproved_change", SecurityState::Quarantined)
+                if !truncated && !changes.is_empty() && changes.iter().all(|c| covered(&c.path)) {
+                    return Decision::Record;
+                }
+                ("unapproved_change".into(), SecurityState::Quarantined)
             }
             _ => return Decision::Record,
         },
@@ -108,35 +156,46 @@ pub fn decide(view: &DeviceView, event: &EventKind) -> Decision {
             verdict,
             ..
         } => match verdict {
-            FileVerdict::Malicious => ("usb_malicious", SecurityState::Quarantined),
-            FileVerdict::Suspicious => ("usb_suspicious", SecurityState::Suspicious),
+            FileVerdict::Malicious => ("usb_malicious".into(), SecurityState::Quarantined),
+            FileVerdict::Suspicious => ("usb_suspicious".into(), SecurityState::Suspicious),
             FileVerdict::Clean => return Decision::Record,
         },
+        EventKind::FileScan { path, .. } if covered(path) => return Decision::Record,
         EventKind::FileScan { verdict, .. } => match verdict {
-            FileVerdict::Malicious => ("malware_detected", SecurityState::Quarantined),
-            FileVerdict::Suspicious => ("suspicious_file", SecurityState::Suspicious),
+            FileVerdict::Malicious => ("malware_detected".into(), SecurityState::Quarantined),
+            FileVerdict::Suspicious => ("suspicious_file".into(), SecurityState::Suspicious),
             FileVerdict::Clean => return Decision::Record,
         },
+        // `rule_id` este validat (`[a-z][a-z0-9_]{0,31}`) inainte de decizie.
+        EventKind::Behavior { rule_id, verdict, .. } => (
+            format!("behavior_{rule_id}"),
+            match verdict {
+                BehaviorVerdict::Malicious => SecurityState::Quarantined,
+                BehaviorVerdict::Suspicious => SecurityState::Suspicious,
+            },
+        ),
         EventKind::ScanFailed { violation: true, .. } => match view.baseline_root {
-            Some(_) if view.state != SecurityState::Recovering => ("unsafe_entry", SecurityState::Quarantined),
+            Some(_) if view.state != SecurityState::Recovering => ("unsafe_entry".into(), SecurityState::Quarantined),
             _ => return Decision::Record,
         },
         EventKind::Usb {
             action: UsbAction::Attached,
             verdict: UsbVerdict::Unknown,
             ..
-        } => ("usb_unknown", SecurityState::Suspicious),
+        } => ("usb_unknown".into(), SecurityState::Suspicious),
         EventKind::Url {
             verdict: UrlVerdict::Blocked,
             ..
-        } => ("url_blocked", SecurityState::Suspicious),
+        } => ("url_blocked".into(), SecurityState::Suspicious),
         // Refuzat in lockdown: endpoint-ul este deja blocat de incidentul care l-a declansat.
         EventKind::UsbRefused { .. } => return Decision::Record,
+        // La fel o conexiune refuzata in izolarea de retea (procesul a fost deja oprit).
+        EventKind::NetRefused { .. } => return Decision::Record,
         _ => return Decision::Record,
     };
     let new_state = escalate(view.state, target);
     // Fara incidente duplicate: acelasi tip deschis si starea deja la nivel.
-    if view.open_incident_kinds.iter().any(|k| k == kind) && new_state == view.state {
+    if view.open_incident_kinds.contains(&kind) && new_state == view.state {
         return Decision::Record;
     }
     Decision::Incident { kind, new_state }
@@ -161,16 +220,79 @@ pub fn reassert_usb_lockdown(recorded: bool, agent_reports: bool, usb_command_pe
     recorded && !agent_reports && !usb_command_pending
 }
 
+/// Ridicarea izolarii de retea: refuzata cat timp incidentul care a declansat-o
+/// (`related_open`) sau un incident `behavior_c2_connection` este deschis, ori cat
+/// timp agentul raporteaza procese semnalate inca in viata (`flagged`, din
+/// ultimul heartbeat). Intoarce motivul refuzului.
+#[must_use]
+pub fn net_release_refusal(
+    isolated: bool,
+    related_open: bool,
+    open_incident_kinds: &[String],
+    flagged: Option<i32>,
+) -> Option<String> {
+    if !isolated {
+        return Some("no network isolation in force".into());
+    }
+    if related_open {
+        return Some(
+            "the incident that engaged the network isolation is still open: remediate before lifting it".into(),
+        );
+    }
+    let c2 = open_incident_kinds
+        .iter()
+        .filter(|k| *k == "behavior_c2_connection")
+        .count();
+    if c2 > 0 {
+        return Some(format!(
+            "{c2} C2 incident(s) still open: remediate before lifting the network isolation"
+        ));
+    }
+    flagged.filter(|n| *n > 0).map(|n| {
+        format!("{n} flagged process(es) still running on the endpoint: stop them before lifting the network isolation")
+    })
+}
+
+/// Nodul reimpune izolarea de retea cand o are inregistrata (`recorded`, evenimentul
+/// ei) si agentul fie nu o aplica, fie o leaga de alt eveniment (atunci agentul o
+/// leaga de evenimentul nodului, ca ridicarea sa se potriveasca), si nicio comanda
+/// de retea nu asteapta. Un agent vechi, fara evenimentul raportat, se crede pe cuvant.
+#[must_use]
+pub fn reassert_net_isolation(
+    recorded: Option<Uuid>,
+    agent_isolated: bool,
+    agent_event: Option<Uuid>,
+    net_command_pending: bool,
+) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    let matches = agent_isolated && agent_event.is_none_or(|e| e == recorded);
+    !matches && !net_command_pending
+}
+
+/// Nodul adopta o izolare raportata de agent pe care nu o are inregistrata: agentul
+/// a angajat-o, dar detectia nu a ajuns la nod (pierduta la umplerea cozii sau
+/// neconstruita). Numai cu coada agentului goala (detectia nu mai e in drum: agentul
+/// o pune in coada inainte sa aplice izolarea si citeste izolarea inaintea cozii in
+/// heartbeat) si numai pentru o izolare pe care nodul nu a ridicat-o deja. Astfel
+/// nodul ramane autoritatea: o inregistreaza si o ridica in aceleasi conditii.
+#[must_use]
+pub fn adopt_net_isolation(recorded: bool, agent_event: Option<Uuid>, queue_depth: u64, already_lifted: bool) -> bool {
+    !recorded && agent_event.is_some() && queue_depth == 0 && !already_lifted
+}
+
 /// `pending -> trusted` dupa aprobare: radacina observata egala cu baseline-ul
-/// aprobat si niciun incident deschis.
+/// aprobat, niciun incident deschis si nicio izolare de retea inregistrata.
 #[must_use]
 pub fn trusted_after_approval(
     state: SecurityState,
     observed: Option<Hex32>,
     baseline: Hex32,
     open_incidents: i64,
+    isolated: bool,
 ) -> bool {
-    state == SecurityState::Pending && observed == Some(baseline) && open_incidents == 0
+    state == SecurityState::Pending && observed == Some(baseline) && open_incidents == 0 && !isolated
 }
 
 #[cfg(test)]
@@ -185,6 +307,7 @@ mod tests {
             baseline_root: Some(Hex32([1; 32])),
             baseline_paths: ["config/app.conf".to_string(), "data/records.csv".to_string()].into(),
             open_incident_kinds: vec![],
+            behavior_paths: BTreeSet::new(),
         }
     }
 
@@ -252,14 +375,14 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Suspicious)),
             Decision::Incident {
-                kind: "usb_suspicious",
+                kind: "usb_suspicious".into(),
                 new_state: Suspicious
             }
         );
         assert_eq!(
             decide(&view(Trusted), &stick(UsbAction::Attached, FileVerdict::Malicious)),
             Decision::Incident {
-                kind: "usb_malicious",
+                kind: "usb_malicious".into(),
                 new_state: Quarantined
             }
         );
@@ -332,7 +455,7 @@ mod tests {
             assert_eq!(
                 decide(&view(Trusted), &ev),
                 Decision::Incident {
-                    kind: "unapproved_change",
+                    kind: "unapproved_change".into(),
                     new_state: Quarantined
                 }
             );
@@ -341,14 +464,14 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &scan(FileVerdict::Suspicious)),
             Decision::Incident {
-                kind: "suspicious_file",
+                kind: "suspicious_file".into(),
                 new_state: Suspicious
             }
         );
         assert_eq!(
             decide(&view(Trusted), &scan(FileVerdict::Malicious)),
             Decision::Incident {
-                kind: "malware_detected",
+                kind: "malware_detected".into(),
                 new_state: Quarantined
             }
         );
@@ -358,7 +481,7 @@ mod tests {
         assert_eq!(
             decide(&s, &scan(FileVerdict::Malicious)),
             Decision::Incident {
-                kind: "malware_detected",
+                kind: "malware_detected".into(),
                 new_state: Quarantined
             }
         );
@@ -367,9 +490,98 @@ mod tests {
         assert_eq!(
             decide(&q, &scan(FileVerdict::Suspicious)),
             Decision::Incident {
-                kind: "suspicious_file",
+                kind: "suspicious_file".into(),
                 new_state: Quarantined
             }
+        );
+    }
+
+    fn behavior(verdict: BehaviorVerdict, paths: &[&str]) -> EventKind {
+        security_common::msg::BehaviorDraft {
+            rule_id: "ransomware".into(),
+            title: "Ransomware behavior".into(),
+            mitre: vec!["T1486".into()],
+            verdict,
+            evidence: vec!["3 existing files rewritten".into()],
+            paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            process: None,
+            lineage: vec![],
+            response: vec![],
+        }
+        .into_event()
+        .unwrap()
+    }
+
+    #[test]
+    fn behavior_detections_open_one_incident_per_attack() {
+        use SecurityState::*;
+        let burst = [
+            "config/app.conf",
+            "data/records.csv",
+            "data/records.csv.locked",
+            "README_DECRYPT.txt",
+        ];
+        assert_eq!(
+            decide(&view(Trusted), &behavior(BehaviorVerdict::Malicious, &burst)),
+            Decision::Incident {
+                kind: "behavior_ransomware".into(),
+                new_state: Quarantined
+            }
+        );
+        assert_eq!(
+            decide(&view(Trusted), &behavior(BehaviorVerdict::Suspicious, &burst)),
+            Decision::Incident {
+                kind: "behavior_ransomware".into(),
+                new_state: Suspicious
+            }
+        );
+        // Dupa incidentul comportamental malitios, analizele si integritatea fisierelor
+        // numite se leaga de el: inregistrare, fara incidente noi.
+        let mut q = view(Quarantined);
+        q.open_incident_kinds = vec!["behavior_ransomware".into()];
+        q.behavior_paths = burst.iter().map(|p| (*p).to_string()).collect();
+        let mut locked = scan(FileVerdict::Suspicious);
+        if let EventKind::FileScan { path, .. } = &mut locked {
+            *path = "data/records.csv.locked".into();
+        }
+        assert_eq!(decide(&q, &locked), Decision::Record);
+        let removed = fim_changes(
+            3,
+            &[
+                ("config/app.conf", ChangeKind::Removed),
+                ("data/records.csv", ChangeKind::Removed),
+            ],
+            false,
+        );
+        assert_eq!(decide(&q, &removed), Decision::Record);
+        // Un fisier nenumit, o lista trunchiata: incidentele obisnuite raman.
+        assert_eq!(
+            decide(&q, &scan(FileVerdict::Malicious)),
+            Decision::Incident {
+                kind: "malware_detected".into(),
+                new_state: Quarantined
+            }
+        );
+        let truncated = fim_changes(3, &[("config/app.conf", ChangeKind::Removed)], true);
+        assert_eq!(
+            decide(&q, &truncated),
+            Decision::Incident {
+                kind: "unapproved_change".into(),
+                new_state: Quarantined
+            }
+        );
+        // Fara incident comportamental deschis, aceleasi fisiere se judeca normal.
+        assert_eq!(
+            decide(&view(Trusted), &removed),
+            Decision::Incident {
+                kind: "unapproved_change".into(),
+                new_state: Quarantined
+            }
+        );
+        // Acelasi val raportat din nou (alt event_id): fara incident duplicat.
+        assert_eq!(
+            decide(&q, &behavior(BehaviorVerdict::Malicious, &burst)),
+            Decision::Record
         );
     }
 
@@ -394,7 +606,7 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &fim(2)),
             Decision::Incident {
-                kind: "unapproved_change",
+                kind: "unapproved_change".into(),
                 new_state: Quarantined
             }
         );
@@ -402,7 +614,7 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &usb(UsbVerdict::Unknown)),
             Decision::Incident {
-                kind: "usb_unknown",
+                kind: "usb_unknown".into(),
                 new_state: Suspicious
             }
         );
@@ -416,7 +628,7 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &url),
             Decision::Incident {
-                kind: "url_blocked",
+                kind: "url_blocked".into(),
                 new_state: Suspicious
             }
         );
@@ -427,7 +639,7 @@ mod tests {
         assert_eq!(
             decide(&view(Trusted), &unsafe_entry),
             Decision::Incident {
-                kind: "unsafe_entry",
+                kind: "unsafe_entry".into(),
                 new_state: Quarantined
             }
         );
@@ -450,7 +662,7 @@ mod tests {
         assert_eq!(
             decide(&view(Quarantined), &usb(UsbVerdict::Unknown)),
             Decision::Incident {
-                kind: "usb_unknown",
+                kind: "usb_unknown".into(),
                 new_state: Quarantined
             }
         );
@@ -461,24 +673,126 @@ mod tests {
         assert_eq!(decide(&q, &fim(3)), Decision::Record);
         assert_eq!(escalate(Recovering, Quarantined), Recovering);
         assert_eq!(escalate(Suspicious, Quarantined), Quarantined);
-        assert!(trusted_after_approval(Pending, Some(Hex32([1; 32])), Hex32([1; 32]), 0));
+        let root = Some(Hex32([1; 32]));
+        assert!(trusted_after_approval(Pending, root, Hex32([1; 32]), 0, false));
         assert!(!trusted_after_approval(
             Pending,
             Some(Hex32([2; 32])),
             Hex32([1; 32]),
-            0
+            0,
+            false
         ));
-        assert!(!trusted_after_approval(
-            Quarantined,
-            Some(Hex32([1; 32])),
-            Hex32([1; 32]),
-            0
-        ));
-        assert!(!trusted_after_approval(
-            Pending,
-            Some(Hex32([1; 32])),
-            Hex32([1; 32]),
-            1
-        ));
+        assert!(!trusted_after_approval(Quarantined, root, Hex32([1; 32]), 0, false));
+        assert!(!trusted_after_approval(Pending, root, Hex32([1; 32]), 1, false));
+        // Faza 3: o izolare de retea inregistrata impiedica promovarea.
+        assert!(!trusted_after_approval(Pending, root, Hex32([1; 32]), 0, true));
+    }
+
+    fn net_behavior(rule: &str, verdict: BehaviorVerdict) -> EventKind {
+        security_common::msg::BehaviorDraft {
+            rule_id: rule.into(),
+            title: rule.into(),
+            mitre: vec!["T1071".into()],
+            verdict,
+            evidence: vec![],
+            paths: vec![],
+            process: None,
+            lineage: vec![],
+            response: vec![],
+        }
+        .into_event()
+        .unwrap()
+    }
+
+    #[test]
+    fn network_detections_open_their_incidents_and_refused_connections_are_recorded() {
+        use SecurityState::*;
+        assert_eq!(
+            decide(
+                &view(Trusted),
+                &net_behavior("c2_connection", BehaviorVerdict::Malicious)
+            ),
+            Decision::Incident {
+                kind: "behavior_c2_connection".into(),
+                new_state: Quarantined
+            }
+        );
+        assert_eq!(
+            decide(&view(Trusted), &net_behavior("beaconing", BehaviorVerdict::Suspicious)),
+            Decision::Incident {
+                kind: "behavior_beaconing".into(),
+                new_state: Suspicious
+            }
+        );
+        // Un proces oprit in izolare: numai inregistrare (endpoint-ul e deja blocat).
+        let refused = EventKind::NetRefused {
+            process: Box::new(security_common::msg::ProcessRef {
+                pid: 7,
+                start_time: 70,
+                exe: None,
+                exe_sha256: None,
+                cmdline: None,
+                ppid: None,
+            }),
+            proto: "tcp".into(),
+            local: "127.0.0.1:50000".into(),
+            remote: "127.0.0.67:47445".into(),
+            state: "established".into(),
+            isolation_since: chrono::Utc::now(),
+            isolation_event: uuid::Uuid::new_v4(),
+            outcome: "killed".into(),
+            detail: "killed".into(),
+        };
+        assert_eq!(decide(&view(Quarantined), &refused), Decision::Record);
+        assert_eq!(decide(&view(Trusted), &refused), Decision::Record);
+    }
+
+    #[test]
+    fn only_the_node_lifts_the_network_isolation_after_its_incident_is_resolved() {
+        let open = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        // Incidentul care a declansat-o e deschis: refuz.
+        assert!(
+            net_release_refusal(true, true, &open(&["behavior_c2_connection"]), None)
+                .unwrap()
+                .contains("still open")
+        );
+        // Alt incident C2 deschis: tot refuz.
+        assert!(net_release_refusal(true, false, &open(&["behavior_c2_connection"]), None).is_some());
+        // Remediat (alte incidente nu tin izolarea): permis.
+        assert_eq!(
+            net_release_refusal(true, false, &open(&["unapproved_change"]), Some(0)),
+            None
+        );
+        assert_eq!(net_release_refusal(true, false, &[], None), None);
+        assert!(net_release_refusal(false, false, &[], None).is_some());
+        // Un proces semnalat inca in viata: refuz (il opreste intai Repair).
+        assert!(
+            net_release_refusal(true, false, &[], Some(2))
+                .unwrap()
+                .contains("2 flagged process(es)")
+        );
+        // Reimpunerea: nodul o are, agentul spune ca nu o aplica, nicio comanda in asteptare.
+        let (x, y) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(reassert_net_isolation(Some(x), false, None, false));
+        assert!(!reassert_net_isolation(Some(x), true, Some(x), false));
+        assert!(
+            !reassert_net_isolation(Some(x), true, None, false),
+            "older agent: believed"
+        );
+        assert!(!reassert_net_isolation(Some(x), false, None, true));
+        assert!(!reassert_net_isolation(None, false, None, false));
+        // Agentul o aplica legata de alt eveniment: nodul i-o trimite pe a lui (aliniere).
+        assert!(reassert_net_isolation(Some(x), true, Some(y), false));
+        assert!(!reassert_net_isolation(Some(x), true, Some(y), true));
+        // Adoptarea: numai fara inregistrare, cu evenimentul raportat, cu coada goala,
+        // si nu pentru o izolare pe care nodul a ridicat-o deja.
+        assert!(adopt_net_isolation(false, Some(x), 0, false));
+        assert!(!adopt_net_isolation(true, Some(x), 0, false));
+        assert!(!adopt_net_isolation(false, None, 0, false));
+        assert!(
+            !adopt_net_isolation(false, Some(x), 1, false),
+            "the detection may still be on its way"
+        );
+        assert!(!adopt_net_isolation(false, Some(x), 0, true));
     }
 }

@@ -4,12 +4,26 @@
 // Raportul HTML este autonom (fara scripturi, fara resurse externe) si fiecare
 // valoare inserata trece prin `escapeHtml`: caile si numele vin de la endpoint-uri.
 
-import { approvedPaths, baselineAt, isReplayable, isUsb, policyVersionFor, scriptFor } from "./analysis";
-import { incidentLabel } from "./feed";
+import {
+  actorOf,
+  approvedPaths,
+  baselineAt,
+  burstRows,
+  isBehavior,
+  isRefused,
+  isReplayable,
+  isUsb,
+  policyVersionFor,
+  processOnly,
+  ransomExtensions,
+  scriptFor,
+  stoppedAfter,
+} from "./analysis";
+import { behaviorLabel, behaviorRule, incidentLabel } from "./feed";
 import { integrityTones, type IntegrityTone } from "./integrity";
 import { buildTree, type MerkleTree } from "./merkle";
 import { isAccessBlocked, STATE_META } from "./policy";
-import type { DeviceDetail, EndpointDevice, FeedItem, FileVerdict, IncidentView, ScanTraceView } from "./types";
+import type { DeviceDetail, EndpointDevice, FeedItem, FileVerdict, IncidentView, ProcessInfoView, ScanTraceView } from "./types";
 
 // --- Regula de ascundere dupa reparare ---
 
@@ -33,9 +47,9 @@ export function repairedAndQuiet(
 
 // --- Potrivirea incident <-> urma agentului ---
 
-/** Evenimentele trimise de agent din aceasta scanare: integritatea, analizele fisierelor, analiza stick-ului. */
+/** Evenimentele trimise de agent din aceasta scanare: integritatea, analizele fisierelor, analiza stick-ului, detectia comportamentala. */
 export const traceEventIds = (t: ScanTraceView): string[] =>
-  [t.integrityEvent, ...t.analyses.map((a) => a.eventId), t.media?.eventId].filter((x): x is string => !!x);
+  [t.behavior?.eventId, t.integrityEvent, ...t.analyses.map((a) => a.eventId), t.media?.eventId, t.refused?.eventId].filter((x): x is string => !!x);
 
 /** Urma scanarii care a produs evenimentul ce a deschis incidentul, daca agentul o mai pastreaza. */
 export function traceForIncident(incident: Pick<IncidentView, "eventId">, traces: ScanTraceView[]): ScanTraceView | undefined {
@@ -44,7 +58,7 @@ export function traceForIncident(incident: Pick<IncidentView, "eventId">, traces
 
 /** Evenimentele care au, prin constructie, o urma de scanare pe agent. */
 export const hasTraceByDesign = (incident: Pick<IncidentView, "event">) =>
-  incident.event.kind === "file_integrity" || incident.event.kind === "file_scan" || incident.event.kind === "usb_scan";
+  incident.event.kind === "file_integrity" || incident.event.kind === "file_scan" || incident.event.kind === "usb_scan" || incident.event.kind === "behavior";
 
 // --- Severitatea (politica fixa a nodului, `security-node/src/policy.rs`) ---
 
@@ -60,7 +74,11 @@ const SEVERITY: Record<string, IncidentSeverity> = {
   usb_unknown: "suspicious",
   url_blocked: "suspicious",
 };
-export const incidentSeverity = (kind: string): IncidentSeverity => SEVERITY[kind] ?? "unclassified";
+/** Severitatea dupa tipul incidentului; `behavior_<regula>` (politica v5) o ia din verdictul detectiei. */
+export const incidentSeverity = (kind: string, event?: Record<string, unknown>): IncidentSeverity => {
+  if (behaviorRule(kind)) return event?.verdict === "malicious" ? "quarantined" : event?.verdict === "suspicious" ? "suspicious" : "unclassified";
+  return SEVERITY[kind] ?? "unclassified";
+};
 export const SEVERITY_LABEL: Record<IncidentSeverity, string> = { quarantined: "Quarantine", suspicious: "Suspicious", unclassified: "Unclassified" };
 
 // --- Ce s-a detectat (din evenimentul inregistrat de nod) ---
@@ -81,6 +99,10 @@ export interface Detection {
   failed: ReportCheck[];
   mitre: string[];
   verdict?: FileVerdict;
+  /** Detectie comportamentala: ce a vazut regula. */
+  evidence?: string[];
+  /** Detectie comportamentala: ce a facut agentul local. */
+  response?: string[];
 }
 
 const str = (v: unknown): string | undefined =>
@@ -201,6 +223,31 @@ export function detectionOf(incident: Pick<IncidentView, "event">): Detection {
           { label: "List version", value: str(ev.list_version) ?? "not reported" },
         ],
       };
+    case "behavior": {
+      const rule = str(ev.rule_id) ?? "?";
+      const verdict = verdictOf(ev.verdict);
+      const process = rec(ev.process);
+      const lineage = arr(ev.lineage).map(rec).filter((p) => str(p.pid));
+      const procText = (p: Record<string, unknown>) => `pid ${str(p.pid) ?? "?"}${str(p.exe) ? ` · ${str(p.exe)}` : ""}`;
+      return {
+        summary: `${behaviorLabel(rule, ev)} · ${verdict ?? "no verdict"}`,
+        files: arr(ev.paths).map((p) => ({ path: str(p) ?? "?", change: rule === "persistence" ? "written (lab home)" : "involved" })),
+        facts: [
+          { label: "Rule", value: `${rule} · ${str(ev.title) ?? ""}` },
+          { label: "Verdict", value: verdict ?? "not reported" },
+          {
+            label: "Process",
+            value: ev.process ? `${procText(process)}${str(process.cmdline) ? ` · ${str(process.cmdline)}` : ""}` : "not attributed",
+          },
+          ...(lineage.length ? [{ label: "Lineage", value: [...lineage.map(procText), ev.process ? `pid ${str(process.pid) ?? "?"}` : "?"].join(" → ") }] : []),
+        ],
+        failed: [],
+        mitre: arr(ev.mitre).map(str).filter((x): x is string => !!x),
+        verdict,
+        evidence: arr(ev.evidence).map(str).filter((x): x is string => !!x),
+        response: arr(ev.response).map(str).filter((x): x is string => !!x),
+      };
+    }
     case "scan_failed":
       return {
         ...empty,
@@ -236,6 +283,18 @@ const RESPONSE_KINDS = new Set([
   "reintegration_refused",
   "lab_reset",
   "revoked",
+  "process_kill_requested",
+  "process_killed",
+  "process_kill_refused",
+  "persistence_removal_requested",
+  "persistence_removed",
+  "net_isolation_engaged",
+  "net_isolation_reasserted",
+  "net_isolation_adopted",
+  "net_connection_refused",
+  "net_release_requested",
+  "net_release_refused",
+  "net_isolation_lifted",
 ]);
 
 /**
@@ -260,8 +319,8 @@ export function responseTimeline(
     end = Math.min(end, back ? back.at + 1 : incident.resolvedAt + 1_000);
   }
   const entries: TimelineEntry[] = [
-    { at: incident.occurredAt, title: "Event recorded by the agent", detail: incidentLabel(incident.kind), source: "incident" },
-    { at: incident.openedAt, title: "Incident opened by the node", detail: incidentLabel(incident.kind), source: "incident" },
+    { at: incident.occurredAt, title: "Event recorded by the agent", detail: incidentLabel(incident.kind, incident.event), source: "incident" },
+    { at: incident.openedAt, title: "Incident opened by the node", detail: incidentLabel(incident.kind, incident.event), source: "incident" },
     ...own.filter((f) => f.at >= start && f.at <= end).map((f) => ({ at: f.at, title: f.title, detail: f.detail, source: "audit" as const })),
   ];
   if (incident.resolvedAt)
@@ -282,6 +341,7 @@ export interface AnalysisStepText {
 
 const RANK: Record<FileVerdict, number> = { clean: 0, suspicious: 1, malicious: 2 };
 const worst = (vs: FileVerdict[]) => vs.reduce<FileVerdict>((w, v) => (RANK[v] > RANK[w] ? v : w), "clean");
+const procLine = (p: Pick<ProcessInfoView, "name" | "pid">) => `${p.name} (pid ${p.pid})`;
 const checkLine = (c: { passed: boolean; title: string; mitre?: string; detail?: string; severity: FileVerdict }) =>
   c.passed ? `✓ ${c.title}` : `✗ ${c.title}${c.mitre ? ` · ${c.mitre}` : ""} · ${c.severity}${c.detail ? ` · ${c.detail}` : ""}`;
 
@@ -301,7 +361,18 @@ export function analysisSteps(
   const usb = isUsb(trace);
   const media = trace.media;
   const ids = new Set(traceEventIds(trace));
-  const atNode = detail.fileScans.filter((f) => ids.has(f.eventId));
+  const atNode = [
+    ...detail.behaviors.filter((f) => ids.has(f.eventId)),
+    ...detail.fileScans.filter((f) => ids.has(f.eventId)),
+    ...(detail.netRefused ?? []).filter((f) => ids.has(f.eventId)),
+  ];
+  const behavior = isBehavior(trace) ? trace.behavior : undefined;
+  const burst = behavior?.burst;
+  const act = behavior?.activity;
+  const net = act?.network;
+  const refused = isRefused(trace) ? trace.refused : undefined;
+  const conn = (c: { proto: string; local: string; remote: string; state: string; ioc?: string; refused: boolean }) =>
+    `${c.proto} ${c.local} → ${c.remote} · ${c.state}${c.ioc ? ` · ${c.ioc}` : ""}${c.refused ? " · refused" : ""}`;
   return scriptFor(trace, approved).map((step): AnalysisStepText => {
     const a = step.analysis !== undefined ? trace.analyses[step.analysis] : undefined;
     const stage = (s: string) => a?.checks.filter((c) => c.stage === s) ?? [];
@@ -396,6 +467,75 @@ export function analysisSteps(
               `${c.change === "added" ? "+" : c.change === "removed" ? "−" : "~"} ${c.path} · ${c.change}${approved.has(c.path) ? " · approved file" : c.change === "added" ? " · new, outside the baseline" : ""}`,
           ),
         };
+      case "burst": {
+        const span = burst ? (burst.lastAt - burst.firstAt) / 1000 : 0;
+        return {
+          title: "Burst of changes",
+          state: burst && burst.affected >= burst.minFiles ? "failed" : "done",
+          at: burst?.firstAt ?? trace.at,
+          lines: [
+            ...burstRows(burst?.files ?? []).map(
+              ({ file: f, replacedBy }) =>
+                `${f.change === "added" ? "+" : f.change === "removed" ? "−" : "~"} ${f.path}${replacedBy ? ` → ${replacedBy.path}` : ` · ${f.change === "added" ? "new" : f.change}`}`,
+            ),
+            ...(burst
+              ? [
+                  `${plural(burst.affected, "existing file")} rewritten, renamed or deleted ${span < 0.001 ? "in one scan" : `within ${span.toFixed(1)} s`} · rule: at least ${burst.minFiles} within ${burst.windowMs / 1000} s`,
+                ]
+              : []),
+          ],
+        };
+      }
+      case "measure": {
+        const written = (burst?.files ?? []).filter((f) => f.change !== "removed");
+        return {
+          title: "Measure the new content",
+          state: written.some((f) => f.encrypted) ? "failed" : "done",
+          lines: written.map(
+            (f) =>
+              `${f.path} · ${f.entropy !== undefined ? `${f.entropy.toFixed(2)} bits/byte` : "not measured"}${f.size !== undefined ? ` · ${f.size} B` : ""} · ${
+                f.encrypted ? "looks encrypted" : f.container ? `${f.container}: exempt` : f.size !== undefined && burst && f.size < burst.entropyMinBytes ? "too small to judge" : "plain content"
+              }`,
+          ),
+        };
+      }
+      case "evidence": {
+        const files = burst?.files ?? [];
+        const exts = ransomExtensions(files);
+        const notes = files.filter((f) => f.ransomNote);
+        return {
+          title: "Extensions and ransom note",
+          state: exts.length || notes.length ? "failed" : "done",
+          lines: [
+            ...exts.map((e) => `${e.ext} · ${plural(e.files, "file")}${e.replacing ? ` · ${e.replacing === e.files ? "each" : e.replacing} replacing an existing file` : ""}`),
+            ...notes.map((f) => `ransom note ${f.path}`),
+            ...(exts.length || notes.length ? [] : ["No ransomware extension and no ransom note."]),
+          ],
+        };
+      }
+      case "rule":
+        return {
+          title: `Rule ${behavior?.ruleId ?? "?"} · ${behavior?.verdict ?? "?"}`,
+          state: "failed",
+          lines: [
+            ...(burst
+              ? [
+                  `burst: ${burst.affected} existing files (at least ${burst.minFiles})`,
+                  `encryption evidence: ${burst.evidenceFiles} new files (at least ${burst.minEvidence})`,
+                  `ransom note: ${burst.files.some((f) => f.ransomNote) ? "yes" : "no"}`,
+                ]
+              : []),
+            `MITRE ATT&CK ${behavior?.mitre.join(" · ") ?? ""}`,
+          ],
+        };
+      case "respond":
+        return {
+          title: "Local response",
+          state: "done",
+          lines: [...(behavior?.response ?? []), ...(trace.afterContainment ? [`root now ${short(trace.afterContainment.root)}`] : [])],
+        };
+      case "entropy":
+        return { title: "Content entropy", state: pass(stage("content")), lines: stage("content").map(checkLine) };
       case "owasp":
         return { title: `OWASP checks · ${fileName(a!.path)}`, state: pass(stage("owasp")), lines: stage("owasp").map(checkLine) };
       case "reputation":
@@ -441,7 +581,7 @@ export function analysisSteps(
       }
       case "decision":
         return {
-          title: incident ? `Node decision · ${incidentLabel(incident.kind)}` : "Node decision",
+          title: incident ? `Node decision · ${incidentLabel(incident.kind, incident.event)}` : "Node decision",
           state: incident ? "failed" : atNode.length ? "done" : "missing",
           at: incident?.openedAt,
           lines: [incident ? "Incident opened; the protected resource denied the endpoint until reintegration." : atNode.length ? "Recorded, no incident." : "Not in the node's recent records."],
@@ -483,6 +623,153 @@ export function analysisSteps(
                 "Every new USB device is refused and only identified until the node lifts the lockdown after the incident is repaired (simulated: on a real host, deauthorized USB ports or a USBGuard block rule).",
               ],
             };
+      }
+      case "artifacts": {
+        const items = act?.persistence ?? [];
+        return {
+          title: `Persistence written · ${items.length} entr${items.length === 1 ? "y" : "ies"}`,
+          state: "failed",
+          at: items[0]?.seenAt,
+          lines: items.map((x) => `${x.path} · ${x.mechanism}${x.mitre ? ` · ${x.mitre}` : ""} · ${x.change}${x.excerpt ? ` · ${x.excerpt}` : ""}`),
+        };
+      }
+      case "proc_seen": {
+        const p = actorOf(trace);
+        return p
+          ? {
+              title: `Process seen · ${p.name}`,
+              state: "done",
+              at: p.startedAt,
+              lines: [
+                `${procLine(p)} · ppid ${p.ppid} · start ${p.startTime}`,
+                ...(p.cmdline ? [p.cmdline] : []),
+                ...(p.cwd ? [`cwd ${p.cwd}`] : []),
+                ...(act?.attribution ? [`attribution: ${act.attribution}`] : []),
+              ],
+            }
+          : { title: "Process not attributed", state: "missing", lines: [`No lab process could be tied to this activity${act?.attribution ? ` (${act.attribution})` : ""}.`] };
+      }
+      case "lineage":
+        return {
+          title: "Lineage · parent → child",
+          state: "done",
+          lines: [(act?.lineage ?? []).map(procLine).join(" → ")],
+        };
+      case "exe": {
+        const t = act?.target;
+        const p = actorOf(trace);
+        if (!t)
+          return { title: "Executable", state: "done", lines: [`${p?.exe ?? "executable not readable"} · sha256 ${p?.exeSha256 ? short(p.exeSha256) : "not computed"}`] };
+        const where = t.location === "monitored" ? "the monitored folder" : t.location === "media" ? "removable media" : "outside the watched folders";
+        return {
+          title: `Runs a file from ${where}`,
+          state: t.location === "other" ? "done" : "failed",
+          lines: [
+            `${t.relative ?? t.path}${t.via === "interpreter argument" && t.interpreter ? ` · run by ${t.interpreter}` : ""}`,
+            `sha256 ${short(t.sha256)}${t.size !== undefined ? ` · ${t.size} B` : ""}${t.ageS !== undefined ? ` · arrived ${t.ageS.toFixed(1)} s before it ran` : ""}`,
+            ...(t.stick ? [`stick ${t.stick}${t.stickVerdict ? ` · ${t.stickVerdict}` : ""}`] : []),
+            ...(t.analysis ? [`per-file analysis ${t.analysis}${t.contained ? " · moved to the quarantine vault" : ""}`] : []),
+          ],
+        };
+      }
+      case "checks":
+        return {
+          title: "Rule checks",
+          state: act?.checks.some((c) => c.matched) ? "failed" : "done",
+          lines: (act?.checks ?? []).map((c) => `${c.matched ? "✗" : "✓"} ${c.title}${c.matched && c.mitre.length ? ` · ${c.mitre.join(" · ")}` : ""}${c.detail ? ` · ${c.detail}` : ""}`),
+        };
+      case "proc_rule":
+        return {
+          title: `Rule ${behavior?.ruleId ?? "?"} · ${behavior?.verdict ?? "?"}`,
+          state: "failed",
+          lines: [behavior?.title ?? "", `MITRE ATT&CK ${behavior?.mitre.join(" · ") ?? ""}`, ...(behavior?.evidence.slice(0, 3) ?? [])].filter(Boolean),
+        };
+      case "net_seen": {
+        const p = actorOf(trace);
+        const conns = refused ? [refused.connection] : (net?.connections ?? []);
+        return {
+          title: refused ? `New connection while isolated · ${refused.connection.remote}` : `Connections seen · ${conns.length} to ${net?.destination ?? "?"}`,
+          state: "failed",
+          at: conns[0]?.firstSeen,
+          lines: [...(p ? [procLine(p)] : []), ...conns.slice(-8).map(conn)],
+        };
+      }
+      case "interval": {
+        const bs = net?.beacon;
+        const sec = (x: number) => (x / 1000).toFixed(2);
+        return bs
+          ? {
+              title: `Interval ${sec(bs.meanMs)} s · jitter ${Math.round(bs.jitter * 100)}%`,
+              state: bs.regular ? "failed" : "done",
+              lines: [
+                `${plural(bs.connections, "connection")} · intervals ${bs.intervalsMs.join(", ")} ms`,
+                `mean ${sec(bs.meanMs)} s · stddev ${sec(bs.stddevMs)} s · ${bs.regular ? "regular" : "irregular"} (at least ${bs.minConnections} connections in ${Math.round(bs.windowMs / 1000)} s, jitter at most ${Math.round(bs.maxJitter * 100)}%)`,
+              ],
+            }
+          : { title: "Interval", state: "missing", lines: ["Interval statistics not kept in the trace."] };
+      }
+      case "intel": {
+        const ioc = net?.ioc;
+        return ioc
+          ? {
+              title: `Threat intel · ${ioc.label}`,
+              state: "failed",
+              lines: [`${ioc.indicator} listed in ${ioc.source}${ioc.mitre.length ? ` · ${ioc.mitre.join(" · ")}` : ""}`, ...(ioc.note ? [ioc.note] : [])],
+            }
+          : {
+              title: "Threat intel · not listed",
+              state: "done",
+              lines: [`${net?.destination ?? "The destination"} is not in ${net?.intel ?? "the threat-intel list"}: regular check-ins alone are suspicious, not proof.`],
+            };
+      }
+      case "isolate": {
+        const iso = refused?.isolation ?? net?.isolation;
+        return {
+          title: refused
+            ? "Host is isolated · only the Security Nodes allowed"
+            : iso?.eventId === behavior?.eventId
+              ? "Network isolated (simulated)"
+              : "Network isolation already in force",
+          state: refused ? "failed" : "done",
+          at: iso?.since,
+          lines: iso
+            ? [
+                `allowed: ${iso.allowed.join(", ") || "the Security Nodes"}`,
+                refused ? `isolated since ${stamp(iso.since)} by ${iso.ruleId.replaceAll("_", " ")}` : iso.reason,
+                "Simulated: no OS firewall rule is changed; on a real host this maps to nftables or WFP rules that allow only the Security Nodes.",
+              ]
+            : ["Isolation not kept in the trace."],
+        };
+      }
+      case "kill": {
+        if (refused) {
+          const k = refused.kill;
+          const killed = k?.targets.filter((x) => x.outcome === "killed") ?? [];
+          return {
+            title: k ? `Killed by the agent · ${k.signal}` : "Process not stopped",
+            state: killed.length ? "done" : "failed",
+            at: k?.at,
+            lines: [...(k?.targets ?? []).map((x) => `${x.name} (pid ${x.pid}) · ${x.outcome}`), ...(k?.summary ? [k.summary] : [])],
+          };
+        }
+        const k = act?.kill;
+        const stop = stoppedAfter(trace, detail);
+        const killed = k?.targets.filter((x) => x.outcome === "killed") ?? [];
+        return {
+          title: k
+            ? `Killed by the ${k.by} · ${k.signal}${killed.length > 1 ? ` · ${killed.length} processes` : ""}`
+            : behavior?.verdict === "malicious"
+              ? "Local response · nothing killed"
+              : "Local response · no kill (suspicious)",
+          state: k ? (killed.length ? "done" : "failed") : behavior?.verdict === "malicious" ? "missing" : "done",
+          at: k?.at,
+          lines: [
+            ...(k?.targets ?? []).map((x) => `${x.name} (pid ${x.pid}) · ${x.outcome}${x.detail ? ` · ${x.detail}` : ""}`),
+            ...(behavior?.response ?? []),
+            ...(stop ? [`Stopped after ${stop.affected} of the ${stop.of} approved files; the rest were not touched.`] : []),
+            ...(k?.summary ? [k.summary] : []),
+          ],
+        };
       }
       default:
         // Un pas nou al redarii, necunoscut raportului: apare cu numele lui, fara date inventate.
@@ -591,7 +878,7 @@ export function incidentReports(device: Pick<EndpointDevice, "id">, detail: Devi
     const { entries, feedFrom } = responseTimeline(incident, device.id, feed, sorted[i - 1]);
     return {
       incident,
-      severity: incidentSeverity(incident.kind),
+      severity: incidentSeverity(incident.kind, incident.event),
       detection: detectionOf(incident),
       timeline: entries,
       feedFrom: feedFrom !== undefined && feedFrom > incident.openedAt ? feedFrom : undefined,
@@ -614,7 +901,8 @@ export async function prepareReport(input: ReportInput): Promise<ReportModel> {
       if (!r.trace) continue;
       const obs = await buildTree(r.trace.observed.entries);
       const prev = r.trace.previous ? await buildTree(r.trace.previous.entries) : undefined;
-      r.tree = traceTree(r.trace, detail, obs);
+      // O detectie numai de proces nu schimba directorul: fara arbore, doar pasii.
+      if (!processOnly(r.trace)) r.tree = traceTree(r.trace, detail, obs);
       r.steps = analysisSteps(r.trace, detail, r.incident, { prev, obs });
     }
     endpoints.push({ name: device.name, state: device.state, detail, error, incidents });
@@ -717,7 +1005,7 @@ function incidentHtml(r: IncidentReport): Safe {
   const i = r.incident;
   const d = r.detection;
   return html`<article class="incident ${r.severity}">
-<h3><span class="sev">${SEVERITY_LABEL[r.severity]}</span> ${incidentLabel(i.kind)}</h3>
+<h3><span class="sev">${SEVERITY_LABEL[r.severity]}</span> ${incidentLabel(i.kind, i.event)}</h3>
 <p class="times">Opened ${stamp(i.openedAt)} → ${i.resolvedAt ? html`closed ${stamp(i.resolvedAt)}${i.resolvedBy ? ` by ${i.resolvedBy}` : ""}` : html`<strong>open</strong>`} · incident <code>${short(i.id, 8)}</code> · event <code>${short(i.eventId, 8)}</code></p>
 <h4>What was detected <span class="src">Observed · node incident record</span></h4>
 <p>${d.summary}</p>
@@ -725,15 +1013,19 @@ ${d.facts.length ? html`<dl>${d.facts.map((f) => html`<dt>${f.label}</dt><dd>${f
 ${d.files.length ? html`<p class="label">Changed files</p><ul>${d.files.map((f) => html`<li>${f.change} <code>${f.path}</code></li>`)}</ul>` : ""}
 ${d.failed.length ? html`<p class="label">Failed checks</p><ul>${d.failed.map((c) => html`<li class="${c.severity}">${c.title}${c.mitre ? html` · <code>${c.mitre}</code>` : ""} · ${c.severity}${c.detail ? html`<br><small>${c.detail}</small>` : ""}</li>`)}</ul>` : ""}
 ${d.mitre.length ? html`<p>MITRE ATT&amp;CK: <code>${d.mitre.join(" · ")}</code></p>` : ""}
+${d.evidence?.length ? html`<p class="label">Evidence</p><ul>${d.evidence.map((e) => html`<li>${e}</li>`)}</ul>` : ""}
+${d.response?.length ? html`<p class="label">Agent response</p><ul>${d.response.map((e) => html`<li>${e}</li>`)}</ul>` : ""}
 <h4>Response timeline <span class="src">Observed · incident record + node audit log seen by the console</span></h4>
 <ol class="timeline">${r.timeline.map((e) => html`<li><span class="at">${stamp(e.at)}</span> ${e.title}${e.detail ? html` · <span class="muted">${e.detail}</span>` : ""}</li>`)}</ol>
 ${r.feedFrom ? html`<p class="muted">The console's audit feed starts at ${stamp(r.feedFrom)}; earlier response steps are not shown.</p>` : ""}
-${r.trace && r.tree && r.steps
-  ? html`<h4>Merkle tree <span class="src">Observed · agent scan trace ${stamp(r.trace.at)}; tree recomputed by the console</span></h4>
+${r.trace && r.steps
+  ? html`${r.tree
+      ? html`<h4>Merkle tree <span class="src">Observed · agent scan trace ${stamp(r.trace.at)}; tree recomputed by the console</span></h4>
 ${treeSvg(r.tree)}
 <p class="muted">${r.tree.caption}</p>
-${r.tree.notes.map((n) => html`<p class="muted">${n}</p>`)}
-<h4>Change analysis <span class="src">Observed · agent scan trace</span></h4>
+${r.tree.notes.map((n) => html`<p class="muted">${n}</p>`)}`
+      : ""}
+<h4>${processOnly(r.trace) ? "Process analysis" : "Change analysis"} <span class="src">Observed · agent ${processOnly(r.trace) ? "process" : "scan"} trace ${stamp(r.trace.at)}</span></h4>
 <ol class="steps">${r.steps.map((s) => html`<li class="${s.state}"><span class="mark">${STEP_MARK[s.state]}</span> <strong>${s.title}</strong>${s.at ? html` <span class="at">${stamp(s.at)}</span>` : ""}${s.lines.length ? html`<ul>${s.lines.map((l) => html`<li>${l}</li>`)}</ul>` : ""}</li>`)}</ol>`
   : html`<h4>Merkle tree and change analysis</h4><p class="muted">${r.traceNote ?? "Analysis trace no longer kept by the agent."}</p>`}
 </article>`;
@@ -802,8 +1094,8 @@ ${e.incidents.map(incidentHtml)}
 </section>`,
 )}
 <footer>
-<p><strong>Sources.</strong> Incidents, their events and who closed them come from the Security Node (PostgreSQL), through the console's read path. Response steps are the node's audit log entries this console received (it keeps the latest 400 feed entries). Merkle trees and change analyses come from the scan traces the endpoint agent still keeps (the latest 10, cleared by a lab reset); every tree was recomputed by the console from the agent's manifest. Severity follows the node's fixed policy: quarantine for malicious files, changed approved files, unsafe entries and malicious USB devices; suspicious otherwise.</p>
-<p><strong>Limits.</strong> AHPQ is experimental and has not been audited. Quarantine blocks the demo resource; it does not isolate the endpoint from the network. Clean means the lab's rules found nothing, not that a file is proven safe. Lab samples are inert and are never executed.</p>
+<p><strong>Sources.</strong> Incidents, their events and who closed them come from the Security Node (PostgreSQL), through the console's read path. Response steps are the node's audit log entries this console received (it keeps the latest 400 feed entries). Merkle trees and change analyses come from the scan traces the endpoint agent still keeps (the latest 10, cleared by a lab reset); every tree was recomputed by the console from the agent's manifest. Severity follows the node's fixed policy: quarantine for malicious files, changed approved files, unsafe entries, malicious USB devices and malicious behavior detections; suspicious otherwise.</p>
+<p><strong>Limits.</strong> AHPQ is experimental and has not been audited. Quarantine blocks the demo resource; it does not isolate the endpoint from the network. Network isolation after a malicious network detection is simulated: no firewall rule is changed, and a lab process that connects anywhere but the Security Nodes is killed after it connects. Clean means the lab's rules found nothing, not that a file is proven safe. File samples are inert and are never executed; behavior samples are inert lab processes that only sleep, write text files inside the endpoint's lab folder and, for the network samples, connect over loopback only. Behavior detection is EDR-lite: lab rules mapped to MITRE ATT&amp;CK, no kernel sensor; /proc and /proc/net are sampled, so short-lived processes or connections can be missed. Process attribution is limited: a burst or a persistence write is attributed with certainty only when exactly one lab process of the endpoint holds the folder open, otherwise it is inferred or ambiguous and nothing is killed; only this endpoint's marked lab processes are ever reported or signalled.</p>
 <p>Generated without scripts or external resources; safe to print or save as PDF from the browser.</p>
 </footer>
 </body></html>

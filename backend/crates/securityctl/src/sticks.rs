@@ -110,10 +110,14 @@ impl Stick {
     }
 }
 
+/// Momentul fix din continutul stick-ului companiei: aceleasi fisiere la fiecare
+/// conectare, deci aceeasi radacina (`As last seen` nu trebuie sa para schimbat).
+const COMPANY_STAMP: &str = "2026-12-01T09:00:00Z";
+
 fn company() -> Vec<(&'static str, Vec<u8>)> {
     vec![
-        ("docs/presentation-notes.txt", samples::notes()),
-        ("docs/budget-2027.csv", samples::report()),
+        ("docs/presentation-notes.txt", samples::notes_at(COMPANY_STAMP)),
+        ("docs/budget-2027.csv", samples::report_at(COMPANY_STAMP)),
     ]
 }
 
@@ -233,4 +237,19 @@ pub const STICKS: &[Stick] = &[
 #[must_use]
 pub fn find(id: &str) -> Option<&'static Stick> {
     STICKS.iter().find(|s| s.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn company_stick_content_is_the_same_on_every_connect() {
+        let stick = find("company_stick").unwrap();
+        // Doua conectari "la fel", chiar peste granita unei secunde, au aceleasi octeti.
+        let first = stick.files_with(Content::Same);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(first, stick.files_with(Content::Same));
+        assert_ne!(first, stick.files_with(Content::Changed));
+    }
 }

@@ -20,6 +20,7 @@ export const DEVICE_ACTIONS = [
   "tamper",
   "add_file",
   "inject_file",
+  "behavior",
   "usb_insert",
   "usb_eject",
   "usb_trust",
@@ -42,6 +43,12 @@ export type LabWideAction = (typeof LAB_ACTIONS)[number];
 /** Probele inerte din `securityctl` (`crates/securityctl/src/samples.rs`): lista inchisa. */
 export const FILE_SAMPLES = ["report", "notes", "eicar", "invoice_script", "masqueraded_binary"] as const;
 export type FileSample = (typeof FILE_SAMPLES)[number];
+/**
+ * Probele comportamentale (EDR-lite) din `securityctl` (`crates/securityctl/src/behavior.rs`):
+ * lista inchisa. Fiecare ruleaza ca proces copil separat, numai in directorul de laborator al agentului.
+ */
+export const BEHAVIOR_SAMPLES = ["ransomware", "dropper", "doc_macro", "persistence", "c2_beacon", "beaconing"] as const;
+export type BehaviorSample = (typeof BEHAVIOR_SAMPLES)[number];
 /** Stick-urile simulate din `securityctl` (`crates/securityctl/src/sticks.rs`): lista inchisa. */
 export const STICKS = ["company_stick", "unknown_stick", "partner_stick", "infected_stick", "badusb"] as const;
 export type StickId = (typeof STICKS)[number];
@@ -54,8 +61,9 @@ export const USB_CONTENTS = ["same", "changed", "infected"] as const;
 export type UsbContent = (typeof USB_CONTENTS)[number];
 
 export type LabAction =
-  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
+  | { action: Exclude<DeviceAction, "usb" | "url" | "inject_file" | "behavior" | "usb_insert" | "usb_eject" | "usb_trust">; device: string }
   | { action: "inject_file"; device: string; sample: FileSample }
+  | { action: "behavior"; device: string; sample: BehaviorSample }
   | { action: "usb_insert"; device: string; stick: StickId; content?: UsbContent }
   | { action: "usb_eject" | "usb_trust"; device: string; stick: StickId }
   | { action: "usb"; device: string; fixture: "unknown" | "allowed" }
@@ -96,6 +104,12 @@ export function parseAction(body: unknown, lab: Pick<Lab, "agents" | "nodes">): 
     if (!isOneOf(FILE_SAMPLES, b.sample)) return { ok: false, error: "unknown sample" };
     if (b.fixture !== undefined || b.url !== undefined) return { ok: false, error: "unexpected field for this action" };
     return { ok: true, value: { action: "inject_file", device, sample: b.sample } };
+  }
+  if (b.action === "behavior") {
+    if (!isOneOf(BEHAVIOR_SAMPLES, b.sample)) return { ok: false, error: "unknown behavior sample" };
+    if (b.fixture !== undefined || b.url !== undefined || b.stick !== undefined || b.content !== undefined)
+      return { ok: false, error: "unexpected field for this action" };
+    return { ok: true, value: { action: "behavior", device, sample: b.sample } };
   }
   if (b.sample !== undefined) return { ok: false, error: "unexpected field 'sample'" };
   if (b.action === "usb_insert" || b.action === "usb_eject" || b.action === "usb_trust") {
@@ -187,6 +201,55 @@ export function usbMessage(device: string, data: unknown): string | undefined {
   const who = r.known ? "known device" : "new device";
   const how = r.fast_path ? "same content as the verified copy, files not analysed again" : "every file analysed";
   return `${label}: ${r.verdict ?? "not analysed"} · ${who} · ${how}${!r.known && r.verdict === "clean" ? " · not trusted yet" : ""}`;
+}
+
+/** Raspunsul `securityctl lab behavior`, intr-o fraza pentru consola. */
+export function behaviorMessage(data: unknown): string | undefined {
+  const d = data as
+    | {
+        sample?: string;
+        pid?: number;
+        process?: string;
+        exit?: number | null;
+        signal?: number | null;
+        killed_by_agent?: boolean;
+        result?: {
+          // Proba terminata: lista fisierelor criptate si nota.
+          encrypted?: unknown[];
+          note?: string | null;
+          // Proba oprita de agent (SIGKILL): numai randurile de progres scrise pana atunci.
+          progress?: unknown[];
+          stopped?: string;
+          beacon?: { destination?: string; outcome?: string } | null;
+        } | null;
+      }
+    | undefined;
+  if (!d?.sample || typeof d.pid !== "number") return undefined;
+  const head = `${d.sample} sample ran as process ${d.pid} (${d.process ?? "lab sample"})`;
+  const end = d.killed_by_agent
+    ? "killed by the agent (SIGKILL) while it ran"
+    : typeof d.signal === "number"
+      ? `ended by signal ${d.signal}`
+      : `exit ${d.exit ?? "?"}`;
+  if (d.sample === "ransomware") {
+    const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
+    if (Array.isArray(d.result?.encrypted)) {
+      const note = d.result.note ? `, ${d.result.note} written` : "";
+      return `${head}: ${files(d.result.encrypted.length)} encrypted${note}; ${end}. The agent judges the burst.`;
+    }
+    // Oprita la jumatate: securityctl intoarce numai progresul (`{ progress, stopped }`).
+    const done = Array.isArray(d.result?.progress)
+      ? d.result.progress.filter((p) => !!p && typeof p === "object" && "encrypted" in p).length
+      : 0;
+    if (d.killed_by_agent) return `${head}: killed by the agent (SIGKILL) after ${files(done)} encrypted, before the ransom note. The agent judges the burst.`;
+    return `${head}: ${files(done)} encrypted; ${end}. The agent judges the burst.`;
+  }
+  const beacon = d.result?.beacon;
+  if ((d.sample === "c2_beacon" || d.sample === "beaconing") && beacon?.destination) {
+    // Probele de retea: proba iese dupa ce porneste beacon-ul; rezultatul lui spune ce a facut agentul.
+    return `${head}: beacon to ${beacon.destination} (loopback, inert) ${beacon.outcome ?? "started"}. The agent judges the connections.`;
+  }
+  return `${head}; ${end}. The agent judges what the process does.`;
 }
 
 /** Operatiile folosite de `repair`, injectate pentru teste. */
@@ -290,6 +353,11 @@ export async function runAction(lab: Lab, a: LabAction): Promise<ActionResult> {
         return done(await securityctl(lab, ["lab", "add-file", "--agent", a.device]));
       case "inject_file":
         return done(await securityctl(lab, ["lab", "inject-file", "--agent", a.device, "--sample", a.sample]));
+      case "behavior": {
+        // Proba ruleaza ca proces separat, pornit de `securityctl`, numai in directorul agentului.
+        const r = await securityctl(lab, ["lab", "behavior", "--agent", a.device, "--sample", a.sample], 60_000);
+        return done({ ...r, message: (r.ok && behaviorMessage(r.data)) || r.message });
+      }
       case "usb_insert": {
         // Fara `content`: un dispozitiv nou. Cu `content`: un dispozitiv cunoscut (verificat de `securityctl`).
         const args = a.content

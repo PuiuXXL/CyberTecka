@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAction, repairDevice, usbMessage, type RepairIo } from "./actions.ts";
+import { behaviorMessage, parseAction, repairDevice, usbMessage, type RepairIo } from "./actions.ts";
 import { sameOrigin, tokenMatches } from "./adminBridge.ts";
 
 const lab = {
@@ -9,6 +9,94 @@ const lab = {
   ],
   nodes: [{ name: "node-a", listen: "127.0.0.1:7401", socket: "/x/node-a.sock" }],
 };
+
+describe("behavior samples (EDR-lite): closed list, lab targets only", () => {
+  it("accepts the six behavior samples for a lab agent", () => {
+    for (const sample of ["ransomware", "dropper", "doc_macro", "persistence", "c2_beacon", "beaconing"])
+      expect(parseAction({ action: "behavior", device: "a1", sample }, lab)).toEqual({
+        ok: true,
+        value: { action: "behavior", device: "a1", sample },
+      });
+  });
+
+  it("refuses unknown samples, other targets and extra fields", () => {
+    for (const sample of ["wiper", "", undefined, null, "ransomware --dir /", "../ransomware", ["ransomware"], "Dropper", "doc-macro", "persistence;sh", "kill", "c2-beacon", "c2_beacon --role beacon", "net_release"])
+      expect(parseAction({ action: "behavior", device: "a1", sample }, lab)).toEqual({ ok: false, error: "unknown behavior sample" });
+    expect(parseAction({ action: "behavior", device: "a9", sample: "ransomware" }, lab)).toEqual({ ok: false, error: "unknown device" });
+    expect(parseAction({ action: "behavior", device: "a1", sample: "ransomware", url: "x" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "behavior", device: "a1", sample: "ransomware", stick: "badusb" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "behavior", device: "a1", sample: "ransomware", dir: "/home" }, lab)).toEqual({ ok: false, error: "unknown field 'dir'" });
+    expect(parseAction({ action: "behavior", device: "a1", sample: "ransomware", node: "node-a" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "behavior", device: "a1", sample: "dropper", pid: 1 }, lab)).toEqual({ ok: false, error: "unknown field 'pid'" });
+    expect(parseAction({ action: "behavior", device: "a1", sample: "persistence", content: "same" }, lab).ok).toBe(false);
+    // Nicio actiune de oprire manuala a unui proces din consola: numai Repair problem.
+    for (const action of ["kill", "kill_process", "remove_persistence"]) expect(parseAction({ action, device: "a1" }, lab)).toEqual({ ok: false, error: "unknown action" });
+    // Proba de fisier si proba comportamentala nu se amesteca.
+    expect(parseAction({ action: "inject_file", device: "a1", sample: "ransomware" }, lab).ok).toBe(false);
+    expect(parseAction({ action: "behavior", device: "a1", sample: "eicar" }, lab).ok).toBe(false);
+  });
+
+  it("summarises the securityctl answer without inventing values", () => {
+    // Formele reale din `securityctl lab behavior` (crates/securityctl/src/behavior.rs).
+    const step = (from: string) => ({ from, to: `${from}.locked`, bytes: 1044 });
+    const completed = {
+      agent: "a1",
+      sample: "ransomware",
+      mitre: "T1486",
+      expected: "malicious",
+      pid: 4242,
+      process: "cybertecka-lab-sample",
+      cwd: "/lab/.demo/agents/a1",
+      exit: 0,
+      signal: null,
+      killed_by_agent: false,
+      duration_ms: 3700,
+      result: {
+        endpoint: "a1",
+        encrypted: [step("README.txt"), step("config/app.conf"), step("data/records.csv")],
+        skipped: [],
+        note: "README_DECRYPT.txt",
+        key: "random AES-256 key, never stored",
+      },
+    };
+    expect(behaviorMessage(completed)).toBe(
+      "ransomware sample ran as process 4242 (cybertecka-lab-sample): 3 files encrypted, README_DECRYPT.txt written; exit 0. The agent judges the burst.",
+    );
+    // Oprita de agent: securityctl nu are `result` de la copil, numai progresul pana la SIGKILL.
+    const killed = {
+      ...completed,
+      exit: null,
+      signal: 9,
+      killed_by_agent: true,
+      duration_ms: 2600,
+      result: {
+        progress: [{ encrypted: step("README.txt") }, { encrypted: step("config/app.conf") }],
+        stopped: "killed with SIGKILL after 2 steps",
+      },
+    };
+    expect(behaviorMessage(killed)).toBe(
+      "ransomware sample ran as process 4242 (cybertecka-lab-sample): killed by the agent (SIGKILL) after 2 files encrypted, before the ransom note. The agent judges the burst.",
+    );
+    expect(behaviorMessage({ ...killed, result: { progress: [], stopped: "killed with SIGKILL after 0 steps" } })).toContain("after 0 files encrypted");
+    expect(behaviorMessage({ sample: "doc_macro", pid: 77, process: "cybertecka-lab-sample", exit: 0, killed_by_agent: false, result: null })).toBe(
+      "doc_macro sample ran as process 77 (cybertecka-lab-sample); exit 0. The agent judges what the process does.",
+    );
+    expect(
+      behaviorMessage({
+        sample: "c2_beacon",
+        pid: 90,
+        process: "cybertecka-lab-sample",
+        exit: 0,
+        result: { beacon: { destination: "127.0.0.66:47444", outcome: "killed with SIGKILL after 1.1 s" } },
+      }),
+    ).toBe("c2_beacon sample ran as process 90 (cybertecka-lab-sample): beacon to 127.0.0.66:47444 (loopback, inert) killed with SIGKILL after 1.1 s. The agent judges the connections.");
+    expect(behaviorMessage({ sample: "beaconing", pid: 91, exit: 0, result: { beacon: null } })).toBe(
+      "beaconing sample ran as process 91 (lab sample); exit 0. The agent judges what the process does.",
+    );
+    expect(behaviorMessage({ sample: "ransomware" })).toBeUndefined();
+    expect(behaviorMessage(undefined)).toBeUndefined();
+  });
+});
 
 describe("parseAction: closed list, lab targets only", () => {
   it("accepts device actions for enrolled lab agents", () => {

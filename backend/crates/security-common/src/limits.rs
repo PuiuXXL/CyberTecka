@@ -34,6 +34,17 @@ pub const MAX_REPORTED_CHANGES: usize = 64;
 pub const MAX_TEXT: usize = 512;
 /// Verificarile raportate pentru un fisier analizat.
 pub const MAX_SCAN_CHECKS: usize = 32;
+/// Detectie comportamentala (EDR-lite): dovezi raportate intr-un eveniment.
+pub const MAX_BEHAVIOR_EVIDENCE: usize = 16;
+/// Detectie comportamentala: actiunile locale ale agentului raportate.
+pub const MAX_BEHAVIOR_RESPONSE: usize = 8;
+/// Detectie comportamentala: tehnici MITRE ATT&CK.
+pub const MAX_BEHAVIOR_MITRE: usize = 8;
+/// Detectie comportamentala: stramosii procesului atribuit (faza 2).
+pub const MAX_BEHAVIOR_LINEAGE: usize = 4;
+/// Detectie comportamentala: dimensiunea maxima a evenimentului serializat,
+/// impusa la creare (sub [`MAX_MESSAGE`], cu loc pentru envelope).
+pub const MAX_BEHAVIOR_EVENT: usize = 32 * 1024;
 
 /// Snapshot: fisiere regulate maxime.
 pub const MAX_FILES: usize = 1000;

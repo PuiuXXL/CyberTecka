@@ -79,9 +79,11 @@ export const QuarantineNode = memo(function QuarantineNode() {
       <Card icon={<ShieldAlert />} title="Access blocked" tone={held.length ? tone : undefined} inert>
         {held.length ? (
           <>
-            <span className="font-medium" style={{ color: TONE[tone].hex }} title={held.map((device) => `${device.name} (${STATE_META[device.state].label.toLowerCase()})`).join(", ")}>{held.map((device) => device.name).join(", ")}</span>
+            <span className="font-medium" style={{ color: TONE[tone].hex }} title={held.map((device) => `${device.name} (${STATE_META[device.state].label.toLowerCase()}${device.netIsolatedSince !== undefined ? ", network isolated" : ""})`).join(", ")}>{held.map((device) => device.name).join(", ")}</span>
             <Sep />
-            <span>resource access denied</span>
+            <span>
+              resource access denied{held.some((device) => device.netIsolatedSince !== undefined) ? " · network isolated" : ""}
+            </span>
           </>
         ) : (
           <span>No incident restrictions</span>

@@ -5,7 +5,12 @@
 //!    extensia dubla, extensiile permise pe director, semnatura continutului
 //!    fata de extensie, continut executabil unde nu este asteptat;
 //! 2. reputatia SHA-256 dintr-o lista locala, fara retea;
-//! 3. reguli YARA (YARA-X), cu severitatea si tehnica MITRE ATT&CK din `meta`.
+//! 3. reguli YARA (YARA-X), cu severitatea si tehnica MITRE ATT&CK din `meta`;
+//! 4. continutul: entropia Shannon a octetilor. Peste [`ENTROPY_THRESHOLD`] biti
+//!    pe octet, pe cel putin [`ENTROPY_MIN_BYTES`], fara semnatura unui format
+//!    comprimat sau media (lista din [`container_signature`]), continutul pare
+//!    criptat: `suspicious`. Sub dimensiunea minima estimarea nu are sens (n
+//!    octeti aleatori au o entropie empirica mult sub 8), deci nu se judeca.
 //!
 //! Verdictul este cea mai mare severitate a verificarilor esuate. Analiza nu
 //! executa nimic si nu trimite fisiere in afara agentului. `clean` inseamna
@@ -81,6 +86,101 @@ pub struct Report {
     pub verdict: FileVerdict,
     /// Verificarile, in ordinea etapelor.
     pub checks: Vec<ScanCheck>,
+    /// Entropia continutului (folosita si de regula comportamentala de ransomware).
+    pub entropy: Option<Entropy>,
+}
+
+/// Pragul entropiei peste care un continut pare criptat, in biti pe octet.
+pub const ENTROPY_THRESHOLD: f64 = 7.2;
+/// Sub atatia octeti entropia nu se judeca: 256 de octeti aleatori au in medie
+/// o entropie empirica de numai ~7,2 biti pe octet (chiar pragul); la 512 media
+/// este ~7,6, iar minimul in 2000 de incercari a fost ~7,5.
+pub const ENTROPY_MIN_BYTES: usize = 512;
+
+/// Entropia Shannon a octetilor, in biti pe octet (0 pentru un continut gol).
+#[must_use]
+pub fn shannon_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[usize::from(b)] += 1;
+    }
+    let n = data.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Semnaturile (magic bytes) formatelor comprimate sau media, al caror continut
+/// este in mod normal aproape aleator: nu sunt judecate dupa entropie. O
+/// semnatura este o pretentie: un atacator o poate imita; lista reduce alarmele
+/// false pe arhive si imagini, nu dovedeste formatul.
+#[must_use]
+pub fn container_signature(data: &[u8]) -> Option<&'static str> {
+    const PREFIX: &[(&[u8], &str)] = &[
+        (b"PK\x03\x04", "ZIP archive (also DOCX, XLSX, ODT, JAR)"),
+        (b"PK\x05\x06", "empty ZIP archive"),
+        (b"PK\x07\x08", "spanned ZIP archive"),
+        (b"\x1f\x8b", "gzip"),
+        (b"BZh", "bzip2"),
+        (b"\xfd7zXZ\x00", "xz"),
+        (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
+        (b"\x28\xb5\x2f\xfd", "Zstandard"),
+        (b"Rar!\x1a\x07", "RAR archive"),
+        (b"\x89PNG\r\n\x1a\n", "PNG image"),
+        (b"\xff\xd8\xff", "JPEG image"),
+        (b"GIF87a", "GIF image"),
+        (b"GIF89a", "GIF image"),
+        (b"%PDF-", "PDF document"),
+        (b"OggS", "Ogg media"),
+        (b"fLaC", "FLAC audio"),
+        (b"ID3", "MP3 audio"),
+    ];
+    if let Some((_, name)) = PREFIX.iter().find(|(m, _)| data.starts_with(m)) {
+        return Some(name);
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("WebP image");
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return Some("MP4/MOV media");
+    }
+    None
+}
+
+/// Ce s-a masurat despre continut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Entropy {
+    /// Biti pe octet.
+    pub bits: f64,
+    /// Octeti masurati.
+    pub size: usize,
+    /// Semnatura care scuteste continutul de judecata.
+    pub container: Option<&'static str>,
+    /// Continutul pare criptat: peste prag, destul de mare, fara semnatura scutita.
+    pub encrypted: bool,
+}
+
+impl Entropy {
+    /// Masoara un continut.
+    #[must_use]
+    pub fn measure(data: &[u8]) -> Self {
+        let bits = shannon_entropy(data);
+        let container = container_signature(data);
+        Self {
+            bits,
+            size: data.len(),
+            container,
+            encrypted: data.len() >= ENTROPY_MIN_BYTES && container.is_none() && bits > ENTROPY_THRESHOLD,
+        }
+    }
 }
 
 /// Analizorul: politica de fisiere, lista de hash-uri si regulile compilate.
@@ -195,6 +295,35 @@ pub(crate) fn check(
     }
 }
 
+/// Verificarea entropiei: un continut care pare criptat este `suspicious`.
+/// Tehnica ATT&CK nu se atribuie aici: un singur fisier criptat poate fi si o
+/// arhiva legitima; T1486 il atribuie numai regula de comportament (valul).
+fn entropy_check(e: &Entropy) -> ScanCheck {
+    let measured = format!("{:.2} bits/byte over {} bytes", e.bits, e.size);
+    let detail = if e.size < ENTROPY_MIN_BYTES {
+        format!("{measured}: too small to judge (under {ENTROPY_MIN_BYTES} bytes)")
+    } else if let Some(sig) = e.container {
+        format!("{measured}; {sig} signature: compressed data is expected to look random")
+    } else if e.encrypted {
+        format!("{measured} (threshold {ENTROPY_THRESHOLD}) with no compressed or media signature: looks encrypted")
+    } else {
+        format!("{measured} (threshold {ENTROPY_THRESHOLD})")
+    };
+    check(
+        ScanStage::Content,
+        "content.entropy",
+        "Content does not look encrypted",
+        !e.encrypted,
+        FileVerdict::Suspicious,
+        format!(
+            "Shannon entropy of the content (lab heuristic: above {ENTROPY_THRESHOLD} bits/byte over at least \
+             {ENTROPY_MIN_BYTES} bytes; compressed and media formats exempted by their signature)"
+        ),
+        None,
+        Some(detail),
+    )
+}
+
 fn config_err(what: &str, e: impl std::fmt::Display) -> AgentError {
     AgentError::Protocol(format!("scan configuration {what}: {e}"))
 }
@@ -263,7 +392,9 @@ impl Scanner {
 
     fn scan_in(&self, path: &str, data: &[u8], media: bool) -> Report {
         let sha256 = Hex32(file_hash(data));
+        let entropy = Entropy::measure(data);
         let mut checks = self.owasp(path, data, media);
+        checks.push(entropy_check(&entropy));
         checks.push(self.hash_check(&sha256));
         checks.extend(self.yara(data));
         checks.truncate(MAX_SCAN_CHECKS);
@@ -277,6 +408,7 @@ impl Scanner {
             sha256,
             verdict,
             checks,
+            entropy: Some(entropy),
         }
     }
 
@@ -577,6 +709,96 @@ mod tests {
                 && f.contains(&"owasp.executable_content")
                 && f.contains(&"yara.ELF_Packed_UPX")
         );
+    }
+
+    /// Octeti pseudo-aleatori deterministi (xorshift64*), ca ciphertext-ul unei probe.
+    fn random(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+            })
+            .collect()
+    }
+
+    fn entropy_of(r: &Report) -> &ScanCheck {
+        r.checks.iter().find(|c| c.id == "content.entropy").unwrap()
+    }
+
+    #[test]
+    fn entropy_measures_bits_per_byte() {
+        assert_eq!(shannon_entropy(b""), 0.0);
+        assert_eq!(shannon_entropy(b"aaaa"), 0.0);
+        assert!((shannon_entropy(b"abab") - 1.0).abs() < 1e-9);
+        let all: Vec<u8> = (0..=255).collect();
+        assert!((shannon_entropy(&all) - 8.0).abs() < 1e-9);
+        // Text obisnuit sta mult sub prag, chiar si lung.
+        let text = "region,quarter,revenue_eur,orders\nnorth,2026-Q4,120400,311\n".repeat(40);
+        assert!(shannon_entropy(text.as_bytes()) < 5.5);
+        // Octeti aleatori: peste prag de la dimensiunea minima in sus.
+        for (n, seed) in [(ENTROPY_MIN_BYTES, 1), (621, 2), (4096, 3), (65_536, 4)] {
+            let e = Entropy::measure(&random(n, seed));
+            assert!(e.encrypted, "{n} random bytes: {:.3} bits/byte", e.bits);
+        }
+    }
+
+    #[test]
+    fn encrypted_looking_files_are_suspicious_but_small_or_compressed_ones_are_not() {
+        let s = scanner();
+        // Copia criptata a unui fisier (cum o scrie proba de ransomware): suspicious.
+        let r = s.scan("data/records.csv.locked", &random(621, 7));
+        assert_eq!(r.verdict, FileVerdict::Suspicious, "{:?}", failed(&r));
+        let c = entropy_of(&r);
+        assert!(!c.passed && c.stage == ScanStage::Content && c.mitre.is_none());
+        assert!(c.detail.as_deref().unwrap().contains("looks encrypted"));
+        assert!(r.entropy.unwrap().encrypted);
+        // Aceiasi octeti cu extensie permisa: tot suspicious, numai din cauza entropiei.
+        let r = s.scan("data/notes.txt", &random(2048, 8));
+        assert_eq!(failed(&r), vec!["owasp.signature", "content.entropy"]);
+        // Prea mic pentru o estimare: nu se judeca.
+        let r = s.scan("data/blob.txt", &random(ENTROPY_MIN_BYTES - 1, 9));
+        assert!(entropy_of(&r).passed);
+        assert!(entropy_of(&r).detail.as_deref().unwrap().contains("too small"));
+        // Formate comprimate sau media: aleatoare prin natura lor, scutite dupa semnatura.
+        for (name, magic) in [
+            ("data/archive.zip", &b"PK\x03\x04"[..]),
+            ("data/photo.png", &b"\x89PNG\r\n\x1a\n"[..]),
+            ("data/photo.jpg", &b"\xff\xd8\xff\xe0"[..]),
+            ("data/logs.gz", &b"\x1f\x8b\x08\x00"[..]),
+            ("data/report.pdf", &b"%PDF-1.7\n"[..]),
+        ] {
+            let mut data = magic.to_vec();
+            data.extend(random(4096, 10));
+            let r = s.scan(name, &data);
+            let c = entropy_of(&r);
+            assert!(c.passed, "{name}: {:?}", c.detail);
+            assert!(c.detail.as_deref().unwrap().contains("signature"), "{name}");
+        }
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        webp.extend(random(1024, 11));
+        assert_eq!(container_signature(&webp), Some("WebP image"));
+        let mut mp4 = b"\0\0\0\x20ftypisom".to_vec();
+        mp4.extend(random(1024, 12));
+        assert_eq!(container_signature(&mp4), Some("MP4/MOV media"));
+        // Fisierele normale ale laboratorului trec verificarea.
+        let r = s.scan("data/q4-report.csv", b"region,revenue\nnorth,120\nsouth,95\n");
+        assert!(entropy_of(&r).passed);
+    }
+
+    #[test]
+    fn ransom_note_text_matches_the_yara_rule() {
+        let note = b"YOUR FILES HAVE BEEN ENCRYPTED\nTo get the decryption key, contact recover@ransom-lab.invalid\n\
+            and pay in bitcoin.\n";
+        let r = scanner().scan("README_DECRYPT.txt", note);
+        assert_eq!(r.verdict, FileVerdict::Suspicious, "{:?}", failed(&r));
+        let c = r.checks.iter().find(|c| c.id == "yara.Ransom_Note").unwrap();
+        assert_eq!(c.mitre.as_deref(), Some("T1486"));
+        // Un text care doar mentioneaza criptarea nu este o nota.
+        let r = scanner().scan("data/notes.txt", b"We encrypted the backups with the new key.\n");
+        assert_eq!(r.verdict, FileVerdict::Clean, "{:?}", failed(&r));
     }
 
     #[test]

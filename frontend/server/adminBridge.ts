@@ -5,7 +5,8 @@
 //   GET  /api/live/session            token-ul sesiunii + topologia laboratorului
 //   GET  /api/live/status             starea dispozitivelor, nodurilor si agentilor
 //   GET  /api/live/detail?device=a1   conexiune, baseline, incidente, restaurare, manifest observat,
-//                                     urmele scanarilor agentului (rationamentul redat pas cu pas)
+//                                     urmele scanarilor agentului (rationamentul redat pas cu pas),
+//                                     inventarul hardware si tabelul proceselor de laborator
 //   GET  /api/live/commands?device=a1 comenzile persistate
 //   GET  /api/live/stream             SSE: jurnalul de audit si telemetria reala, cu cursoare
 //   POST /api/live/action             o actiune de laborator din lista inchisa (`actions.ts`)
@@ -92,7 +93,7 @@ async function status(lab: Lab) {
 
 async function detail(lab: Lab, device: string) {
   const agent = lab.agents.find((a) => a.name === device);
-  const [node, manifest, traces, hardware] = await Promise.all([
+  const [node, manifest, traces, hardware, processes] = await Promise.all([
     nodeCall(lab, { op: "detail", device }).then(
       (r) => r.reply,
       (e: Error): Record<string, unknown> => ({ result: "refused", message: e.message }),
@@ -120,9 +121,16 @@ async function detail(lab: Lab, device: string) {
           () => null,
         )
       : Promise.resolve(null),
+    // Procesele de laborator ale endpoint-ului (numai cele marcate cu numele lui), cu detectiile si oprirea lor.
+    agent
+      ? call(agent.socket, { op: "processes" }, 2_000).then(
+          (r) => (r.result === "processes" && r.table && typeof r.table === "object" ? r.table : null),
+          () => null,
+        )
+      : Promise.resolve(null),
   ]);
-  if (node.result !== "detail") return { detail: null, error: String(node.message ?? "unavailable"), observed: manifest, traces, hardware };
-  return { detail: node.detail, observed: manifest, traces, hardware };
+  if (node.result !== "detail") return { detail: null, error: String(node.message ?? "unavailable"), observed: manifest, traces, hardware, processes };
+  return { detail: node.detail, observed: manifest, traces, hardware, processes };
 }
 
 function readBody(req: IncomingMessage): Promise<unknown> {

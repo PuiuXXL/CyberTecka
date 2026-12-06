@@ -187,6 +187,24 @@ fn heartbeat(root: Option<Hex32>) -> Heartbeat {
         dropped_events: 0,
         ahpq_epoch: 0,
         usb_lockdown: false,
+        flagged_processes: 0,
+        persistence_pending: 0,
+        net_isolated: false,
+        net_isolation: None,
+    }
+}
+
+/// Un heartbeat al unui agent care aplica izolarea legata de `event_id`.
+fn isolated_heartbeat(root: Option<Hex32>, event_id: Uuid, queue_depth: u64) -> Heartbeat {
+    Heartbeat {
+        queue_depth,
+        net_isolated: true,
+        net_isolation: Some(security_common::msg::IsolationRef {
+            event_id,
+            since: chrono::Utc::now() - chrono::TimeDelta::seconds(30),
+            rule_id: "c2_connection".into(),
+        }),
+        ..heartbeat(root)
     }
 }
 
@@ -1327,4 +1345,812 @@ async fn usb_trust_and_lockdown_are_decided_by_the_node() {
         .await,
         0
     );
+}
+
+// --- Politica v5: detectii comportamentale (EDR-lite) ------------------------
+
+fn behavior(verdict: security_common::msg::BehaviorVerdict, paths: &[&str]) -> SecurityEvent {
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: security_common::msg::BehaviorDraft {
+            rule_id: "ransomware".into(),
+            title: "Ransomware behavior: files encrypted in a burst".into(),
+            mitre: vec!["T1486".into()],
+            verdict,
+            evidence: vec!["3 existing files rewritten, renamed or deleted, seen in one scan".into()],
+            paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            process: None,
+            lineage: vec![],
+            response: vec!["process attribution: not available in Phase 1".into()],
+        }
+        .into_event()
+        .unwrap(),
+    }
+}
+
+fn file_scan(path: &str, data: &[u8], verdict: FileVerdict) -> SecurityEvent {
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: EventKind::FileScan {
+            path: path.into(),
+            change: security_common::merkle::ChangeKind::Added,
+            size: data.len() as u64,
+            sha256: Hex32(file_hash(data)),
+            verdict,
+            checks: vec![],
+            contained: verdict != FileVerdict::Clean,
+            ruleset: "test".into(),
+        },
+    }
+}
+
+/// Dispozitiv cu baseline aprobat (`app.conf`), `trusted`.
+async fn trusted_device(st: &Arc<NodeState>, db: &PgPool, ca: &LabCa) -> (Uuid, String, Fence) {
+    let (id, name, creds) = enroll(st, ca).await;
+    let f = lease(db, id, &creds, "node-a").await;
+    let (sid, root) = upload(db, &f, &[("app.conf", b"clean")]).await;
+    admin_ok(
+        st,
+        NodeRequest::ApproveBaseline {
+            device: name.clone(),
+            snapshot_id: sid,
+            expected_root: root,
+        },
+    )
+    .await;
+    store::record_heartbeat(db, &f, &heartbeat(Some(root))).await.unwrap();
+    assert_eq!(state_of(db, id).await, "trusted");
+    (id, name, f)
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn behavior_detection_opens_one_incident_and_absorbs_its_files() {
+    use security_common::msg::BehaviorVerdict;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, f) = trusted_device(&st, &db, &ca).await;
+    let open = "SELECT count(*) FROM incidents WHERE device_id = $1 AND resolved_at IS NULL";
+
+    let burst = behavior(
+        BehaviorVerdict::Malicious,
+        &["app.conf", "app.conf.locked", "README_DECRYPT.txt"],
+    );
+    assert!(store::record_event(&db, &f, chrono::Utc::now(), &burst).await.unwrap());
+    assert_eq!(state_of(&db, id).await, "quarantined");
+    let kind: String = sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND event_id = $2")
+        .bind(id)
+        .bind(burst.event_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kind, "behavior_ransomware");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM commands WHERE device_id = $1 AND action->>'action' = 'quarantine'",
+            id
+        )
+        .await,
+        1
+    );
+    // Analizele si integritatea fisierelor numite: aceeasi detectie, fara incidente noi.
+    for ev in [
+        file_scan("app.conf.locked", b"\x00encrypted", FileVerdict::Suspicious),
+        file_scan(
+            "README_DECRYPT.txt",
+            b"YOUR FILES HAVE BEEN ENCRYPTED",
+            FileVerdict::Suspicious,
+        ),
+        SecurityEvent {
+            event_id: Uuid::new_v4(),
+            event: EventKind::FileIntegrity {
+                root: Hex32([5; 32]),
+                changes: vec![security_common::merkle::FileChange {
+                    path: "app.conf".into(),
+                    change: security_common::merkle::ChangeKind::Removed,
+                }],
+                truncated: false,
+            },
+        },
+    ] {
+        assert!(store::record_event(&db, &f, chrono::Utc::now(), &ev).await.unwrap());
+    }
+    assert_eq!(count(&db, open, id).await, 1, "one attack, one incident");
+    // Faza 2: un val lent, vazut in doua scanari. Prima deschide incidentele obisnuite
+    // (fisierul criptat, originalul aprobat sters); detectia de dupa le inchide ca parte a ei.
+    let (id2, _, f2) = trusted_device(&st, &db, &ca).await;
+    for ev in [
+        file_scan("other.csv", b"x", FileVerdict::Suspicious),
+        file_scan("app.conf.locked", b"\x00encrypted", FileVerdict::Malicious),
+        SecurityEvent {
+            event_id: Uuid::new_v4(),
+            event: EventKind::FileIntegrity {
+                root: Hex32([6; 32]),
+                changes: vec![security_common::merkle::FileChange {
+                    path: "app.conf".into(),
+                    change: security_common::merkle::ChangeKind::Removed,
+                }],
+                truncated: false,
+            },
+        },
+    ] {
+        store::record_event(&db, &f2, chrono::Utc::now(), &ev).await.unwrap();
+    }
+    assert_eq!(count(&db, open, id2).await, 3);
+    let late = behavior(BehaviorVerdict::Malicious, &["app.conf", "app.conf.locked"]);
+    store::record_event(&db, &f2, chrono::Utc::now(), &late).await.unwrap();
+    let kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND resolved_at IS NULL ORDER BY kind")
+            .bind(id2)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    // Fisierul nenumit (`other.csv`) isi pastreaza incidentul; `malware_detected` si
+    // `unapproved_change` (fisierele numite) fac parte din detectie.
+    assert_eq!(kinds, ["behavior_ransomware", "suspicious_file"]);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM incidents WHERE device_id = $1 AND resolved_by LIKE 'policy v5: folded into%'",
+            id2
+        )
+        .await,
+        2
+    );
+    assert_eq!(state_of(&db, id2).await, "quarantined");
+    // Un fisier nenumit de detectie deschide incidentul lui obisnuit.
+    let other = file_scan("dropper.sh", b"#!/bin/sh\n", FileVerdict::Malicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &other).await.unwrap();
+    assert_eq!(count(&db, open, id).await, 2);
+    // Detaliul expune detectia (numai citire) si incidentul cu evenimentul lui.
+    match admin::handle(Arc::clone(&st), NodeRequest::Detail { device: name.clone() }).await {
+        NodeResponse::Detail { detail } => {
+            assert_eq!(detail.behaviors.len(), 1);
+            assert_eq!(detail.behaviors[0].event["rule_id"], "ransomware");
+            assert_eq!(detail.behaviors[0].event["verdict"], "malicious");
+            let i = detail
+                .incidents
+                .iter()
+                .find(|i| i.kind == "behavior_ransomware")
+                .unwrap();
+            assert_eq!(i.event["mitre"][0], "T1486");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Repararea urmeaza drumul carantinei: restaurare verificata, sesiune noua, remediere.
+    let r = admin::handle(Arc::clone(&st), NodeRequest::Reintegrate { device: name.clone() }).await;
+    assert!(
+        matches!(&r, NodeResponse::Refused { message } if message.contains("restore")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn files_named_by_a_behavior_detection_are_never_auto_approved() {
+    use security_common::msg::BehaviorVerdict;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, f) = trusted_device(&st, &db, &ca).await;
+    let note: &[u8] = b"recover your files: contact x@y.invalid";
+    let report: &[u8] = b"region,revenue\nnorth,1\n";
+    let suspicious = behavior(BehaviorVerdict::Suspicious, &["README_DECRYPT.txt"]);
+    store::record_event(&db, &f, chrono::Utc::now(), &suspicious)
+        .await
+        .unwrap();
+    assert_eq!(state_of(&db, id).await, "suspicious");
+    // Remediat (aici direct in baza; in laborator: `lab repair`) si din nou trusted.
+    admin_ok(&st, NodeRequest::ResolveIncidents { device: name.clone() }).await;
+    sqlx::query("UPDATE devices SET security_state = 'trusted' WHERE device_id = $1")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    // Analize `clean` pentru doua fisiere noi: politica v3 cere snapshot-uri.
+    for (p, d) in [("README_DECRYPT.txt", note), ("q4-report.csv", report)] {
+        store::record_event(&db, &f, chrono::Utc::now(), &file_scan(p, d, FileVerdict::Clean))
+            .await
+            .unwrap();
+    }
+    let version = |db: PgPool| async move {
+        sqlx::query_scalar::<_, i32>("SELECT max(version) FROM baselines WHERE device_id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    // Fisierul numit de detectie: niciodata aprobat automat, cu motiv auditat.
+    upload(&db, &f, &[("app.conf", b"clean"), ("README_DECRYPT.txt", note)]).await;
+    assert_eq!(version(db.clone()).await, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'baseline_auto_approval_refused'",
+            id
+        )
+        .await,
+        1
+    );
+    // Un fisier curat oarecare: aprobat de politica, ca inainte.
+    upload(&db, &f, &[("app.conf", b"clean"), ("q4-report.csv", report)]).await;
+    assert_eq!(version(db.clone()).await, 2);
+}
+
+// --- EDR-lite faza 2: oprirea proceselor si persistenta, la ordinul nodului ---
+
+fn proc_ref(pid: u32, start_time: u64, name: &str) -> security_common::msg::ProcessRef {
+    security_common::msg::ProcessRef {
+        pid,
+        start_time,
+        exe: Some(format!("/usr/bin/{name}")),
+        exe_sha256: None,
+        cmdline: Some(name.into()),
+        ppid: Some(pid - 1),
+    }
+}
+
+fn process_behavior(rule_id: &str, verdict: security_common::msg::BehaviorVerdict, paths: &[&str]) -> SecurityEvent {
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: security_common::msg::BehaviorDraft {
+            rule_id: rule_id.into(),
+            title: rule_id.into(),
+            mitre: vec!["T1059.004".into()],
+            verdict,
+            evidence: vec!["invoice-viewer started a command shell".into()],
+            paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            process: Some(proc_ref(4242, 777, "sh")),
+            lineage: vec![proc_ref(4241, 700, "invoice-viewer")],
+            response: vec!["local prevention: killed 2 processes".into()],
+        }
+        .into_event()
+        .unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn kill_and_persistence_orders_are_authorized_by_reported_detections() {
+    use security_common::msg::BehaviorVerdict;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, f) = trusted_device(&st, &db, &ca).await;
+    let kill = |pid: u32, start_time: u64| NodeRequest::KillProcess {
+        device: name.clone(),
+        pid,
+        start_time,
+    };
+    // Niciun proces raportat inca: nodul nu ordona oprirea unui PID oarecare.
+    let r = admin::handle(Arc::clone(&st), kill(4241, 700)).await;
+    assert!(
+        matches!(&r, NodeResponse::Refused { message } if message.contains("not reported")),
+        "{r:?}"
+    );
+    let doc = process_behavior("shell_from_document", BehaviorVerdict::Malicious, &[]);
+    assert!(store::record_event(&db, &f, chrono::Utc::now(), &doc).await.unwrap());
+    assert_eq!(state_of(&db, id).await, "quarantined");
+    let kind: String = sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND event_id = $2")
+        .bind(id)
+        .bind(doc.event_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kind, "behavior_shell_from_document");
+    // Acelasi PID cu alt `start_time` (PID reutilizat) sau alt PID: refuz, auditat.
+    for (pid, start) in [(4241, 701), (1, 1), (9999, 700)] {
+        let r = admin::handle(Arc::clone(&st), kill(pid, start)).await;
+        assert!(matches!(r, NodeResponse::Refused { .. }), "{pid}/{start}");
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'process_kill_refused'",
+            id
+        )
+        .await,
+        4
+    );
+    // Vizualizatorul (in `lineage`): comanda persistata, auditata, o singura data.
+    let cid = match admin::handle(Arc::clone(&st), kill(4241, 700)).await {
+        NodeResponse::Done {
+            command_id: Some(c), ..
+        } => c,
+        other => panic!("{other:?}"),
+    };
+    match admin::handle(Arc::clone(&st), kill(4241, 700)).await {
+        NodeResponse::Done { command_id, .. } => assert_eq!(command_id, Some(cid)),
+        other => panic!("{other:?}"),
+    }
+    let due = store::due_commands(&db, &f).await.unwrap();
+    let cmd = due.iter().find(|c| c.command_id == cid).expect("dispatched");
+    assert_eq!(cmd.generation, f.generation);
+    assert_eq!(
+        cmd.action,
+        CommandAction::KillProcess {
+            pid: 4241,
+            start_time: 700,
+            event_id: doc.event_id
+        }
+    );
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: cid,
+            outcome: CommandOutcome::Ok,
+            detail: "killed 1 process with SIGKILL: invoice-viewer (pid 4241)".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let audited: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE device_id = $1 AND action = 'process_killed' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited["pid"], 4241);
+    assert_eq!(audited["outcome"], "acked");
+
+    // Persistenta: numai caile raportate de detectiile `persistence`.
+    let r = admin::handle(Arc::clone(&st), NodeRequest::RemovePersistence { device: name.clone() }).await;
+    assert!(matches!(r, NodeResponse::Refused { .. }), "{r:?}");
+    let persist = process_behavior(
+        "persistence",
+        BehaviorVerdict::Suspicious,
+        &[".bashrc", ".config/autostart/updater.desktop"],
+    );
+    store::record_event(&db, &f, chrono::Utc::now(), &persist)
+        .await
+        .unwrap();
+    let cid = match admin::handle(Arc::clone(&st), NodeRequest::RemovePersistence { device: name.clone() }).await {
+        NodeResponse::Done {
+            command_id: Some(c), ..
+        } => c,
+        other => panic!("{other:?}"),
+    };
+    let (_, action) = pending_usb_command(&db, id, "remove_persistence").await.unwrap();
+    assert_eq!(
+        action,
+        CommandAction::RemovePersistence {
+            event_id: persist.event_id,
+            paths: vec![".bashrc".into(), ".config/autostart/updater.desktop".into()],
+        }
+    );
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: cid,
+            outcome: CommandOutcome::Ok,
+            detail: "2 artifacts moved to the vault".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'persistence_removed'",
+            id
+        )
+        .await,
+        1
+    );
+
+    // Reintegrarea cere ca nimic semnalat sa nu mai ruleze si nicio persistenta sa nu ramana.
+    let mut hb = heartbeat(None);
+    hb.flagged_processes = 1;
+    hb.persistence_pending = 2;
+    store::record_heartbeat(&db, &f, &hb).await.unwrap();
+    let r = admin::handle(Arc::clone(&st), NodeRequest::Reintegrate { device: name.clone() }).await;
+    assert!(
+        matches!(&r, NodeResponse::Refused { message }
+            if message.contains("1 flagged process(es) still running") && message.contains("2 persistence artifact(s)")),
+        "{r:?}"
+    );
+    match admin::handle(Arc::clone(&st), NodeRequest::Status).await {
+        NodeResponse::Status { devices, .. } => {
+            let d = devices.iter().find(|d| d.device_id == id).unwrap();
+            assert_eq!((d.flagged_processes, d.persistence_pending), (Some(1), Some(2)));
+        }
+        other => panic!("{other:?}"),
+    }
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    let r = admin::handle(Arc::clone(&st), NodeRequest::Reintegrate { device: name.clone() }).await;
+    assert!(
+        matches!(&r, NodeResponse::Refused { message } if !message.contains("flagged") && !message.contains("persistence")),
+        "{r:?}"
+    );
+}
+
+// --- EDR-lite, faza 3: izolarea de retea ------------------------------------
+
+fn network_behavior(rule_id: &str, verdict: security_common::msg::BehaviorVerdict) -> SecurityEvent {
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: security_common::msg::BehaviorDraft {
+            rule_id: rule_id.into(),
+            title: rule_id.into(),
+            mitre: vec!["T1071.001".into(), "T1571".into()],
+            verdict,
+            evidence: vec!["cybertecka-beacon (pid 5151) opened tcp 127.0.0.1:50000 -> 127.0.0.66:47444".into()],
+            paths: vec![],
+            process: Some(proc_ref(5151, 900, "cybertecka-beacon")),
+            lineage: vec![proc_ref(5150, 880, "cybertecka-lab-sample")],
+            response: vec!["host network isolation engaged (simulated)".into()],
+        }
+        .into_event()
+        .unwrap(),
+    }
+}
+
+fn net_refused(isolation_event: Uuid) -> SecurityEvent {
+    SecurityEvent {
+        event_id: Uuid::new_v4(),
+        event: EventKind::NetRefused {
+            process: Box::new(proc_ref(6161, 950, "cybertecka-beacon")),
+            proto: "tcp".into(),
+            local: "127.0.0.1:50010".into(),
+            remote: "127.0.0.67:47445".into(),
+            state: "established".into(),
+            isolation_since: chrono::Utc::now(),
+            isolation_event,
+            outcome: "killed".into(),
+            detail: "killed 1 process with SIGKILL: cybertecka-beacon (pid 6161)".into(),
+        },
+    }
+}
+
+async fn isolation_event(db: &PgPool, id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT net_isolation_event FROM devices WHERE device_id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn blockers_of(st: &Arc<NodeState>, name: &str) -> Vec<String> {
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(st), NodeRequest::Detail { device: name.into() }).await
+    else {
+        panic!("detail");
+    };
+    detail.reintegration_blockers.unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn network_isolation_is_recorded_reimposed_and_lifted_only_by_the_node() {
+    use security_common::msg::BehaviorVerdict;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, f) = trusted_device(&st, &db, &ca).await;
+    let refused = |r: NodeResponse| match r {
+        NodeResponse::Refused { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // Un beaconing suspect (destinatie necunoscuta): incident, fara izolare.
+    let beacon = network_behavior("beaconing", BehaviorVerdict::Suspicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &beacon).await.unwrap();
+    assert_eq!(state_of(&db, id).await, "suspicious");
+    assert_eq!(isolation_event(&db, id).await, None);
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::NetRelease { device: name.clone() }).await);
+    assert!(msg.contains("no network isolation"), "{msg}");
+
+    // O conexiune C2: incident `behavior_c2_connection`, carantina, izolarea inregistrata.
+    let c2 = network_behavior("c2_connection", BehaviorVerdict::Malicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &c2).await.unwrap();
+    assert_eq!(state_of(&db, id).await, "quarantined");
+    assert_eq!(isolation_event(&db, id).await, Some(c2.event_id));
+    let kind: String = sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND event_id = $2")
+        .bind(id)
+        .bind(c2.event_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kind, "behavior_c2_connection");
+    // O a doua detectie nu muta izolarea (prima ramane cea care a declansat-o).
+    let again = network_behavior("c2_connection", BehaviorVerdict::Malicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &again).await.unwrap();
+    assert_eq!(isolation_event(&db, id).await, Some(c2.event_id));
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'net_isolation_engaged'",
+            id
+        )
+        .await,
+        1
+    );
+    match admin::handle(Arc::clone(&st), NodeRequest::Status).await {
+        NodeResponse::Status { devices, .. } => {
+            assert!(
+                devices
+                    .iter()
+                    .find(|d| d.device_id == id)
+                    .unwrap()
+                    .net_isolated_since
+                    .is_some()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // O conexiune refuzata in izolare: inregistrata si auditata, fara incident nou.
+    let open = "SELECT count(*) FROM incidents WHERE device_id = $1 AND resolved_at IS NULL";
+    let before = count(&db, open, id).await;
+    store::record_event(&db, &f, chrono::Utc::now(), &net_refused(c2.event_id))
+        .await
+        .unwrap();
+    assert_eq!(count(&db, open, id).await, before);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'net_connection_refused'",
+            id
+        )
+        .await,
+        1
+    );
+
+    // Agentul spune ca nu aplica izolarea: nodul o reimpune; aplicata, nimic nou.
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    let (iso_cmd, action) = pending_usb_command(&db, id, "net_isolate")
+        .await
+        .expect("isolation reasserted");
+    assert!(
+        matches!(&action, CommandAction::NetIsolate { event_id, rule_id, .. } if *event_id == c2.event_id && rule_id == "c2_connection")
+    );
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: iso_cmd,
+            outcome: CommandOutcome::Ok,
+            detail: "network isolation in force".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut hb = heartbeat(None);
+    hb.net_isolated = true;
+    store::record_heartbeat(&db, &f, &hb).await.unwrap();
+    assert!(pending_usb_command(&db, id, "net_isolate").await.is_none());
+
+    // Reintegrarea si ridicarea: refuzate cat timp incidentul este deschis.
+    assert!(
+        blockers_of(&st, &name)
+            .await
+            .iter()
+            .any(|b| b.contains("network isolation still applied")),
+        "{:?}",
+        blockers_of(&st, &name).await
+    );
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::NetRelease { device: name.clone() }).await);
+    assert!(msg.contains("still open"), "{msg}");
+    assert!(pending_usb_command(&db, id, "net_release").await.is_none());
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::Reintegrate { device: name.clone() }).await);
+    assert!(msg.contains("network isolation still applied"), "{msg}");
+
+    // Remediat: nodul cere ridicarea; cat asteapta agentul, nu o reimpune.
+    admin_ok(&st, NodeRequest::ResolveIncidents { device: name.clone() }).await;
+    admin_ok(&st, NodeRequest::NetRelease { device: name.clone() }).await;
+    let (release_cmd, action) = pending_usb_command(&db, id, "net_release")
+        .await
+        .expect("release queued");
+    assert_eq!(action, CommandAction::NetRelease { event_id: c2.event_id });
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    assert!(pending_usb_command(&db, id, "net_isolate").await.is_none());
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(&st), NodeRequest::Detail { device: name.clone() }).await
+    else {
+        panic!("detail");
+    };
+    let info = detail
+        .net_isolation
+        .expect("recorded until the agent applies the release");
+    assert!(info.release_pending && info.event_id == c2.event_id);
+    assert_eq!(info.rule_id.as_deref(), Some("c2_connection"));
+    assert_eq!(detail.net_refused.len(), 1);
+    // Agentul confirma ridicarea: nodul sterge inregistrarea.
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: release_cmd,
+            outcome: CommandOutcome::Ok,
+            detail: "network isolation lifted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(isolation_event(&db, id).await, None);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'net_isolation_lifted'",
+            id
+        )
+        .await,
+        1
+    );
+    // Agentul inca raporteaza izolarea (heartbeat vechi): reintegrarea asteapta urmatorul.
+    store::record_heartbeat(&db, &f, &hb).await.unwrap();
+    assert!(
+        blockers_of(&st, &name)
+            .await
+            .iter()
+            .any(|b| b.contains("still reports network isolation"))
+    );
+    store::record_heartbeat(&db, &f, &heartbeat(None)).await.unwrap();
+    assert!(!blockers_of(&st, &name).await.iter().any(|b| b.contains("isolation")));
+
+    // Resetul de laborator sterge o izolare inregistrata.
+    let third = network_behavior("c2_connection", BehaviorVerdict::Malicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &third).await.unwrap();
+    assert_eq!(isolation_event(&db, id).await, Some(third.event_id));
+    admin_ok(&st, NodeRequest::LabReset { device: name.clone() }).await;
+    assert_eq!(isolation_event(&db, id).await, None);
+    let audited: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE device_id = $1 AND action = 'lab_reset' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited["net_isolation_cleared"], true);
+}
+
+/// Revizie EDR-lite: agentul si nodul nu mai pot ramane desincronizati. Agentul aplica o
+/// izolare a carei detectie nu a ajuns la nod: nodul o adopta (numai cu coada agentului
+/// goala) si o ridica in aceleasi conditii; agentul o leaga de alt eveniment decat nodul:
+/// nodul i-o trimite pe a lui; o izolare ridicata nu se adopta din nou dintr-un heartbeat vechi.
+#[tokio::test]
+#[ignore = "needs PostgreSQL; run scripts/test-mvp.sh"]
+async fn network_isolation_desync_is_adopted_or_realigned_by_the_node() {
+    use security_common::msg::BehaviorVerdict;
+    let db = db().await;
+    let st = state(&db, "node-a");
+    let ca = LabCa::new("t").unwrap();
+    let (id, name, f) = trusted_device(&st, &db, &ca).await;
+    let root: Option<Hex32> =
+        sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT observed_root FROM devices WHERE device_id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .map(|v| Hex32(v.try_into().unwrap()));
+    let refused = |r: NodeResponse| match r {
+        NodeResponse::Refused { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let adopted = "SELECT count(*) FROM audit_log WHERE device_id = $1 AND action = 'net_isolation_adopted'";
+
+    // 1. Detectia s-a pierdut (coada plina / neconstruita): agentul aplica izolarea X.
+    let lost = Uuid::new_v4();
+    // Coada inca are evenimente: detectia poate fi pe drum, nodul nu adopta nimic.
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, lost, 2))
+        .await
+        .unwrap();
+    assert_eq!(isolation_event(&db, id).await, None);
+    assert_eq!(count(&db, adopted, id).await, 0);
+    // Pana la adoptare, ridicarea se refuza cu motivul spus (nu "nicio izolare").
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::NetRelease { device: name.clone() }).await);
+    assert!(msg.contains("not recorded yet"), "{msg}");
+    // Coada goala: nodul o adopta, cu audit; dispozitivul nu mai devine `trusted` automat.
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, lost, 0))
+        .await
+        .unwrap();
+    assert_eq!(isolation_event(&db, id).await, Some(lost));
+    assert_eq!(count(&db, adopted, id).await, 1);
+    assert!(
+        pending_usb_command(&db, id, "net_isolate").await.is_none(),
+        "already applied by the agent"
+    );
+    // Inregistrata ca orice izolare: vizibila in `detail` (dispozitivul e `trusted`, deci fara blocaje listate).
+    let NodeResponse::Detail { detail } =
+        admin::handle(Arc::clone(&st), NodeRequest::Detail { device: name.clone() }).await
+    else {
+        panic!("detail");
+    };
+    let info = detail.net_isolation.expect("adopted isolation recorded");
+    assert_eq!((info.event_id, info.rule_id.as_deref()), (lost, Some("c2_connection")));
+    // Aceleasi conditii de ridicare: un proces semnalat inca in viata o tine.
+    let mut hb = isolated_heartbeat(root, lost, 0);
+    hb.flagged_processes = 1;
+    store::record_heartbeat(&db, &f, &hb).await.unwrap();
+    let msg = refused(admin::handle(Arc::clone(&st), NodeRequest::NetRelease { device: name.clone() }).await);
+    assert!(msg.contains("flagged process"), "{msg}");
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, lost, 0))
+        .await
+        .unwrap();
+    admin_ok(&st, NodeRequest::NetRelease { device: name.clone() }).await;
+    let (cid, action) = pending_usb_command(&db, id, "net_release")
+        .await
+        .expect("release queued");
+    assert_eq!(action, CommandAction::NetRelease { event_id: lost });
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: cid,
+            outcome: CommandOutcome::Ok,
+            detail: "network isolation lifted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(isolation_event(&db, id).await, None);
+    // Un heartbeat vechi (trimis inainte de ridicare) nu o readuce.
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, lost, 0))
+        .await
+        .unwrap();
+    assert_eq!(isolation_event(&db, id).await, None);
+    assert_eq!(count(&db, adopted, id).await, 1);
+    store::record_heartbeat(&db, &f, &heartbeat(root)).await.unwrap();
+
+    // 2. Nodul are izolarea Y (prima detectie primita), agentul o aplica legata de X.
+    let c2 = network_behavior("c2_connection", BehaviorVerdict::Malicious);
+    store::record_event(&db, &f, chrono::Utc::now(), &c2).await.unwrap();
+    assert_eq!(isolation_event(&db, id).await, Some(c2.event_id));
+    let other = Uuid::new_v4();
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, other, 0))
+        .await
+        .unwrap();
+    let (iso_cmd, action) = pending_usb_command(&db, id, "net_isolate")
+        .await
+        .expect("realigned to the node's event");
+    assert!(matches!(action, CommandAction::NetIsolate { event_id, .. } if event_id == c2.event_id));
+    let reason: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE device_id = $1 AND action = 'net_isolation_reasserted' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(reason["reason"].as_str().unwrap().contains("another event"), "{reason}");
+    // Cat asteapta comanda, nimic nou; nodul nu adopta X (are deja Y).
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, other, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM commands WHERE device_id = $1 AND action->>'action' = 'net_isolate'",
+            id
+        )
+        .await,
+        1
+    );
+    assert_eq!(isolation_event(&db, id).await, Some(c2.event_id));
+    store::record_command_result(
+        &db,
+        &f,
+        &CommandResult {
+            command_id: iso_cmd,
+            outcome: CommandOutcome::Ok,
+            detail: "network isolation in force; now bound to the node's event".into(),
+        },
+    )
+    .await
+    .unwrap();
+    // Agentul raporteaza acum Y: aliniate, ridicarea dupa remediere se potriveste.
+    store::record_heartbeat(&db, &f, &isolated_heartbeat(root, c2.event_id, 0))
+        .await
+        .unwrap();
+    assert!(pending_usb_command(&db, id, "net_isolate").await.is_none());
+    admin_ok(&st, NodeRequest::ResolveIncidents { device: name.clone() }).await;
+    admin_ok(&st, NodeRequest::NetRelease { device: name.clone() }).await;
+    let (_, action) = pending_usb_command(&db, id, "net_release")
+        .await
+        .expect("release queued");
+    assert_eq!(action, CommandAction::NetRelease { event_id: c2.event_id });
 }

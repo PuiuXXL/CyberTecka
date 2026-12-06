@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::merkle::ManifestEntry;
 use crate::merkle::{ChangeKind, FileChange};
-use crate::msg::{FileVerdict, Hex32, ScanCheck, TrustedUsb, UrlVerdict, UsbVerdict};
+use crate::msg::{BehaviorVerdict, FileVerdict, Hex32, ProcessRef, ScanCheck, TrustedUsb, UrlVerdict, UsbVerdict};
 
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
@@ -130,6 +130,29 @@ pub enum NodeRequest {
     /// Ridica lockdown-ul USB al endpoint-ului; refuzat cat timp incidentul
     /// USB malitios este deschis. Numai nodul il poate ridica.
     UsbUnlock {
+        /// Dispozitivul.
+        device: String,
+    },
+    /// EDR-lite (faza 2): ordona agentului oprirea unui proces. Numai un proces
+    /// numit (`process` sau `lineage`) de o detectie comportamentala a acestui
+    /// dispozitiv, de la ultima resetare de laborator; agentul reverifica tot.
+    KillProcess {
+        /// Dispozitivul.
+        device: String,
+        /// PID-ul.
+        pid: u32,
+        /// `starttime` raportat de agent (protectie la reutilizarea PID-ului).
+        start_time: u64,
+    },
+    /// EDR-lite (faza 2): ordona agentului mutarea artefactelor de persistenta
+    /// raportate de incidentele `behavior_persistence` deschise in seiful lui.
+    RemovePersistence {
+        /// Dispozitivul.
+        device: String,
+    },
+    /// EDR-lite (faza 3): ridica izolarea de retea a endpoint-ului; refuzat cat
+    /// timp incidentul care a declansat-o este deschis. Numai nodul o poate ridica.
+    NetRelease {
         /// Dispozitivul.
         device: String,
     },
@@ -308,6 +331,34 @@ pub struct DeviceDetail {
     /// Stocul de incredere USB decis pe nod.
     #[serde(default)]
     pub usb_trusted: Vec<TrustedUsb>,
+    /// Ultimele detectii comportamentale (`EventKind::Behavior`), cele mai recente
+    /// intai, de la ultima resetare de laborator.
+    #[serde(default)]
+    pub behaviors: Vec<FileScanInfo>,
+    /// Izolarea de retea inregistrata de nod, daca este in vigoare (faza 3).
+    #[serde(default)]
+    pub net_isolation: Option<NetIsolationInfo>,
+    /// Conexiunile refuzate in timpul izolarii (`EventKind::NetRefused`), cele mai
+    /// recente intai, de la ultima resetare de laborator.
+    #[serde(default)]
+    pub net_refused: Vec<FileScanInfo>,
+}
+
+/// Izolarea de retea a gazdei, asa cum o vede nodul (simulata: agentul opreste
+/// procesele din perimetru care deschid alte conexiuni decat catre noduri).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetIsolationInfo {
+    /// Momentul declansarii (la agent).
+    pub since: DateTime<Utc>,
+    /// Evenimentul `Behavior` care a declansat-o.
+    pub event_id: Uuid,
+    /// Regula detectiei (`c2_connection`, `beaconing`).
+    pub rule_id: Option<String>,
+    /// Ce a raportat agentul in ultimul heartbeat (`None` = inca nimic).
+    pub reported_by_agent: Option<bool>,
+    /// O cerere de ridicare asteapta agentul.
+    pub release_pending: bool,
 }
 
 /// Lockdown-ul USB, asa cum il vede nodul.
@@ -340,7 +391,8 @@ pub struct BaselineVersionInfo {
     pub paths: Vec<String>,
 }
 
-/// O analiza de fisier raportata de agent (`EventKind::FileScan`).
+/// Un eveniment raportat de agent, asa cum l-a inregistrat nodul: analiza unui
+/// fisier (`EventKind::FileScan`) sau o detectie comportamentala (`EventKind::Behavior`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileScanInfo {
@@ -400,6 +452,15 @@ pub struct DeviceStatus {
     pub gen_agent_to_node: Option<i64>,
     /// Generatia ratchet-ului nod -> agent, in epoca curenta.
     pub gen_node_to_agent: Option<i64>,
+    /// EDR-lite: procese semnalate care inca ruleaza, din ultimul heartbeat.
+    #[serde(default)]
+    pub flagged_processes: Option<i64>,
+    /// EDR-lite: artefacte de persistenta semnalate si neindepartate, din ultimul heartbeat.
+    #[serde(default)]
+    pub persistence_pending: Option<i64>,
+    /// EDR-lite (faza 3): izolarea de retea inregistrata de nod, de cand (`None` = neizolat).
+    #[serde(default)]
+    pub net_isolated_since: Option<DateTime<Utc>>,
 }
 
 /// O comanda persistata.
@@ -548,6 +609,9 @@ pub enum AgentRequest {
     },
     /// Inventarul hardware curent si arborele lui Merkle.
     Hardware,
+    /// EDR-lite (faza 2): tabela proceselor din perimetrul endpoint-ului, cu
+    /// procesele semnalate, oprirea lor si artefactele de persistenta.
+    Processes,
 }
 
 /// Un manifest si radacina lui Merkle.
@@ -697,6 +761,554 @@ pub enum TraceCause {
     UsbDetached,
     /// Un dispozitiv USB refuzat in timpul lockdown-ului (doar identificat).
     UsbRefused,
+    /// O schimbare in directorul monitorizat dupa care o regula comportamentala
+    /// (EDR-lite) a raportat o detectie; `behavior` descrie rationamentul.
+    Behavior,
+    /// O conexiune deschisa in timpul izolarii de retea: procesul a fost oprit
+    /// (faza 3); `refused` descrie conexiunea si oprirea.
+    NetRefused,
+}
+
+/// Rationamentul unei detectii comportamentale, pentru consola: regula, verdictul,
+/// dovezile, raspunsul local si, pentru regulile de tip val (ransomware), fisierele
+/// vazute in fereastra. Limitat: cel mult [`crate::limits::MAX_REPORTED_CHANGES`] fisiere.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorTrace {
+    /// Evenimentul `Behavior` pus in coada.
+    pub event_id: Uuid,
+    /// Regula (`ransomware`).
+    pub rule_id: String,
+    /// Titlul regulii.
+    pub title: String,
+    /// Tehnicile MITRE ATT&CK.
+    pub mitre: Vec<String>,
+    /// Verdictul.
+    pub verdict: BehaviorVerdict,
+    /// Dovezile (acelasi text ca in eveniment).
+    pub evidence: Vec<String>,
+    /// Ce a facut agentul local (acelasi text ca in eveniment).
+    pub response: Vec<String>,
+    /// Procesul atribuit (`None` = neatribuit).
+    #[serde(default)]
+    pub process: Option<ProcessRef>,
+    /// Pentru regulile de tip val: fereastra, pragurile si fisierele vazute.
+    #[serde(default)]
+    pub burst: Option<BurstTrace>,
+    /// Faza 2: procesul (linia lui), tinta executata, verificarile regulii una cate
+    /// una, atribuirea, oprirea locala si artefactele de persistenta.
+    #[serde(default)]
+    pub activity: Option<ProcessActivity>,
+}
+
+/// Starea unui proces din tabela agentului.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcState {
+    /// Ruleaza.
+    Running,
+    /// A iesit singur.
+    Exited,
+    /// Oprit cu SIGKILL de agent (local sau la ordinul nodului).
+    Killed,
+}
+
+/// Rolul unui proces intr-o detectie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagRole {
+    /// Procesul pe care s-a declansat regula (shell-ul, scriptul rulat, scriitorul fisierelor criptate).
+    Actor,
+    /// Un stramos din perimetru al procesului semnalat (de exemplu vizualizatorul de documente).
+    Parent,
+    /// Procesul atribuit ca autor al fisierelor (persistenta).
+    Writer,
+}
+
+/// O regula care a semnalat procesul.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessFlag {
+    /// Regula.
+    pub rule_id: String,
+    /// Verdictul.
+    pub verdict: BehaviorVerdict,
+    /// Tehnicile MITRE ATT&CK.
+    pub mitre: Vec<String>,
+    /// Evenimentul `Behavior`.
+    pub event_id: Uuid,
+    /// Rolul procesului.
+    pub role: FlagRole,
+    /// Momentul detectiei.
+    pub at: DateTime<Utc>,
+}
+
+/// Oprirea unui proces.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillRecord {
+    /// Momentul.
+    pub at: DateTime<Utc>,
+    /// `agent` (prevenire locala) sau `node` (comanda nodului).
+    pub by: String,
+    /// Regula care a cerut oprirea.
+    pub rule_id: Option<String>,
+    /// Semnalul (`SIGKILL`).
+    pub signal: String,
+    /// Detalii.
+    pub detail: String,
+}
+
+/// Un proces din perimetrul endpoint-ului (laborator: marcat cu
+/// `CYBERTECKA_ENDPOINT=<endpoint>`, acelasi utilizator OS, plus descendentii).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessInfo {
+    /// PID-ul.
+    pub pid: u32,
+    /// PID-ul parintelui (la ultima observatie).
+    pub ppid: u32,
+    /// `starttime` din `/proc/<pid>/stat` (tick-uri de la boot).
+    pub start_time: u64,
+    /// Pornirea, calculata din `btime` si `starttime`.
+    pub started_at: Option<DateTime<Utc>>,
+    /// Utilizatorul OS (real).
+    pub uid: u32,
+    /// Numele: `argv[0]` fara director (altfel `comm`).
+    pub name: String,
+    /// `readlink /proc/<pid>/exe`.
+    pub exe: Option<String>,
+    /// `SHA256` al executabilului (`None` cat se calculeaza sau daca e prea mare).
+    pub exe_sha256: Option<Hex32>,
+    /// Linia de comanda (NUL -> spatiu), trunchiata.
+    pub cmdline: Option<String>,
+    /// Directorul curent.
+    pub cwd: Option<String>,
+    /// Poarta el insusi marcajul endpoint-ului (altfel: numai descendent al unui proces marcat).
+    pub marked: bool,
+    /// Starea.
+    pub state: ProcState,
+    /// Iesirea sau oprirea.
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Regulile care l-au semnalat.
+    #[serde(default)]
+    pub flags: Vec<ProcessFlag>,
+    /// Oprirea, daca agentul l-a oprit.
+    #[serde(default)]
+    pub kill: Option<KillRecord>,
+    /// Faza 3: conexiunile procesului vazute de senzorul de retea (cele deschise
+    /// intai, apoi cele mai recente; cel mult [`MAX_PROC_CONNECTIONS`]).
+    #[serde(default)]
+    pub connections: Vec<NetConnection>,
+    /// Faza 3: destinatiile conexiunilor iesite, cu numaratoarea lor (cel mult
+    /// [`MAX_PROC_CONNECTIONS`], cele mai recente intai).
+    #[serde(default)]
+    pub destinations: Vec<NetDestination>,
+}
+
+/// Conexiuni (si destinatii) afisate per proces.
+pub const MAX_PROC_CONNECTIONS: usize = 8;
+
+/// O conexiune a unui proces din perimetru, vazuta in `/proc/net/{tcp,tcp6,udp,udp6}`
+/// si atribuita dupa inode-ul socket-ului din `/proc/<pid>/fd` (faza 3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetConnection {
+    /// `tcp`, `tcp6`, `udp` sau `udp6`.
+    pub proto: String,
+    /// Adresa locala (`ip:port`).
+    pub local: String,
+    /// Adresa de la distanta (`ip:port`; `0.0.0.0:0` pentru un socket in ascultare).
+    pub remote: String,
+    /// Starea TCP (`established`, `syn_sent`, `listen`...) sau `bound`/`connected` pentru UDP.
+    pub state: String,
+    /// `outbound` (deschisa de proces), `inbound` (acceptata) sau `listen`.
+    pub direction: String,
+    /// Inode-ul socket-ului (distinge conexiunile succesive).
+    pub inode: u64,
+    /// Prima observare.
+    pub first_seen: DateTime<Utc>,
+    /// Ultima observare.
+    pub last_seen: DateTime<Utc>,
+    /// Inca deschisa la ultima esantionare.
+    pub open: bool,
+    /// Eticheta intrarii din lista de threat intel, daca destinatia (sau, pentru
+    /// un socket in ascultare, adresa locala) se potriveste.
+    #[serde(default)]
+    pub ioc: Option<String>,
+    /// Destinatia este un Security Node (permis si in izolare).
+    #[serde(default)]
+    pub node: bool,
+    /// Deschisa in timpul izolarii: procesul a fost oprit.
+    #[serde(default)]
+    pub refused: bool,
+}
+
+/// O destinatie a conexiunilor iesite ale unui proces, cu numaratoarea in timp.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetDestination {
+    /// `ip:port`.
+    pub remote: String,
+    /// Conexiuni distincte vazute (socket-uri diferite).
+    pub connections: u32,
+    /// Prima conexiune.
+    pub first_seen: DateTime<Utc>,
+    /// Ultima conexiune.
+    pub last_seen: DateTime<Utc>,
+    /// Eticheta threat intel, daca exista.
+    #[serde(default)]
+    pub ioc: Option<String>,
+    /// Intervalul mediu dintre conexiuni, in milisecunde (cel putin doua conexiuni).
+    #[serde(default)]
+    pub mean_interval_ms: Option<u64>,
+    /// Jitter-ul (abaterea standard / media), daca exista cel putin trei conexiuni.
+    #[serde(default)]
+    pub jitter: Option<f64>,
+}
+
+/// O intrare din lista de threat intel a laboratorului care s-a potrivit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IocMatch {
+    /// Indicatorul (`ip:port` sau `ip`).
+    pub indicator: String,
+    /// Eticheta (`lab C2 (inert)`).
+    pub label: String,
+    /// Tehnicile MITRE ATT&CK declarate de intrare.
+    pub mitre: Vec<String>,
+    /// Nota intrarii.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Sursa listei si versiunea ei.
+    pub source: String,
+    /// Intrarile verificate.
+    pub entries: u32,
+}
+
+/// Statisticile intervalelor dintre conexiunile unui proces catre aceeasi
+/// destinatie (regula `beaconing`), cu pragurile regulii.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeaconStats {
+    /// Conexiuni distincte in fereastra.
+    pub connections: u32,
+    /// Pragul: conexiuni cerute.
+    pub min_connections: u32,
+    /// Fereastra, in milisecunde.
+    pub window_ms: u64,
+    /// Intervalele dintre conexiuni (prima observare a fiecarui socket), in milisecunde.
+    pub intervals_ms: Vec<u64>,
+    /// Media intervalelor.
+    pub mean_ms: u64,
+    /// Abaterea standard a intervalelor.
+    pub stddev_ms: u64,
+    /// Jitter-ul: abaterea standard / media.
+    pub jitter: f64,
+    /// Pragul jitter-ului.
+    pub max_jitter: f64,
+    /// Intervalul mediu minim acceptat.
+    pub min_interval_ms: u64,
+    /// Intervalul mediu maxim acceptat.
+    pub max_interval_ms: u64,
+    /// Rezolutia masurarii (intervalul de esantionare al senzorului).
+    pub resolution_ms: u64,
+    /// Toate conditiile sunt indeplinite.
+    pub regular: bool,
+}
+
+/// Izolarea de retea simulata a gazdei, asa cum o aplica agentul: o stare
+/// persistata; cat dureaza, orice proces din perimetru care deschide o conexiune
+/// catre altceva decat Security Nodes este oprit si raportat. Pe o gazda reala ar
+/// corespunde unor reguli de firewall (nftables, WFP) care permit numai nodurile;
+/// aici nimic din firewall-ul sistemului nu se atinge (fara root).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetIsolation {
+    /// Momentul declansarii.
+    pub since: DateTime<Utc>,
+    /// Evenimentul `Behavior` care a declansat-o.
+    pub event_id: Uuid,
+    /// Regula detectiei.
+    pub rule_id: String,
+    /// Motivul (destinatia, eticheta).
+    pub reason: String,
+    /// Destinatiile permise in continuare (Security Nodes, `ip:port`).
+    pub allowed: Vec<String>,
+}
+
+/// Partea de retea a unei detectii (regulile `c2_connection`, `beaconing`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetActivity {
+    /// Destinatia (`ip:port`).
+    pub destination: String,
+    /// Conexiunile procesului catre ea (cele mai vechi intai; cel mult 16).
+    pub connections: Vec<NetConnection>,
+    /// Intrarea de threat intel potrivita (`None` = nicio intrare).
+    pub ioc: Option<IocMatch>,
+    /// Lista verificata: sursa, versiunea, intrarile.
+    pub intel: String,
+    /// Statisticile intervalelor (regula `beaconing`, sau pentru context).
+    pub beacon: Option<BeaconStats>,
+    /// Izolarea de retea angajata (sau deja in vigoare) de aceasta detectie.
+    pub isolation: Option<NetIsolation>,
+}
+
+/// Senzorul de retea, pentru consola: esantionarea si lista de threat intel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetSensorInfo {
+    /// Intervalul de esantionare, in milisecunde.
+    pub poll_ms: u64,
+    /// Sursa listei de threat intel si versiunea ei.
+    pub intel: String,
+    /// Intrarile (`indicator · eticheta`; cel mult 16).
+    pub entries: Vec<String>,
+    /// Perimetrul si limitele senzorului, explicate (engleza).
+    pub scope: String,
+}
+
+/// O conexiune refuzata in timpul izolarii: conexiunea, procesul, oprirea.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetRefusedTrace {
+    /// Evenimentul `NetRefused`.
+    pub event_id: Uuid,
+    /// Conexiunea.
+    pub connection: NetConnection,
+    /// Linia procesului: cel mai vechi stramos intai, procesul ultimul.
+    pub lineage: Vec<ProcessInfo>,
+    /// Izolarea in vigoare.
+    pub isolation: NetIsolation,
+    /// Oprirea.
+    pub kill: KillOutcome,
+}
+
+/// Starea unui artefact de persistenta semnalat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactState {
+    /// Inca in directorul home de laborator.
+    Present,
+    /// Mutat in seiful de carantina (un fisier de pornire modificat a revenit la continutul initial).
+    Removed,
+}
+
+/// Un artefact de persistenta (relativ la directorul home de laborator al endpoint-ului).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistenceItem {
+    /// Calea relativa (`.bashrc`, `.config/autostart/x.desktop`).
+    pub path: String,
+    /// Mecanismul (`Shell startup file`, `XDG autostart entry`, `systemd user unit`, `Cron table`).
+    pub mechanism: String,
+    /// Tehnica MITRE ATT&CK.
+    pub mitre: String,
+    /// Adaugat sau modificat.
+    pub change: ChangeKind,
+    /// `SHA256(continut)`.
+    pub sha256: Hex32,
+    /// Dimensiunea.
+    pub size: u64,
+    /// Primele linii semnificative (cel mult 200 de caractere).
+    pub excerpt: Option<String>,
+    /// Momentul observarii.
+    pub seen_at: DateTime<Utc>,
+    /// Evenimentul `Behavior` care l-a raportat.
+    pub event_id: Option<Uuid>,
+    /// Starea.
+    pub state: ArtifactState,
+    /// Mutarea in seif.
+    pub removed_at: Option<DateTime<Utc>>,
+}
+
+/// Tabela proceselor unui endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessTable {
+    /// Endpoint-ul (marcajul cautat).
+    pub endpoint: String,
+    /// Ultima esantionare.
+    pub sampled_at: DateTime<Utc>,
+    /// Intervalul de esantionare, in milisecunde.
+    pub poll_ms: u64,
+    /// Perimetrul si limitele, explicate (text in engleza).
+    pub scope: String,
+    /// Procesele: cele care ruleaza intai (dupa pornire), apoi cele incheiate (cele mai noi intai).
+    pub processes: Vec<ProcessInfo>,
+    /// Artefactele de persistenta semnalate.
+    #[serde(default)]
+    pub persistence: Vec<PersistenceItem>,
+    /// Faza 3: izolarea de retea aplicata acum de agent.
+    #[serde(default)]
+    pub isolation: Option<NetIsolation>,
+    /// Faza 3: senzorul de retea (esantionarea, lista de threat intel).
+    #[serde(default)]
+    pub network: Option<NetSensorInfo>,
+    /// Senzorul oprit (fail-closed), cu motivul: de exemplu directorul de laborator
+    /// neconfirmat, deci nicio oprire si niciun perimetru de procese.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Fisierul executat de un proces (regula `exec_from_writable`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecTarget {
+    /// Calea absoluta.
+    pub path: String,
+    /// `monitored`, `media` sau `other`.
+    pub location: String,
+    /// Calea relativa la acel director.
+    pub relative: Option<String>,
+    /// `executable` sau `interpreter argument`.
+    pub via: String,
+    /// Interpretorul (pentru un script).
+    pub interpreter: Option<String>,
+    /// `SHA256(continut)`.
+    pub sha256: Option<Hex32>,
+    /// Dimensiunea.
+    pub size: Option<u64>,
+    /// Secunde de la aparitia sau ultima schimbare a fisierului.
+    pub age_s: Option<f64>,
+    /// Verdictul analizei fisierului.
+    pub analysis: Option<FileVerdict>,
+    /// Mutat in seiful de carantina.
+    pub contained: bool,
+    /// Stick-ul (pentru mediu amovibil).
+    #[serde(default)]
+    pub stick: Option<String>,
+    /// Verdictul stick-ului.
+    #[serde(default)]
+    pub stick_verdict: Option<FileVerdict>,
+}
+
+/// O verificare a regulii, in ordine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleCheck {
+    /// Identificator (`exec.location`, `doc.parent`...).
+    pub id: String,
+    /// Titlul.
+    pub title: String,
+    /// Conditia este indeplinita.
+    pub matched: bool,
+    /// Ce s-a vazut.
+    pub detail: String,
+    /// Tehnicile MITRE ATT&CK legate de conditie.
+    #[serde(default)]
+    pub mitre: Vec<String>,
+}
+
+/// Un proces vizat de o oprire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillTarget {
+    /// PID-ul.
+    pub pid: u32,
+    /// `starttime`.
+    pub start_time: u64,
+    /// Numele.
+    pub name: String,
+    /// `killed`, `refused` sau `gone`.
+    pub outcome: String,
+    /// Motivul.
+    pub detail: String,
+}
+
+/// Raspunsul local: oprirea unui proces si a descendentilor lui marcati.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillOutcome {
+    /// Momentul.
+    pub at: DateTime<Utc>,
+    /// `agent` sau `node`.
+    pub by: String,
+    /// Semnalul.
+    pub signal: String,
+    /// Procesele vizate (radacina intai).
+    pub targets: Vec<KillTarget>,
+    /// Rezumat.
+    pub summary: String,
+}
+
+/// Partea de proces a unei urme comportamentale.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessActivity {
+    /// Linia procesului: cel mai vechi stramos din perimetru intai, procesul ultimul.
+    pub lineage: Vec<ProcessInfo>,
+    /// Fisierul executat (regula `exec_from_writable`).
+    pub target: Option<ExecTarget>,
+    /// Verificarile regulii, una cate una.
+    pub checks: Vec<RuleCheck>,
+    /// Cum a fost atribuit procesul (regulile pe fisiere).
+    pub attribution: Option<String>,
+    /// Oprirea locala (`None`: fara oprire, de exemplu un verdict `suspicious`).
+    pub kill: Option<KillOutcome>,
+    /// Artefactele de persistenta (regula `persistence`).
+    #[serde(default)]
+    pub persistence: Vec<PersistenceItem>,
+    /// Faza 3: conexiunile, threat intel, intervalele si izolarea (regulile de retea).
+    #[serde(default)]
+    pub network: Option<NetActivity>,
+}
+
+/// Valul de schimbari vazut de o regula cu fereastra glisanta.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurstTrace {
+    /// Fereastra regulii, in milisecunde.
+    pub window_ms: u64,
+    /// Fisiere existente afectate (rescrise, redenumite sau sterse) cerute pentru un val.
+    pub min_files: u32,
+    /// Fisiere scrise cu dovezi de criptare cerute pentru verdictul `malicious`.
+    pub min_evidence: u32,
+    /// Pragul entropiei, in biti pe octet.
+    pub entropy_threshold: f64,
+    /// Dimensiunea minima pentru care entropia se judeca.
+    pub entropy_min_bytes: u64,
+    /// Prima schimbare din fereastra.
+    pub first_at: DateTime<Utc>,
+    /// Ultima schimbare din fereastra.
+    pub last_at: DateTime<Utc>,
+    /// Fisiere existente afectate in fereastra.
+    pub affected: u32,
+    /// Fisiere scrise cu dovezi de criptare (entropie sau extensie de ransomware).
+    pub evidence_files: u32,
+    /// Fisierele vazute in fereastra, in ordinea observarii (cel mult [`crate::limits::MAX_REPORTED_CHANGES`]).
+    pub files: Vec<BurstFile>,
+}
+
+/// Un fisier vazut de regula de tip val.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurstFile {
+    /// Calea relativa.
+    pub path: String,
+    /// Adaugat, modificat sau sters.
+    pub change: ChangeKind,
+    /// Scanarea care l-a vazut.
+    pub at: DateTime<Utc>,
+    /// Dimensiunea continutului nou.
+    pub size: Option<u64>,
+    /// Entropia continutului nou, in biti pe octet.
+    pub entropy: Option<f64>,
+    /// Continutul pare criptat (entropie peste prag, fara o semnatura de format comprimat).
+    pub encrypted: bool,
+    /// Semnatura de format comprimat sau media care a scutit fisierul de judecata entropiei.
+    pub container: Option<String>,
+    /// Fisierul existent din care pare redenumit (aceeasi cale plus o extensie, sau alta extensie).
+    pub renamed_from: Option<String>,
+    /// Extensie tipica de ransomware (`.locked`, `.enc`, ...).
+    pub ransom_extension: bool,
+    /// Nume tipic de nota de rascumparare (`README_DECRYPT*`, `HOW_TO_RECOVER*`, ...).
+    pub ransom_note: bool,
+    /// Verdictul analizei fisierului (OWASP, hash, YARA, entropie), daca a fost analizat.
+    pub verdict: Option<FileVerdict>,
+    /// Mutat in seiful de carantina al agentului.
+    pub contained: bool,
 }
 
 /// O scanare care a schimbat directorul monitorizat: datele pe care consola
@@ -728,6 +1340,12 @@ pub struct ScanTrace {
     /// Pentru USB: dispozitivul si continutul lui (manifestele urmei sunt inventarul hardware).
     #[serde(default)]
     pub media: Option<MediaTrace>,
+    /// Pentru o detectie comportamentala (`cause = behavior`): rationamentul regulii.
+    #[serde(default)]
+    pub behavior: Option<BehaviorTrace>,
+    /// Pentru o conexiune refuzata in izolare (`cause = net_refused`).
+    #[serde(default)]
+    pub refused: Option<NetRefusedTrace>,
 }
 
 /// Raspunsuri ale agentului.
@@ -825,6 +1443,11 @@ pub enum AgentResponse {
     ScanTraces {
         /// Urmele.
         traces: Vec<ScanTrace>,
+    },
+    /// Tabela proceselor (EDR-lite, faza 2).
+    Processes {
+        /// Tabela.
+        table: Box<ProcessTable>,
     },
     /// Raspunsul la `LabReset`.
     LabReset {

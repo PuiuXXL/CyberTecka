@@ -92,6 +92,25 @@ function EventFacts({ incident }: { incident: IncidentView }) {
       </p>
     );
   if (ev.kind === "scan_failed") return <p>{String(ev.reason)}</p>;
+  if (ev.kind === "behavior") {
+    const mitre = Array.isArray(ev.mitre) ? (ev.mitre as string[]).join(" · ") : "";
+    const p = ev.process && typeof ev.process === "object" ? (ev.process as { pid?: number; exe?: string | null }) : undefined;
+    return (
+      <p>
+        Rule <Mono className="text-fg">{String(ev.rule_id)}</Mono> · {String(ev.verdict)}
+        {mitre && <> · <Mono className="text-fg">{mitre}</Mono></>} ·{" "}
+        {p ? (
+          <>
+            process <Mono className="text-fg">{p.pid ?? "?"}</Mono>
+            {p.exe ? <> ({String(p.exe).split("/").pop()})</> : null}
+          </>
+        ) : (
+          "process not attributed"
+        )}
+        .
+      </p>
+    );
+  }
   return null;
 }
 
@@ -103,7 +122,7 @@ export function ResponsePipeline({ device, detail }: { device: EndpointDevice; d
   const incident = detail.incidents[0];
   const open = detail.incidents.filter((i) => !i.resolvedAt);
   const since = incident?.openedAt ?? 0;
-  const fileIncident = incident?.kind === "unapproved_change" || incident?.kind === "unsafe_entry";
+  const fileIncident = incident?.kind === "unapproved_change" || incident?.kind === "unsafe_entry" || !!incident?.kind.startsWith("behavior_");
   const restore = detail.restore && detail.restore.createdAt >= since ? detail.restore : undefined;
   const restoreVerified = !!device.restoreVerifiedAt && device.restoreVerifiedAt > since;
   const interrupted = restore?.status === "sent" && device.agentProcess === "stopped";
@@ -149,7 +168,7 @@ export function ResponsePipeline({ device, detail }: { device: EndpointDevice; d
         aside={<Source kind="observed" />}
       >
         <ol>
-          <Stage n={1} state="done" tone="suspicious" title={`Detected: ${incidentLabel(incident.kind)}`}>
+          <Stage n={1} state="done" tone="suspicious" title={`Detected: ${incidentLabel(incident.kind, incident.event)}`}>
             <p>
               Agent clock {clockMs(incident.occurredAt)} · incident opened by the node at {clockMs(incident.openedAt)}
               {open.length > 1 && ` · ${open.length} open incidents`}
@@ -165,7 +184,8 @@ export function ResponsePipeline({ device, detail }: { device: EndpointDevice; d
             action={<ActionButton request={{ action: "access", device: device.name }} icon={<Lock />} />}
           >
             <p>
-              Fixed policy v1: <Mono className="text-fg">{incident.kind}</Mono> → {fileIncident ? "quarantined" : "suspicious"}. State changed at{" "}
+              Node policy: <Mono className="text-fg">{incident.kind}</Mono> →{" "}
+              {fileIncident && incident.event.verdict !== "suspicious" ? "quarantined" : "suspicious"}. State changed at{" "}
               {clock(device.stateChangedAt)}.
             </p>
             {accessLine}

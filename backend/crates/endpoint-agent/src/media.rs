@@ -687,6 +687,8 @@ pub async fn attach(agent: &Arc<Agent>, id: &str) -> Result<AttachResult> {
             ejected: malicious,
             lockdown,
         }),
+        behavior: None,
+        refused: None,
     };
     if let Err(e) = agent.store.push_trace(&trace).await {
         tracing::warn!(error = %e, "USB trace not stored");
@@ -783,6 +785,8 @@ async fn refuse(
             ejected: false,
             lockdown: Some(lock),
         }),
+        behavior: None,
+        refused: None,
     };
     if let Err(e) = agent.store.push_trace(&trace).await {
         tracing::warn!(error = %e, "USB trace not stored");
@@ -848,6 +852,8 @@ pub async fn detach(agent: &Arc<Agent>, id: &str) -> Result<(FileVerdict, Uuid)>
             ejected: false,
             lockdown: None,
         }),
+        behavior: None,
+        refused: None,
     };
     if let Err(e) = agent.store.push_trace(&trace).await {
         tracing::warn!(error = %e, "USB trace not stored");

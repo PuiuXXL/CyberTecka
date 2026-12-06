@@ -3,6 +3,12 @@
 // nivel cu nivel, radacina noua se compara cu cea veche si cu baseline-ul,
 // apoi fiecare fisier trece prin verificarile OWASP, reputatia hash-ului si
 // YARA. Agentul a facut totul in cateva milisecunde; ritmul este al consolei.
+// O detectie comportamentala (ransomware, T1486) are redarea ei: valul vazut in
+// fereastra, entropia fisierelor noi, extensiile si nota, regula, raspunsul local.
+// Faza 2 adauga procesul: procesul vazut, linia lui (parinte → copil), executabilul
+// si locatia lui, verificarile regulii una cate una, verdictul si oprirea locala.
+// Faza 3 adauga reteaua: conexiunile vazute, destinatia verificata in threat intel sau
+// intervalele (beaconing), verdictul, oprirea si izolarea de retea simulata a gazdei.
 
 import { Check, Minus, Pause, Play, RotateCcw, SkipForward, X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
@@ -11,25 +17,35 @@ import { StepRow, type StepState } from "@/components/stepper";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import {
+  actorOf,
   approvedPaths,
   baselineAt,
+  burstRows,
   depthFor,
+  isBehavior,
+  isRefused,
   isReplayable,
   isUsb,
   locate,
   policyVersionFor,
+  processOnly,
+  ransomExtensions,
   scriptFor,
+  stoppedAfter,
   totalTicks,
+  traceScopes,
   type ScriptStep,
+  type TraceScope,
 } from "@/domain/analysis";
 import { incidentLabel } from "@/domain/feed";
 import { integrityTones } from "@/domain/integrity";
 import type { MerkleTree as Tree } from "@/domain/merkle";
 import { STATE_META } from "@/domain/policy";
-import type { DeviceDetail, EndpointDevice, FileVerdict, ScanCheck, ScanTraceView, TraceAnalysis } from "@/domain/types";
+import type { DeviceDetail, EndpointDevice, FileVerdict, NetConnectionView, ScanCheck, ScanTraceView, TraceAnalysis } from "@/domain/types";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/store/console";
+import { LineageChain, PersistenceList, ProcLabel } from "./Processes";
 import { h6, MAX_DRAWN, TreeView, useTree, type NodeTone } from "./TreeView";
 
 const VERDICT_TEXT: Record<FileVerdict, string> = {
@@ -116,8 +132,46 @@ interface Ctx {
 const FAILED_SHORT = (cs: ScanCheck[]) =>
   cs
     .filter((c) => !c.passed)
-    .map((c) => c.id.replace(/^(owasp|hash|yara|usb)\./, ""))
+    .map((c) => c.id.replace(/^(owasp|hash|yara|usb|content)\./, ""))
     .join(", ");
+
+const SIGN = { added: "+", removed: "−", modified: "~" } as const;
+const MAX_LISTED = 8;
+
+/** Cum decide fiecare regula de proces (tooltip-ul pasului de verdict). */
+const RULE_TIP: Record<string, string> = {
+  exec_from_writable:
+    "Malicious when the executed file was flagged by the per-file analysis or arrived minutes before it ran (the dropper pattern: write, then run); suspicious when a file that was already there runs from a data folder. Running from removable media adds T1091.",
+  shell_from_document:
+    "A document viewer has no reason to start a shell: this is how a macro or an exploit in a document gets a foothold (T1059.004 after T1204.002). Malicious: the agent kills the shell subtree and leaves the viewer to the node. In the lab the viewer is recognised by its process name, which a real EDR would confirm with the image path and signer.",
+  persistence:
+    "Installers write startup entries too (sync clients, shell managers), so persistence alone is suspicious: nothing is killed. It is malicious when an entry points into a writable staging folder or its writer is already flagged malicious.",
+  c2_connection:
+    "Malicious: the destination is listed in the lab's threat-intel file. The techniques come from the intel entry (the beacon speaks HTTP: T1071.001) plus what the agent observes itself: a port that is not a well-known service port (T1571). The agent sees addresses and ports, never payloads. It kills the process and isolates the host.",
+  beaconing:
+    "Suspicious: the same process connects to the same destination at a regular interval (at least 4 connections within 120 s, mean interval 0.5 s to 300 s, jitter at most 25%). Regularity alone is not proof (update checks are regular too), so nothing is killed unless the destination is also in the threat-intel list. T1071 is the usual mapping of C2 check-ins; T1029 is not claimed because no data volume is observed.",
+};
+
+/** Explicatia izolarii de retea simulate (tooltip). */
+const ISOLATION_TIP =
+  "Simulated host network isolation: the agent keeps it in its local state (it survives a restart) and reports it in every heartbeat; the node records it, re-imposes it if the agent stops applying it, and is the only one to lift it, after the incident is remediated (Repair problem does it as a step). While it lasts, any lab process of this endpoint that opens a connection to anything but the Security Nodes is killed and reported; the agent's own channel to the nodes keeps working. On a real host this maps to firewall rules (nftables or WFP) that allow only the Security Nodes; nothing in the OS firewall is changed here (no root).";
+
+/** O conexiune: protocol, adrese, starea, eticheta threat intel. */
+function ConnLine({ c, proc }: { c: NetConnectionView; proc?: string }) {
+  return (
+    <span className="block">
+      {proc && <span className="text-fg-muted">{proc} · </span>}
+      <Mono className="text-[11px] text-fg-subtle">{c.proto}</Mono> <Mono className="text-[11px]">{c.local}</Mono> →{" "}
+      <Mono className={cn("text-[11px]", c.ioc ? "text-quarantined" : c.refused ? "text-suspicious" : "text-fg")}>{c.remote}</Mono>{" "}
+      <span className="text-fg-subtle">
+        · {c.state}
+        {c.firstSeen ? ` · first seen ${clock(c.firstSeen)}` : ""}
+        {c.ioc ? ` · ${c.ioc}` : ""}
+        {c.refused ? " · refused" : ""}
+      </span>
+    </span>
+  );
+}
 
 /** Titlul, explicatia, starea si continutul unui pas, la momentul `sub` al redarii. */
 function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
@@ -129,14 +183,24 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
   const reveal = (n: number) => (live ? Math.min(n, sub) : n);
   const media = trace.media;
   const usb = isUsb(trace);
-  const ids = new Set([...trace.analyses.map((x) => x.eventId), trace.integrityEvent, media?.eventId].filter(Boolean));
-  const incident = detail.incidents.find((i) => ids.has(i.eventId));
+  const behavior = isBehavior(trace) ? trace.behavior : undefined;
+  const burst = behavior?.burst;
+  const act = behavior?.activity;
+  const net = act?.network;
+  const refused = isRefused(trace) ? trace.refused : undefined;
+  const ids = new Set([...trace.analyses.map((x) => x.eventId), trace.integrityEvent, media?.eventId, behavior?.eventId, refused?.eventId].filter(Boolean));
+  // O detectie comportamentala deschide incidentul; analizele fisierelor ei se leaga de el.
+  const incident = (behavior && detail.incidents.find((i) => i.eventId === behavior.eventId)) ?? detail.incidents.find((i) => ids.has(i.eventId));
   // Evenimentele USB nu apar in `fileScans`: primirea lor se vede din incident sau din starea nodului.
   const atNode = usb
     ? incident || device.session.online
       ? [{ eventId: media?.eventId ?? "", occurredAt: trace.at, receivedAt: incident?.openedAt ?? trace.at }]
       : []
-    : detail.fileScans.filter((f) => ids.has(f.eventId));
+    : [
+        ...detail.behaviors.filter((f) => ids.has(f.eventId)),
+        ...detail.fileScans.filter((f) => ids.has(f.eventId)),
+        ...(detail.netRefused ?? []).filter((f) => ids.has(f.eventId)),
+      ];
   const verdict = usb ? (media?.deviceChecks.filter((c) => !c.passed).map((c) => c.severity) ?? []).reduce<FileVerdict>((w, v) => (RANK[v] > RANK[w] ? v : w), "clean") : a?.verdict;
 
   switch (step.kind) {
@@ -247,6 +311,455 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
             {trace.analyses.length === 0 && "No files."}
           </span>
         ),
+      };
+    }
+    case "burst": {
+      const rows = burstRows(burst?.files ?? []);
+      const listed = Math.min(rows.length, MAX_LISTED);
+      const shown = Math.min(reveal(rows.length), listed);
+      const span = burst ? (burst.lastAt - burst.firstAt) / 1000 : 0;
+      const windowS = (burst?.windowMs ?? 10_000) / 1000;
+      return {
+        title: "Burst of changes",
+        tip: `The ransomware rule keeps a ${windowS} s sliding window over what the folder scans see. A burst is at least ${burst?.minFiles ?? 3} existing files rewritten, renamed or deleted inside the window; new files alone (a copy, a download) are not a burst. A scan runs 0.5 s after the folder goes quiet, so the rule sees a burst within about a second.`,
+        state: (burst && burst.affected >= burst.minFiles ? "failed" : "done") as StepState,
+        at: clock(burst?.firstAt ?? trace.at),
+        body: (
+          <span className="block space-y-0.5">
+            {rows.slice(0, shown).map(({ file: f, replacedBy }) => (
+              <span key={f.path} className="block">
+                <span className={f.change === "added" ? "text-fg" : "text-quarantined"}>{SIGN[f.change]}</span> <Mono className="text-[11px] text-fg-muted">{f.path}</Mono>
+                {replacedBy ? (
+                  <>
+                    {" "}
+                    → <Mono className="text-[11px] text-quarantined">{fileName(replacedBy.path)}</Mono>
+                  </>
+                ) : (
+                  <> · {f.change === "added" ? "new" : f.change}</>
+                )}
+              </span>
+            ))}
+            {rows.length > listed && shown >= listed && <span className="block text-fg-subtle">+{rows.length - listed} more</span>}
+            {(!live || sub > listed) && burst && (
+              <span className="block text-fg-subtle">
+                {burst.affected} existing file{burst.affected === 1 ? "" : "s"} rewritten, renamed or deleted {span < 0.001 ? "in one scan" : `within ${span.toFixed(1)} s`} · rule: at least{" "}
+                {burst.minFiles} within {windowS} s
+              </span>
+            )}
+          </span>
+        ),
+      };
+    }
+    case "measure": {
+      const written = (burst?.files ?? []).filter((f) => f.change !== "removed");
+      const shown = Math.min(reveal(written.length), MAX_LISTED);
+      const min = burst?.entropyMinBytes ?? 512;
+      return {
+        title: "Measure the new content",
+        tip: `Shannon entropy of each new file's bytes. Encrypted data looks random: close to 8 bits per byte. Above ${burst?.entropyThreshold ?? 7.2} bits/byte over at least ${min} bytes, with no compressed or media signature (ZIP, PNG, JPEG, gzip, PDF…), the content looks encrypted. Smaller files are not judged: a few hundred random bytes measure well below 8.`,
+        state: (written.some((f) => f.encrypted) ? "failed" : "done") as StepState,
+        body: (
+          <span className="block space-y-0.5">
+            {written.slice(0, shown).map((f) => (
+              <span key={f.path} className="block">
+                <Mono className="text-[11px] text-fg-muted">{fileName(f.path)}</Mono> ·{" "}
+                {f.entropy !== undefined ? `${f.entropy.toFixed(2)} bits/byte` : "not measured"}
+                {f.size !== undefined && <span className="text-fg-subtle"> · {f.size} B</span>} ·{" "}
+                {f.encrypted ? (
+                  <span className="text-quarantined">looks encrypted</span>
+                ) : f.container ? (
+                  <span className="text-fg-subtle">{f.container}: exempt</span>
+                ) : f.size !== undefined && f.size < min ? (
+                  <span className="text-fg-subtle">too small to judge</span>
+                ) : (
+                  <span className="text-fg-subtle">plain content</span>
+                )}
+              </span>
+            ))}
+            {written.length > MAX_LISTED && shown >= MAX_LISTED && <span className="block text-fg-subtle">+{written.length - MAX_LISTED} more</span>}
+          </span>
+        ),
+      };
+    }
+    case "evidence": {
+      const files = burst?.files ?? [];
+      const exts = ransomExtensions(files);
+      const notes = files.filter((f) => f.ransomNote);
+      const yaraNote = (path: string) => trace.analyses.some((x) => x.path === path && x.checks.some((c) => !c.passed && c.id === "yara.Ransom_Note"));
+      return {
+        title: "Extensions and ransom note",
+        tip: "A ransomware extension (.locked, .enc, .crypt…) on a file that replaced an existing one, and a file named like a ransom note (README_DECRYPT, HOW_TO_RECOVER…). The note's text is also checked by the Ransom_Note YARA rule in its own analysis. .lock is not on the list: Cargo.lock and yarn.lock are ordinary files.",
+        state: (exts.length || notes.length ? "failed" : "done") as StepState,
+        body: (
+          <span className="block space-y-0.5">
+            {exts.map((e) => (
+              <span key={e.ext} className="block">
+                <Mono className="text-[11px] text-quarantined">{e.ext}</Mono> · {e.files} file{e.files === 1 ? "" : "s"}
+                {e.replacing ? <span className="text-fg-subtle"> · {e.replacing === e.files ? "each" : e.replacing} replacing an existing file</span> : null}
+              </span>
+            ))}
+            {reveal(3) >= 2 &&
+              notes.map((f) => (
+                <span key={f.path} className="block">
+                  ransom note <Mono className="text-[11px] text-quarantined">{f.path}</Mono>
+                  {yaraNote(f.path) && <span className="text-fg-subtle"> · its text matched YARA Ransom_Note</span>}
+                </span>
+              ))}
+            {!exts.length && !notes.length && "No ransomware extension and no ransom note."}
+          </span>
+        ),
+      };
+    }
+    case "rule": {
+      const b = behavior!;
+      const conditions: [string, boolean, string][] = burst
+        ? [
+            ["Burst", burst.affected >= burst.minFiles, `${burst.affected} existing files, at least ${burst.minFiles}`],
+            ["Encryption evidence", burst.evidenceFiles >= burst.minEvidence, `${burst.evidenceFiles} new files, at least ${burst.minEvidence}`],
+            ["Ransom note", burst.files.some((f) => f.ransomNote), "extra evidence"],
+          ]
+        : [];
+      return {
+        title: `Rule ${b.ruleId} · ${b.verdict}`,
+        tip: "Malicious when a burst comes with at least 2 new files carrying encryption evidence (entropy or a ransomware extension); a ransom note is extra evidence. A burst with a single piece of evidence, or a note next to an encrypted file, is suspicious. New files alone, ordinary edits, archives and bulk deletions do not match. MITRE ATT&CK T1486: Data Encrypted for Impact.",
+        state: "failed" as StepState,
+        body: (
+          <span className="block space-y-1">
+            {conditions.slice(0, reveal(conditions.length)).map(([label, met, text]) => (
+              <span key={label} className="flex items-start gap-1.5">
+                {met ? <X className={cn("mt-0.5 size-3 shrink-0", VERDICT_TEXT[b.verdict])} /> : <Minus className="mt-0.5 size-3 shrink-0 text-fg-muted" />}
+                <span>
+                  {label} <span className="text-fg-subtle">· {text}</span>
+                </span>
+              </span>
+            ))}
+            <span className="block">
+              MITRE ATT&CK <Mono className={cn("text-[11px]", VERDICT_TEXT[b.verdict])}>{b.mitre.join(" · ")}</Mono>
+            </span>
+          </span>
+        ),
+      };
+    }
+    case "respond": {
+      const b = behavior!;
+      const shown = reveal(b.response.length);
+      return {
+        title: "Local response",
+        tip: "What the agent did on its own, before the node decides: flagged files go to its read-only quarantine vault, it proposes no snapshot while the burst lasts, and it reports. It does not repair approved files: restoring the baseline is the node's decision. No lab process was attributed to this burst (Phase 1 traces have no process telemetry), so nothing was killed.",
+        state: "done" as StepState,
+        body: (
+          <span className="block space-y-0.5">
+            {b.response.slice(0, shown).map((r) => (
+              <span key={r} className="block">
+                {r}
+              </span>
+            ))}
+            {b.process && (
+              <span className="block">
+                process <Mono className="text-[11px]">{b.process.pid}</Mono>
+                {b.process.exe ? <> · <Mono className="text-[11px] text-fg-muted">{b.process.exe}</Mono></> : null}
+              </span>
+            )}
+            {(!live || shown >= b.response.length) && trace.afterContainment && (
+              <span className="block text-fg-subtle">
+                Root now <Mono className="text-[11px]">{h6(trace.afterContainment.root)}</Mono>
+              </span>
+            )}
+          </span>
+        ),
+      };
+    }
+    case "artifacts": {
+      const items = act?.persistence ?? [];
+      return {
+        title: `Persistence written · ${items.length} entr${items.length === 1 ? "y" : "ies"}`,
+        tip: "The agent watches the persistence locations of this endpoint's lab home (.demo/agents/<agent>/home, never the real home): shell startup files (.bashrc, .profile: T1546.004), XDG autostart entries (.config/autostart/*.desktop: T1547.013), systemd user units (.config/systemd/user/*.service: T1543.002) and a crontab file (T1053.003). Any entry added or changed after the agent started is reported.",
+        state: "failed" as StepState,
+        at: items[0]?.seenAt ? clock(items[0].seenAt) : undefined,
+        body: <PersistenceList items={items.map((x) => ({ ...x, state: "present" as const }))} shown={reveal(items.length)} />,
+      };
+    }
+    case "proc_seen": {
+      const p = actorOf(trace);
+      return {
+        title: p ? `Process seen · ${p.name}` : "Process not attributed",
+        tip: `The agent polls /proc (unprivileged) and keeps the table of this endpoint's lab processes: only processes carrying its marker (CYBERTECKA_ENDPOINT=${device.name}, same OS user) and their descendants, because three endpoints share this machine. A real deployment monitors the whole host with privileges (eBPF or auditd). Polling can miss processes that live shorter than one interval.`,
+        state: (p ? "done" : "missing") as StepState,
+        at: p?.startedAt ? clock(p.startedAt) : undefined,
+        body: p ? (
+          <span className="block space-y-0.5">
+            <span className="block">
+              <ProcLabel p={p} decided={false} /> <span className="text-fg-subtle">· ppid {p.ppid} · start {p.startTime}</span>
+            </span>
+            {p.cmdline && <Mono className="block truncate text-[11px] text-fg-muted">{p.cmdline}</Mono>}
+            {p.cwd && (
+              <span className="block truncate text-[11px] text-fg-subtle">
+                cwd <Mono className="text-[11px]">{p.cwd}</Mono>
+              </span>
+            )}
+            {act?.attribution && <span className="block text-fg-subtle">attribution: {act.attribution}</span>}
+          </span>
+        ) : (
+          <>No lab process could be tied to this activity{act?.attribution ? ` (${act.attribution})` : ""}; nothing to stop.</>
+        ),
+      };
+    }
+    case "lineage": {
+      const lin = act?.lineage ?? [];
+      return {
+        title: "Lineage · parent → child",
+        tip: "The in-scope ancestors of the process, oldest first, following the parent PID of each one. (PID, start time) identifies a process even after its PID is reused.",
+        state: "done" as StepState,
+        body: <LineageChain lineage={lin} shown={reveal(lin.length)} decided={false} />,
+      };
+    }
+    case "exe": {
+      const t = act?.target;
+      const p = actorOf(trace);
+      const where = t?.location === "monitored" ? "the monitored folder" : t?.location === "media" ? "removable media" : "outside the watched folders";
+      const age = t?.ageS;
+      return {
+        title: t ? `Runs a file from ${where}` : "Executable",
+        tip: "What the process runs and where it lives: the executable (/proc/<pid>/exe) or, for an interpreter (sh, bash, python…), the script it was given. A file in the monitored data folder or on a USB stick is user-writable: it can arrive and run without any installation. The executable's SHA-256 is cached by path, size and modification time.",
+        state: (t && t.location !== "other" ? "failed" : "done") as StepState,
+        body: t ? (
+          <span className="block space-y-0.5">
+            <Mono className="block break-all text-[11px] text-fg">{t.relative ?? t.path}</Mono>
+            <span className="block text-fg-subtle">
+              {t.via === "interpreter argument" && t.interpreter ? (
+                <>
+                  run by <Mono className="text-[11px]">{t.interpreter}</Mono> ·{" "}
+                </>
+              ) : null}
+              {t.sha256 ? (
+                <>
+                  sha256 <Mono className="text-[11px]">{h6(t.sha256)}</Mono> ·{" "}
+                </>
+              ) : null}
+              {t.size !== undefined ? `${t.size} B · ` : ""}
+              {age !== undefined ? `arrived ${age < 60 ? `${age.toFixed(1)} s` : `${Math.round(age / 60)} min`} before it ran` : "arrival time not known"}
+            </span>
+            {(t.analysis || t.stick) && (
+              <span className="block">
+                {t.stick ? `stick ${t.stick}${t.stickVerdict ? ` · ${t.stickVerdict}` : ""} · ` : null}
+                {t.analysis ? (
+                  <>
+                    per-file analysis <span className={VERDICT_TEXT[t.analysis]}>{t.analysis}</span>
+                    {t.contained ? " · moved to the quarantine vault" : ""}
+                  </>
+                ) : null}
+              </span>
+            )}
+          </span>
+        ) : p ? (
+          <span className="block space-y-0.5">
+            <Mono className="block break-all text-[11px] text-fg">{p.exe ?? "executable not readable"}</Mono>
+            <span className="block text-fg-subtle">sha256 {p.exeSha256 ? <Mono className="text-[11px]">{h6(p.exeSha256)}</Mono> : "not computed"}</span>
+          </span>
+        ) : undefined,
+      };
+    }
+    case "checks": {
+      const cs = act?.checks ?? [];
+      const v = behavior?.verdict ?? "suspicious";
+      return {
+        title: "Rule checks",
+        tip: "The rule's conditions, one by one, as the agent evaluated them. A matched condition is evidence; together they decide the verdict.",
+        state: (cs.some((c) => c.matched) ? "failed" : "done") as StepState,
+        body: (
+          <span className="block space-y-1">
+            {cs.slice(0, reveal(cs.length)).map((c) => (
+              <span key={c.id || c.title} className="flex items-start gap-1.5">
+                {c.matched ? <X className={cn("mt-0.5 size-3 shrink-0", VERDICT_TEXT[v])} /> : <Check className="mt-0.5 size-3 shrink-0 text-fg-faint" />}
+                <span className="min-w-0">
+                  <span className={c.matched ? "text-fg" : "text-fg-subtle"}>{c.title}</span>
+                  {c.matched && c.mitre.length > 0 && <Mono className={cn("ml-1.5 text-[10.5px]", VERDICT_TEXT[v])}>{c.mitre.join(" · ")}</Mono>}
+                  {c.detail && <span className="block text-[11.5px] text-fg-subtle">{c.detail}</span>}
+                </span>
+              </span>
+            ))}
+          </span>
+        ),
+      };
+    }
+    case "proc_rule": {
+      const b = behavior!;
+      return {
+        title: `Rule ${b.ruleId} · ${b.verdict}`,
+        tip: RULE_TIP[b.ruleId] ?? "The rule's verdict and the MITRE ATT&CK techniques it claims.",
+        state: "failed" as StepState,
+        body: (
+          <span className="block space-y-0.5">
+            <span className="block">{b.title}</span>
+            <span className="block">
+              MITRE ATT&CK <Mono className={cn("text-[11px]", VERDICT_TEXT[b.verdict])}>{b.mitre.join(" · ")}</Mono>
+            </span>
+            {b.evidence.slice(0, reveal(Math.min(b.evidence.length, 3))).map((e) => (
+              <span key={e} className="block text-fg-subtle">
+                {e}
+              </span>
+            ))}
+          </span>
+        ),
+      };
+    }
+    case "net_seen": {
+      const p = actorOf(trace);
+      const conns = refused ? [refused.connection] : (net?.connections ?? []);
+      const name = p ? `${p.name} (pid ${p.pid})` : undefined;
+      return {
+        title: refused
+          ? `New connection while isolated · ${refused.connection.remote}`
+          : `Connections seen · ${conns.length} to ${net?.destination ?? "?"}`,
+        tip: "The agent reads /proc/net/tcp, tcp6, udp and udp6 (unprivileged) and ties each socket to a process through its inode in /proc/<pid>/fd, only for this endpoint's lab processes: other programs' connections are never read into the table. Sampling every 200 ms can miss a connection shorter than that; a real deployment hooks connect() (eBPF, ETW).",
+        state: "failed" as StepState,
+        at: conns[0]?.firstSeen ? clock(conns[0].firstSeen) : undefined,
+        body: (
+          <span className="block space-y-0.5">
+            {conns.slice(0, reveal(Math.min(conns.length, 6))).map((c, i) => (
+              <ConnLine key={`${c.inode ?? i}`} c={c} proc={i === 0 ? name : undefined} />
+            ))}
+            {conns.length > 6 && <span className="block text-fg-faint">+{conns.length - 6} earlier</span>}
+          </span>
+        ),
+      };
+    }
+    case "interval": {
+      const bs = net?.beacon;
+      const iv = bs?.intervalsMs ?? [];
+      const sec = (ms: number) => (ms / 1000).toFixed(2);
+      return {
+        title: bs ? `Interval ${sec(bs.meanMs)} s · jitter ${Math.round(bs.jitter * 100)}%` : "Interval",
+        tip: `Beaconing rule: at least ${bs?.minConnections ?? 4} distinct connections from the same process to the same destination within ${Math.round((bs?.windowMs ?? 120000) / 1000)} s, a mean interval between ${sec(bs?.minIntervalMs ?? 500)} s and ${Math.round((bs?.maxIntervalMs ?? 300000) / 1000)} s and a jitter (standard deviation / mean) of at most ${Math.round((bs?.maxJitter ?? 0.25) * 100)}%. Each connection is timed when the sensor first sees it, to ${bs?.resolutionMs ?? 200} ms.`,
+        state: (bs?.regular ? "failed" : "done") as StepState,
+        body: bs ? (
+          <span className="block space-y-0.5">
+            <span className="block">
+              {bs.connections} connections · intervals <Mono className="text-[11px]">{iv.slice(0, reveal(iv.length)).map((x) => `${x}`).join(", ")}</Mono> ms
+            </span>
+            <span className="block text-fg-subtle">
+              mean {sec(bs.meanMs)} s · stddev {sec(bs.stddevMs)} s · {bs.regular ? "regular" : "irregular"} (at most {Math.round(bs.maxJitter * 100)}%)
+            </span>
+          </span>
+        ) : undefined,
+      };
+    }
+    case "intel": {
+      const ioc = net?.ioc;
+      return {
+        title: ioc ? `Threat intel · ${ioc.label}` : "Threat intel · not listed",
+        tip: "The destination (address and port, IPv4-mapped addresses normalised) is checked against the agent's local threat-intel list, config/demo/threat-intel.json: no network lookup, no DNS. The lab list holds only loopback addresses of the inert samples.",
+        state: (ioc ? "failed" : "done") as StepState,
+        body: ioc ? (
+          <span className="block space-y-0.5">
+            <span className="block">
+              <Mono className="text-[11px] text-quarantined">{ioc.indicator}</Mono> listed in {ioc.source}
+              {ioc.mitre.length > 0 && (
+                <>
+                  {" "}
+                  · <Mono className="text-[11px] text-quarantined">{ioc.mitre.join(" · ")}</Mono>
+                </>
+              )}
+            </span>
+            {ioc.note && <span className="block text-fg-subtle">{ioc.note}</span>}
+          </span>
+        ) : (
+          <>
+            <Mono className="text-[11px]">{net?.destination}</Mono> is not in {net?.intel ?? "the threat-intel list"}: regular check-ins alone are suspicious, not proof.
+          </>
+        ),
+      };
+    }
+    case "isolate": {
+      const iso = refused?.isolation ?? net?.isolation;
+      const fresh = !refused && iso?.eventId === behavior?.eventId;
+      return {
+        title: refused ? "Host is isolated · only the Security Nodes allowed" : fresh ? "Network isolated (simulated)" : "Network isolation already in force",
+        tip: ISOLATION_TIP,
+        state: (refused ? "failed" : "done") as StepState,
+        at: iso ? clock(iso.since) : undefined,
+        body: iso ? (
+          <span className="block space-y-0.5">
+            <span className="block">
+              allowed: <Mono className="text-[11px]">{iso.allowed.join(", ") || "the Security Nodes"}</Mono>
+            </span>
+            <span className="block text-fg-subtle">
+              {refused ? `isolated since ${clock(iso.since)} by ${iso.ruleId.replaceAll("_", " ")}; ${refused.connection.remote} is not a Security Node` : iso.reason}
+            </span>
+            <span className="block text-fg-faint">Simulated: no OS firewall rule is changed; on a real host, nftables or WFP rules.</span>
+          </span>
+        ) : undefined,
+      };
+    }
+    case "kill": {
+      if (refused) {
+        const k = refused.kill;
+        const killed = k?.targets.filter((x) => x.outcome === "killed") ?? [];
+        return {
+          title: k ? `Killed by the agent · ${k.signal}` : "Process not stopped",
+          tip: "While the host is isolated the agent kills (SIGKILL, through a pidfd after re-checking user, marker and start time) any lab process that opens a connection to anything but the Security Nodes, and reports it. No new incident: the endpoint is already blocked by the detection that isolated it.",
+          state: (killed.length ? "done" : "failed") as StepState,
+          at: k?.at ? clock(k.at) : undefined,
+          body: (
+            <span className="block space-y-0.5">
+              {(k?.targets ?? []).slice(0, reveal(k?.targets.length ?? 0)).map((x) => (
+                <span key={`t${x.pid}-${x.startTime}`} className="block">
+                  <ProcLabel p={{ name: x.name, pid: x.pid, state: x.outcome === "killed" ? "killed" : "running", flags: [] }} />{" "}
+                  <span className={x.outcome === "killed" ? "text-recovering" : "text-suspicious"}>{x.outcome}</span>
+                </span>
+              ))}
+              {k?.summary && <span className="block text-fg-subtle">{k.summary}</span>}
+            </span>
+          ),
+        };
+      }
+      const b = behavior!;
+      const k = act?.kill;
+      const stop = stoppedAfter(trace, detail);
+      const killed = k?.targets.filter((x) => x.outcome === "killed") ?? [];
+      const rows: { key: string; node: ReactNode }[] = [
+        ...(k?.targets ?? []).map((x) => ({
+          key: `t${x.pid}-${x.startTime}`,
+          node: (
+            <>
+              <ProcLabel p={{ name: x.name, pid: x.pid, state: x.outcome === "killed" ? "killed" : "running", flags: [] }} />{" "}
+              <span className={x.outcome === "killed" ? "text-recovering" : "text-suspicious"}>{x.outcome}</span>
+              {x.detail ? <span className="text-fg-subtle"> · {x.detail}</span> : null}
+            </>
+          ),
+        })),
+        ...b.response.map((r) => ({ key: `r${r}`, node: <>{r}</> })),
+      ];
+      const done = !live || sub > rows.length;
+      return {
+        title: k
+          ? `Killed by the ${k.by} · ${k.signal}${killed.length > 1 ? ` · ${killed.length} processes` : ""}`
+          : b.verdict === "malicious"
+            ? "Local response · nothing killed"
+            : "Local response · no kill (suspicious)",
+        tip: "Local prevention, like the USB auto-eject: on a malicious verdict the agent kills the process and its marked subtree at once (SIGKILL), without waiting for the node. Before each kill it checks again: same OS user, still carries this endpoint's marker, same start time (no PID reuse), never PID 1, never the agent or its parent. A suspicious verdict kills nothing; the node decides, and Repair problem asks it to stop what is still running.",
+        state: (k ? (killed.length ? "done" : "failed") : b.verdict === "malicious" ? "missing" : "done") as StepState,
+        at: k?.at ? clock(k.at) : undefined,
+        body: (
+          <span className="block space-y-0.5">
+            {rows.slice(0, reveal(rows.length)).map((r) => (
+              <span key={r.key} className="block">
+                {r.node}
+              </span>
+            ))}
+            {stop && done && <span className="block text-recovering">Stopped after {stop.affected} of the {stop.of} approved files; the rest were not touched.</span>}
+            {k?.summary && done && <span className="block text-fg-subtle">{k.summary}</span>}
+          </span>
+        ),
+      };
+    }
+    case "entropy": {
+      const cs = stage("content");
+      return {
+        title: "Content entropy",
+        tip: "Shannon entropy of the bytes. Above 7.2 bits/byte over at least 512 bytes, with no compressed or media signature, the content looks encrypted: suspicious. One encrypted file alone could be a legitimate archive, so no ATT&CK technique is claimed here; the ransomware rule judges bursts.",
+        state: (passed(cs) ? "done" : "failed") as StepState,
+        body: <Checks checks={cs} shown={reveal(cs.length)} />,
       };
     }
     case "seen":
@@ -516,10 +1029,14 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
     }
     case "decision":
       return {
-        title: incident ? `Node decision · ${incidentLabel(incident.kind)}` : "Node decision",
+        title: incident ? `Node decision · ${incidentLabel(incident.kind, incident.event)}` : "Node decision",
         tip: usb
           ? "The node applies its fixed policy: a malicious device quarantines the endpoint and the node records the USB lockdown (only the node can lift it); a suspicious one marks it suspicious; a clean one, new or known, and a refused one are only recorded."
-          : "The node applies its fixed policy: a malicious file quarantines the device, a suspicious file marks it suspicious, a clean new file is only recorded. A changed approved file is always quarantine.",
+          : refused || net
+            ? "The node applies policy v5: a malicious network detection opens one incident, quarantines the endpoint and records the host's network isolation (re-imposed from heartbeats, lifted only by the node after the incident is remediated); a suspicious one (beaconing to an unlisted address) marks it suspicious. A connection made during isolation (the process is killed right after it connects) is only recorded. An isolated endpoint is never reintegrated."
+            : behavior
+            ? "The node applies policy v5: a malicious behavior detection opens one incident and quarantines the endpoint; a suspicious one marks it suspicious. The file analyses and integrity changes of the files a malicious detection names are recorded under that incident, not as new ones. Files named by a detection are never approved into the baseline automatically. Reintegration also waits until no flagged process is still running and no persistence entry is left."
+            : "The node applies its fixed policy: a malicious file quarantines the device, a suspicious file marks it suspicious, a clean new file is only recorded. A changed approved file is always quarantine.",
         state: (incident ? "failed" : atNode.length ? "done" : "missing") as StepState,
         at: incident ? clock(incident.openedAt) : undefined,
         body: ctx.historical ? (
@@ -557,12 +1074,56 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
 }
 
 /** Arborele afisat la pasul curent, cu tonul fiecarui nod. */
+/**
+ * Pentru o detectie numai de proces (nimic schimbat in director): linia procesului
+ * in locul arborelui Merkle. Detectiile apar la verdict, oprirea la pasul de oprire.
+ */
+function ProcessStage({ script, current, sub, live, ctx }: { script: ScriptStep[]; current: number; sub: number; live: boolean; ctx: Ctx }) {
+  const act = ctx.trace.behavior?.activity ?? ctx.trace.refused;
+  if (!act) return null;
+  const net = ctx.trace.behavior?.activity?.network;
+  const conn = ctx.trace.refused?.connection;
+  const iso = net?.isolation ?? ctx.trace.refused?.isolation;
+  const kinds = script.map((x) => x.kind);
+  const reached = (k: ScriptStep["kind"]) => {
+    const i = kinds.indexOf(k);
+    return i >= 0 && (!live || i < current || (i === current && sub > 0));
+  };
+  const lin = act.lineage;
+  if (lin.length === 0)
+    return (
+      <p className="text-xs text-fg-subtle">
+        Writer not attributed: no lab process of {ctx.device.name} held these files open or was active when they changed.
+      </p>
+    );
+  const shown = !kinds.includes("lineage") || reached("lineage") ? lin.length : 1;
+  const actor = lin[lin.length - 1];
+  return (
+    <div>
+      <LineageChain lineage={lin} shown={shown} decided={reached("proc_rule") || reached("rule") || reached("kill")} killed={reached("kill") ? act.kill?.targets : undefined} />
+      {(net || conn) && (
+        <p className="mt-2 text-[11px] text-fg-subtle">
+          → <Mono className={cn("text-[11px]", net?.ioc ? "text-quarantined" : "text-fg-muted")}>{net?.destination ?? conn?.remote}</Mono>
+          {net?.ioc && reached("intel") ? ` · ${net.ioc.label}` : ""}
+          {iso && reached("isolate") ? " · network isolated" : ""}
+        </p>
+      )}
+      <p className="mt-2 text-[11px] text-fg-faint">
+        Lab processes of {ctx.device.name} · pid {actor.pid} · start {actor.startTime}
+      </p>
+    </div>
+  );
+}
+
 function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; current: number; sub: number; live: boolean; ctx: Ctx }) {
+  if (processOnly(ctx.trace)) return <ProcessStage script={script} current={current} sub={sub} live={live} ctx={ctx} />;
   const { trace, prev, obs, fin, content, detail } = ctx;
   const usb = isUsb(trace);
   const kind = script[current]?.kind ?? script.at(-1)?.kind ?? "decision";
   const before = kind === "seen" || kind === "leaf" || kind === "usb_seen" || kind === "identify";
-  const after = kind === "contain" || kind === "eject" || kind === "lockdown" || kind === "report" || kind === "decision" || kind === "baseline";
+  const after =
+    kind === "contain" || kind === "eject" || kind === "lockdown" || kind === "report" || kind === "decision" || kind === "baseline" || kind === "respond";
+  const entropyOf = new Map((trace.behavior?.burst?.files ?? []).filter((f) => f.entropy !== undefined).map((f) => [f.path, f.entropy!]));
   const approvedNow = kind === "baseline" && !!policyVersionFor(detail, trace);
   const showContent = usb && kind === "content";
   const tree = showContent ? content : before ? prev : after && fin ? fin : obs;
@@ -575,7 +1136,10 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
   // Pana la verdict, frunza ramane doar "schimbata".
   const decided = new Set<string>();
   script.forEach((s, i) => {
-    if (s.kind !== "verdict" || !(i < current || (i === current && sub > 0) || !live)) return;
+    if (!(i < current || (i === current && sub > 0) || !live)) return;
+    // Detectie comportamentala: verdictele fisierelor apar odata cu verdictul regulii.
+    if (s.kind === "rule") for (const a of trace.analyses) decided.add(a.path);
+    if (s.kind !== "verdict") return;
     if (usb && trace.media) decided.add(trace.media.device.leafPath);
     else if (s.analysis !== undefined) decided.add(trace.analyses[s.analysis].path);
   });
@@ -612,7 +1176,7 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
     }
     if (tree !== obs) return "normal";
     if (kind === "rebuild" && live && level > sub) return "pending";
-    if (kind === "rebuild" || kind === "roots") return changed[level]?.has(i) ? "accent" : "normal";
+    if (kind === "rebuild" || kind === "roots" || kind === "burst") return changed[level]?.has(i) ? "accent" : "normal";
     return usb ? "normal" : severityTones[level][i];
   };
 
@@ -639,6 +1203,7 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
           const path = tree.leaves[i].path;
           if (before || !changedPaths.has(path)) return undefined;
           if (approvedNow) return "approved";
+          if ((kind === "measure" || kind === "evidence") && entropyOf.has(path)) return `${entropyOf.get(path)!.toFixed(2)} bits/B`;
           const v = verdictOf.get(path);
           if (v && decided.has(path)) return usb ? v : `new · ${v}`;
           return usb ? "attached" : trace.changes.find((c) => c.path === path)?.change;
@@ -649,12 +1214,43 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
   );
 }
 
+/** Titlul sectiunii de analiza pentru o urma. */
+export const analysisTitle = (t: ScanTraceView) => (isUsb(t) ? "Hardware change analysis" : processOnly(t) ? "Process analysis" : "Change analysis");
+
 /** Eticheta unei urme in lista: schimbarea principala si verdictul cel mai sever. */
 function TraceChip({ trace, active, onClick }: { trace: ScanTraceView; active: boolean; onClick: () => void }) {
   const verdicts = [...trace.analyses.map((a) => a.verdict), ...(trace.media?.deviceChecks.filter((c) => !c.passed).map((c) => c.severity) ?? [])];
   const worst = verdicts.sort((x, y) => RANK[y] - RANK[x])[0];
   const main = trace.changes[0];
   const refused = trace.cause === "usb_refused";
+  const b = isBehavior(trace) ? trace.behavior : undefined;
+  if (isRefused(trace))
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={cn(
+          "rounded-md border px-2 py-0.5 text-[11.5px] transition-colors",
+          active ? "border-fg/40 text-fg" : "border-line text-fg-subtle hover:text-fg-muted",
+        )}
+      >
+        <span className="text-suspicious">×</span> Connection during isolation · {trace.refused!.connection.remote} <span className="text-fg-faint">{clock(trace.at)}</span>
+      </button>
+    );
+  if (b)
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={cn(
+          "rounded-md border px-2 py-0.5 text-[11.5px] transition-colors",
+          active ? "border-fg/40 text-fg" : "border-line text-fg-subtle hover:text-fg-muted",
+        )}
+      >
+        <span className={VERDICT_TEXT[b.verdict]}>!</span> {incidentLabel(`behavior_${b.ruleId}`).split(" · ")[0]}
+        {b.burst ? ` · ${b.burst.affected} files` : actorOf(trace) ? ` · ${actorOf(trace)!.name}` : ""} <span className="text-fg-faint">{clock(trace.at)}</span>
+      </button>
+    );
   const sign = refused ? "×" : main?.change === "added" ? "+" : main?.change === "removed" ? "−" : "~";
   return (
     <button
@@ -671,14 +1267,14 @@ function TraceChip({ trace, active, onClick }: { trace: ScanTraceView; active: b
   );
 }
 
-export function ChangeAnalysis({ device, detail, scope }: { device: EndpointDevice; detail: DeviceDetail; scope: "files" | "hardware" }) {
+export function ChangeAnalysis({ device, detail, scope }: { device: EndpointDevice; detail: DeviceDetail; scope: TraceScope }) {
   const replay = useConsole((s) => s.analyses[device.id]);
   const start = useConsole((s) => s.startAnalysis);
   const toggle = useConsole((s) => s.toggleAnalysis);
   const skip = useConsole((s) => s.skipAnalysis);
   const [picked, setPicked] = useState<string | null>(null);
 
-  const traces = useMemo(() => detail.traces.filter((t) => isReplayable(t) && isUsb(t) === (scope === "hardware")).slice(0, 6), [detail.traces, scope]);
+  const traces = useMemo(() => detail.traces.filter((t) => isReplayable(t) && traceScopes(t).includes(scope)).slice(0, 6), [detail.traces, scope]);
   const running = !!replay && replay.tick < replay.total && traces.some((t) => t.id === replay.traceId);
   const trace = (running ? traces.find((t) => t.id === replay.traceId) : undefined) ?? traces.find((t) => t.id === picked) ?? traces[0];
 
@@ -697,7 +1293,7 @@ export function ChangeAnalysis({ device, detail, scope }: { device: EndpointDevi
   return (
     <section className="border-t border-line px-5 pt-4">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <h3 className="label-caps">{isUsb(trace) ? "Hardware change analysis" : "Change analysis"}</h3>
+        <h3 className="label-caps">{analysisTitle(trace)}</h3>
         <span className="flex items-center gap-1">
           {live ? (
             <>
@@ -770,7 +1366,7 @@ export function StaticChangeAnalysis({ device, detail, trace }: { device: Endpoi
   const content = useTree(trace.media?.content.entries.length ? trace.media.content.entries : undefined);
   const script = scriptFor(trace, approvedPaths(detail, trace));
   const kinds: string[] = script.map((s) => s.kind);
-  const focus = ["verdict", "diff", "roots"].map((k) => kinds.lastIndexOf(k)).find((i) => i >= 0) ?? script.length;
+  const focus = ["verdict", "rule", "diff", "roots"].map((k) => kinds.lastIndexOf(k)).find((i) => i >= 0) ?? script.length;
   const ctx: Ctx = { device, detail, trace, prev, obs, fin, content, historical: true };
   return (
     <div>

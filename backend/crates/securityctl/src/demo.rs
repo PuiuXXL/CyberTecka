@@ -466,6 +466,31 @@ pub async fn usb_unlock(lab: &Lab, agent: &str) -> Result<String> {
     Ok(format!("{message}; delivered when the agent connects"))
 }
 
+/// Izolarea de retea aplicata acum de agent (din tabela proceselor).
+pub async fn agent_isolation(lab: &Lab, agent: &str) -> Result<Option<security_common::admin::NetIsolation>> {
+    match client::agent(lab, agent, &AgentRequest::Processes).await? {
+        AgentResponse::Processes { table } => Ok(table.isolation),
+        AgentResponse::Error { message } => Err(Error::Failed(format!("{agent}: {message}"))),
+        _ => Ok(None),
+    }
+}
+
+/// Cere nodului ridicarea izolarii de retea si asteapta ca agentul sa o aplice.
+pub async fn net_release(lab: &Lab, agent: &str) -> Result<String> {
+    let message = client::node_done(lab, &NodeRequest::NetRelease { device: agent.into() }).await?;
+    // Comanda pleaca prin canalul AHPQ: un agent neconectat o primeste la urmatoarea sesiune.
+    if client::device(lab, agent).await?.connectivity == "online" {
+        wait_until(
+            &format!("{agent} network isolation lifted"),
+            Duration::from_secs(30),
+            || async { Ok(agent_isolation(lab, agent).await?.is_none().then_some(())) },
+        )
+        .await?;
+        return Ok(format!("{message}; the agent lifted it"));
+    }
+    Ok(format!("{message}; delivered when the agent connects"))
+}
+
 /// Decizia administratorului: stick-ul devine de incredere pe acest endpoint;
 /// agentul il primeste prin AHPQ (asteptat cand agentul este conectat).
 pub async fn usb_trust(lab: &Lab, agent: &str, id: &str) -> Result<String> {

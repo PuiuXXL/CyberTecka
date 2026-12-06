@@ -82,7 +82,15 @@ function EndpointNodeImpl({ data }: NodeProps<Node<TopologyNodeData>>) {
       >
         <span>Endpoint agent</span>
         <Sep />
-        {link === "connected" ? (
+        {d.netIsolatedSince !== undefined ? (
+          // Izolarea de retea simulata (faza 3): numai Security Nodes raman accesibile.
+          <span
+            className="text-quarantined"
+            title="Simulated network isolation: the agent kills any lab process that connects to anything but the Security Nodes; on a real host, firewall rules allowing only the nodes. Lifted only by the node."
+          >
+            network isolated
+          </span>
+        ) : link === "connected" ? (
           <span className="tabular">epoch {d.session.epoch ?? "?"}</span>
         ) : link === "connecting" ? (
           <span className="text-fg-muted">to {nodeTitle(target).replace("Security ", "")}</span>

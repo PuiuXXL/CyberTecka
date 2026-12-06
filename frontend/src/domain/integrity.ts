@@ -25,7 +25,8 @@ export function integrityTones(tree: MerkleTree, statuses: Map<string, LeafStatu
 /** Quarantined/recovering require restore; suspicious needs it only for an actual directory difference. */
 export function needsBaselineRestore(device: EndpointDevice, detail: DeviceDetail, incident: IncidentView): boolean {
   if (device.state === "quarantined" || device.state === "recovering") return true;
-  const fileIncident = ["unapproved_change", "unsafe_entry", "malware_detected", "suspicious_file", "usb_malicious"].includes(incident.kind);
+  const fileIncident =
+    ["unapproved_change", "unsafe_entry", "malware_detected", "suspicious_file", "usb_malicious"].includes(incident.kind) || incident.kind.startsWith("behavior_");
   const root = detail.observed?.root ?? device.observedRoot;
   const baseline = detail.baseline?.root ?? device.baseline?.root;
   return fileIncident && root !== undefined && baseline !== undefined && root !== baseline;

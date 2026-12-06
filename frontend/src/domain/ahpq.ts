@@ -90,7 +90,7 @@ export const PROTECTION_LAYERS = [
 export const HONEST_LIMITS = [
   "AHPQ is an experimental research protocol. It has not been audited and makes no proven security claim.",
   "PostgreSQL is a single point of failure: without it the nodes refuse administration and the resource denies access.",
-  "Quarantine blocks access to the demo protected resource. It does not isolate the endpoint from the network.",
+  "Quarantine blocks access to the demo protected resource. It does not isolate the endpoint from the network; the network isolation after a malicious network detection is simulated (lab processes that connect anywhere but the Security Nodes are killed after connecting; no firewall rule is changed).",
   "USB detection reports the device identifiers seen by udev. It does not scan the device for malware.",
   "URL checking classifies a URL that is submitted to the agent. It does not intercept browser traffic.",
 ] as const;

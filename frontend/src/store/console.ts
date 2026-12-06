@@ -27,7 +27,7 @@ import {
 } from "@/domain/connection";
 import { momentForExchange, momentForItem, type Moment } from "@/domain/guide";
 import { infer } from "@/domain/infer";
-import { approvedPaths, isReplayable, scriptFor, tickOf, TICK_MS, totalTicks } from "@/domain/analysis";
+import { approvedPaths, hasProcess, isReplayable, scriptFor, tickOf, TICK_MS, totalTicks } from "@/domain/analysis";
 import { requestTarget, type ActionRequest, type ActionResult } from "@/domain/scenarios";
 import {
   RESOURCE_ID,
@@ -85,7 +85,7 @@ export interface Hold {
 const PENDING_HOLD_MS = 12_000;
 /** Cand se cere din nou detaliul dupa o injectare (urma apare dupa debounce + scanare). */
 const TRACE_POLLS_MS = [700, 1_600, 3_000, 5_000];
-const INJECTIONS = new Set(["inject_file", "tamper", "add_file", "usb_insert", "usb_eject"]);
+const INJECTIONS = new Set(["inject_file", "behavior", "tamper", "add_file", "usb_insert", "usb_eject"]);
 
 /** Dupa atat timp fara pasul urmator, redarea se incheie (etapele lipsa raman marcate). */
 const FLOW_GIVE_UP_MS = 15_000;
@@ -293,7 +293,10 @@ export const useConsole = create<ConsoleState>((set, get) => {
     }
     const fresh = detail.traces.filter((t) => !seen.has(t.id) && t.at >= consoleStart && isReplayable(t));
     for (const t of detail.traces) seen.add(t.id);
-    if (fresh.length) get().startAnalysis(deviceId, fresh[0].id, true);
+    // O detectie de proces (faza 2) are prioritate fata de analiza fisierului pe care l-a rulat:
+    // incidentul nodului este al ei, iar analiza fisierului ramane in lista.
+    const pick = fresh.find(hasProcess) ?? fresh[0];
+    if (pick) get().startAnalysis(deviceId, pick.id, true);
   };
 
   const sink = (adapter: SystemAdapter): AdapterSink => {

@@ -15,3 +15,6 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 rustix.workspace = true
+# Numai proba de ransomware: AES-256-GCM cu o cheie aleatoare aruncata imediat.
+aes-gcm.workspace = true
+getrandom.workspace = true

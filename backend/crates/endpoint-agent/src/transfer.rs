@@ -320,6 +320,8 @@ async fn record_restore(agent: &Agent, after: &Manifest) -> Result<()> {
         manifest_us: 0,
         cause: TraceCause::Restore,
         media: None,
+        behavior: None,
+        refused: None,
     };
     if let Err(e) = agent.store.push_trace(&trace).await {
         tracing::warn!(error = %e, "restore trace not stored");

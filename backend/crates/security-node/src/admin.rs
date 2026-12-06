@@ -9,7 +9,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use security_common::admin::{
     AuditEntry, BaselineInfo, BaselineVersionInfo, CommandInfo, ConnectionInfo, DeviceDetail, DeviceStatus,
-    FileScanInfo, IncidentInfo, MAX_FEED, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry, UsbLockdownInfo,
+    FileScanInfo, IncidentInfo, MAX_FEED, NetIsolationInfo, NodeRequest, NodeResponse, RestoreInfo, TelemetryEntry,
+    UsbLockdownInfo,
 };
 use security_common::limits::OFFLINE_AFTER;
 use security_common::merkle::Manifest;
@@ -162,7 +163,161 @@ async fn dispatch(state: &NodeState, req: NodeRequest) -> Result<NodeResponse> {
         NodeRequest::LabReset { device } => lab_reset(state, &device).await,
         NodeRequest::TrustUsb { device, stick } => trust_usb(state, &device, &stick).await,
         NodeRequest::UsbUnlock { device } => usb_unlock(state, &device).await,
+        NodeRequest::KillProcess {
+            device,
+            pid,
+            start_time,
+        } => kill_process(state, &device, pid, start_time).await,
+        NodeRequest::RemovePersistence { device } => remove_persistence(state, &device).await,
+        NodeRequest::NetRelease { device } => net_release(state, &device).await,
     }
+}
+
+/// Evenimentele `behavior` ale dispozitivului de la ultima resetare de laborator.
+const BEHAVIOR_SINCE_RESET: &str = "SELECT event_id, payload FROM events \
+     WHERE device_id = $1 AND kind = 'behavior' AND received_at > COALESCE( \
+       (SELECT max(at) FROM audit_log WHERE device_id = $1 AND action = 'lab_reset'), '-infinity') \
+     ORDER BY received_at DESC LIMIT 200";
+
+/// EDR-lite (faza 2): ordinul de oprire a unui proces. Nodul nu accepta un PID
+/// oarecare: procesul trebuie sa fi fost numit (`process` sau `lineage`, cu
+/// acelasi `start_time`) de o detectie comportamentala a acestui dispozitiv.
+/// Agentul reverifica oricum perimetrul, marcajul si identitatea procesului.
+async fn kill_process(state: &NodeState, device: &str, pid: u32, start_time: u64) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, _) = locked(state, device).await?;
+    let events: Vec<(Uuid, Json<EventKind>)> = sqlx::query_as(BEHAVIOR_SINCE_RESET)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let named = events.iter().find_map(|(event_id, ev)| match &ev.0 {
+        EventKind::Behavior { process, lineage, .. } => process
+            .as_deref()
+            .into_iter()
+            .chain(lineage)
+            .any(|p| p.pid == pid && p.start_time == start_time)
+            .then_some(*event_id),
+        _ => None,
+    });
+    let Some(event_id) = named else {
+        store::audit(
+            &mut tx,
+            &actor,
+            Some(id),
+            "process_kill_refused",
+            json!({ "pid": pid, "start_time": start_time, "reason": "not named by a behavior detection of this device" }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Err(NodeError::Refused(format!(
+            "{name}: pid {pid} (start time {start_time}) was not reported by a behavior detection of this endpoint"
+        )));
+    };
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "SELECT command_id FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' = 'kill_process' AND (action->>'pid')::bigint = $2 \
+         AND (action->>'start_time')::numeric = $3::numeric LIMIT 1",
+    )
+    .bind(id)
+    .bind(i64::from(pid))
+    .bind(start_time.to_string())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cid) = pending {
+        return Ok(done(format!("stop of pid {pid} on {name} already ordered"), Some(cid)));
+    }
+    let cid = store::insert_command(
+        &mut tx,
+        &actor,
+        id,
+        &CommandAction::KillProcess {
+            pid,
+            start_time,
+            event_id,
+        },
+    )
+    .await?;
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "process_kill_requested",
+        json!({ "pid": pid, "start_time": start_time, "event_id": event_id, "command_id": cid }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(done(
+        format!("{name}: stop of pid {pid} ordered; the agent re-checks it and answers over AHPQ"),
+        Some(cid),
+    ))
+}
+
+/// EDR-lite (faza 2): ordinul de indepartare a persistentei. Caile vin din
+/// detectiile `persistence` ale dispozitivului (de la ultima resetare), nu din cerere.
+async fn remove_persistence(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, _) = locked(state, device).await?;
+    let events: Vec<(Uuid, Json<EventKind>)> = sqlx::query_as(BEHAVIOR_SINCE_RESET)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut paths: Vec<String> = Vec::new();
+    let mut event = None;
+    for (event_id, ev) in &events {
+        if let EventKind::Behavior { rule_id, paths: p, .. } = &ev.0
+            && rule_id == "persistence"
+        {
+            event.get_or_insert(*event_id);
+            paths.extend(p.iter().cloned());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths.truncate(security_common::limits::MAX_REPORTED_CHANGES);
+    let Some(event_id) = event.filter(|_| !paths.is_empty()) else {
+        return Err(NodeError::Refused(format!(
+            "{name}: no persistence artifacts reported by this endpoint"
+        )));
+    };
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "SELECT command_id FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' = 'remove_persistence' LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cid) = pending {
+        return Ok(done(
+            format!("persistence removal on {name} already ordered"),
+            Some(cid),
+        ));
+    }
+    let cid = store::insert_command(
+        &mut tx,
+        &actor,
+        id,
+        &CommandAction::RemovePersistence {
+            event_id,
+            paths: paths.clone(),
+        },
+    )
+    .await?;
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "persistence_removal_requested",
+        json!({ "event_id": event_id, "paths": paths, "command_id": cid }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(done(
+        format!(
+            "{name}: removal of {} persistence artifact(s) ordered; the agent moves them to its quarantine vault",
+            paths.len()
+        ),
+        Some(cid),
+    ))
 }
 
 /// Decizia administratorului: un stick analizat `clean` devine de incredere pe
@@ -341,6 +496,84 @@ async fn usb_unlock(state: &NodeState, device: &str) -> Result<NodeResponse> {
     ))
 }
 
+/// EDR-lite (faza 3): ridicarea izolarii de retea. Numai nodul o cere, si numai
+/// dupa ce incidentul care a declansat-o a fost remediat; agentul o aplica la
+/// primirea comenzii (prin AHPQ), iar nodul sterge inregistrarea la confirmare.
+async fn net_release(state: &NodeState, device: &str) -> Result<NodeResponse> {
+    let actor = actor(state);
+    let (mut tx, id, name, _) = locked(state, device).await?;
+    let (event, flagged, reported): (Option<Uuid>, Option<i32>, Option<bool>) = sqlx::query_as(
+        "SELECT net_isolation_event, edr_flagged_processes, net_isolation_reported FROM devices WHERE device_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let open: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM incidents WHERE device_id = $1 AND resolved_at IS NULL")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let related_open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM incidents WHERE device_id = $1 AND event_id = $2 AND resolved_at IS NULL)",
+    )
+    .bind(id)
+    .bind(event)
+    .fetch_one(&mut *tx)
+    .await?;
+    if event.is_none() && reported == Some(true) {
+        // Agentul o aplica, nodul nu o are (inca) inregistrata: o adopta la urmatorul heartbeat
+        // cu coada agentului goala; apoi se ridica in aceleasi conditii.
+        return Err(NodeError::Refused(format!(
+            "{name}: the agent reports a network isolation the node has not recorded yet; it is adopted at the \
+             next heartbeat once the agent's queue is empty, then it can be lifted"
+        )));
+    }
+    if let Some(reason) = policy::net_release_refusal(event.is_some(), related_open, &open, flagged) {
+        if event.is_some() {
+            store::audit(
+                &mut tx,
+                &actor,
+                Some(id),
+                "net_release_refused",
+                json!({ "reason": reason }),
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(NodeError::Refused(format!("{name}: {reason}")));
+    }
+    let Some(event_id) = event else {
+        return Err(NodeError::Refused(format!("{name}: no network isolation in force")));
+    };
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "SELECT command_id FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' = 'net_release' LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cid) = pending {
+        return Ok(done(
+            format!("network isolation of {name}: lift already requested"),
+            Some(cid),
+        ));
+    }
+    let cid = store::insert_command(&mut tx, &actor, id, &CommandAction::NetRelease { event_id }).await?;
+    store::audit(
+        &mut tx,
+        &actor,
+        Some(id),
+        "net_release_requested",
+        json!({ "event_id": event_id, "command_id": cid }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(done(
+        format!("network isolation of {name}: lift requested; the agent applies it over AHPQ"),
+        Some(cid),
+    ))
+}
+
 /// Resetarea de laborator a unui dispozitiv. Revocarea nu se anuleaza.
 async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
     let actor = actor(state);
@@ -377,11 +610,14 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
         .await?
         .rows_affected();
     // Radacina observata se raporteaza din nou la urmatorul heartbeat.
-    let usb_lockdown_cleared: bool = sqlx::query_scalar(
+    let (usb_lockdown_cleared, net_isolation_cleared): (bool, bool) = sqlx::query_as(
         "UPDATE devices d SET security_state = 'pending', observed_root = NULL, verified_root_at = NULL, \
          restore_verified_at = NULL, state_changed_at = CASE WHEN d.security_state = 'pending' THEN d.state_changed_at ELSE now() END, \
-         usb_lockdown_at = NULL, usb_lockdown_event = NULL, usb_lockdown_reported = NULL \
-         FROM devices old WHERE d.device_id = $1 AND old.device_id = d.device_id RETURNING old.usb_lockdown_event IS NOT NULL",
+         usb_lockdown_at = NULL, usb_lockdown_event = NULL, usb_lockdown_reported = NULL, \
+         edr_flagged_processes = NULL, edr_persistence_pending = NULL, \
+         net_isolation_at = NULL, net_isolation_event = NULL, net_isolation_rule = NULL, net_isolation_reported = NULL \
+         FROM devices old WHERE d.device_id = $1 AND old.device_id = d.device_id \
+         RETURNING old.usb_lockdown_event IS NOT NULL, old.net_isolation_event IS NOT NULL",
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -397,6 +633,7 @@ async fn lab_reset(state: &NodeState, device: &str) -> Result<NodeResponse> {
             "commands_expired": commands,
             "policy_baselines_removed": removed_versions,
             "usb_lockdown_cleared": usb_lockdown_cleared,
+            "net_isolation_cleared": net_isolation_cleared,
             "usb_trusted_removed": usb_trusted_removed,
         }),
     )
@@ -661,6 +898,44 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let behaviors: Vec<(Uuid, DateTime<Utc>, DateTime<Utc>, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, occurred_at, received_at, payload FROM events \
+         WHERE device_id = $1 AND kind = 'behavior' AND received_at > COALESCE( \
+           (SELECT max(at) FROM audit_log WHERE device_id = $1 AND action = 'lab_reset'), '-infinity') \
+         ORDER BY received_at DESC LIMIT 8",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let net_refused: Vec<(Uuid, DateTime<Utc>, DateTime<Utc>, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, occurred_at, received_at, payload FROM events \
+         WHERE device_id = $1 AND kind = 'net_refused' AND received_at > COALESCE( \
+           (SELECT max(at) FROM audit_log WHERE device_id = $1 AND action = 'lab_reset'), '-infinity') \
+         ORDER BY received_at DESC LIMIT 8",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    type IsolationRow = (Option<DateTime<Utc>>, Option<Uuid>, Option<String>, Option<bool>, bool);
+    let (iso_at, iso_event, iso_rule, iso_reported, release_pending): IsolationRow = sqlx::query_as(
+        "SELECT net_isolation_at, net_isolation_event, net_isolation_rule, net_isolation_reported, \
+                EXISTS (SELECT 1 FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+                        AND action->>'action' = 'net_release') \
+         FROM devices WHERE device_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let net_isolation = match (iso_at, iso_event) {
+        (Some(since), Some(event_id)) => Some(NetIsolationInfo {
+            since,
+            event_id,
+            rule_id: iso_rule,
+            reported_by_agent: iso_reported,
+            release_pending,
+        }),
+        _ => None,
+    };
     let blocked = matches!(
         current,
         SecurityState::Suspicious | SecurityState::Quarantined | SecurityState::Recovering
@@ -734,6 +1009,25 @@ async fn detail(state: &NodeState, device: &str) -> Result<NodeResponse> {
             usb_lockdown,
             usb_trusted,
             file_scans: file_scans
+                .into_iter()
+                .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {
+                    event_id,
+                    occurred_at,
+                    received_at,
+                    event,
+                })
+                .collect(),
+            behaviors: behaviors
+                .into_iter()
+                .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {
+                    event_id,
+                    occurred_at,
+                    received_at,
+                    event,
+                })
+                .collect(),
+            net_isolation,
+            net_refused: net_refused
                 .into_iter()
                 .map(|(event_id, occurred_at, received_at, event)| FileScanInfo {
                     event_id,
@@ -834,6 +1128,9 @@ struct StatusRow {
     gen_agent_to_node: Option<i64>,
     gen_node_to_agent: Option<i64>,
     online: bool,
+    edr_flagged_processes: Option<i32>,
+    edr_persistence_pending: Option<i32>,
+    net_isolation_at: Option<DateTime<Utc>>,
 }
 
 async fn status(state: &NodeState) -> Result<NodeResponse> {
@@ -849,7 +1146,8 @@ async fn status(state: &NodeState) -> Result<NodeResponse> {
                 CASE WHEN l.expires_at > now() THEN c.connection_id END AS connection_id, \
                 CASE WHEN l.expires_at > now() THEN c.gen_agent_to_node END AS gen_agent_to_node, \
                 CASE WHEN l.expires_at > now() THEN c.gen_node_to_agent END AS gen_node_to_agent, \
-                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $1)) IS TRUE AS online \
+                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $1)) IS TRUE AS online, \
+                d.edr_flagged_processes, d.edr_persistence_pending, d.net_isolation_at \
          FROM devices d \
          LEFT JOIN device_leases l ON l.device_id = d.device_id \
          LEFT JOIN connections c ON c.connection_id = l.connection_id \
@@ -884,6 +1182,9 @@ async fn status(state: &NodeState) -> Result<NodeResponse> {
             connection_id: r.connection_id,
             gen_agent_to_node: r.gen_agent_to_node,
             gen_node_to_agent: r.gen_node_to_agent,
+            flagged_processes: r.edr_flagged_processes.map(i64::from),
+            persistence_pending: r.edr_persistence_pending.map(i64::from),
+            net_isolated_since: r.net_isolation_at,
         })
         .collect();
     Ok(NodeResponse::Status {
@@ -949,8 +1250,9 @@ async fn approve(state: &NodeState, device: &str, snapshot_id: Uuid, expected: H
         json!({ "version": version, "snapshot_id": snapshot_id, "root": root }),
     )
     .await?;
-    let (observed, open): (Option<Vec<u8>>, i64) = sqlx::query_as(
-        "SELECT observed_root, (SELECT count(*) FROM incidents WHERE device_id = $1 AND resolved_at IS NULL) FROM devices WHERE device_id = $1",
+    let (observed, open, isolated): (Option<Vec<u8>>, i64, bool) = sqlx::query_as(
+        "SELECT observed_root, (SELECT count(*) FROM incidents WHERE device_id = $1 AND resolved_at IS NULL), \
+                net_isolation_event IS NOT NULL FROM devices WHERE device_id = $1",
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -958,7 +1260,7 @@ async fn approve(state: &NodeState, device: &str, snapshot_id: Uuid, expected: H
     let observed = observed
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .map(Hex32);
-    let trusted = policy::trusted_after_approval(current, observed, root, open);
+    let trusted = policy::trusted_after_approval(current, observed, root, open, isolated);
     if trusted {
         sqlx::query(
             "UPDATE devices SET security_state = 'trusted', state_changed_at = now(), verified_root_at = now() WHERE device_id = $1",
@@ -1050,15 +1352,34 @@ async fn blockers(tx: &mut Tx, id: Uuid, current: SecurityState) -> Result<Vec<S
         Option<DateTime<Utc>>,
         Option<DateTime<Utc>>,
         bool,
+        Option<i32>,
+        Option<i32>,
+        bool,
+        Option<bool>,
     );
-    let (baseline, observed, open, last_incident, restore_at, verified_at, session_at, online): Pre = sqlx::query_as(
+    let (
+        baseline,
+        observed,
+        open,
+        last_incident,
+        restore_at,
+        verified_at,
+        session_at,
+        online,
+        flagged,
+        persist,
+        isolated,
+        isolation_reported,
+    ): Pre = sqlx::query_as(
         "SELECT (SELECT root FROM baselines WHERE device_id = d.device_id ORDER BY version DESC LIMIT 1), \
                 d.observed_root, \
                 (SELECT count(*) FROM incidents WHERE device_id = d.device_id AND resolved_at IS NULL), \
                 (SELECT max(created_at) FROM incidents WHERE device_id = d.device_id), \
                 d.restore_verified_at, d.verified_root_at, \
                 CASE WHEN l.expires_at > now() THEN l.session_started_at END, \
-                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $2)) IS TRUE \
+                (l.expires_at > now() AND d.last_heartbeat_at > now() - make_interval(secs => $2)) IS TRUE, \
+                d.edr_flagged_processes, d.edr_persistence_pending, \
+                d.net_isolation_event IS NOT NULL, d.net_isolation_reported \
          FROM devices d LEFT JOIN device_leases l ON l.device_id = d.device_id WHERE d.device_id = $1",
     )
     .bind(id)
@@ -1102,6 +1423,19 @@ async fn blockers(tx: &mut Tx, id: Uuid, current: SecurityState) -> Result<Vec<S
     }
     if !online || !after(session_at) {
         missing.push("no online mTLS+AHPQ session started after the incident".to_string());
+    }
+    // EDR-lite (faza 2), din ultimul heartbeat: nimic semnalat nu mai ruleaza, nicio persistenta ramasa.
+    if let Some(n) = flagged.filter(|n| *n > 0) {
+        missing.push(format!("{n} flagged process(es) still running on the endpoint"));
+    }
+    if let Some(n) = persist.filter(|n| *n > 0) {
+        missing.push(format!("{n} persistence artifact(s) not removed yet"));
+    }
+    // Faza 3: un dispozitiv izolat de retea nu se reintegreaza (inregistrat de nod sau raportat de agent).
+    if isolated {
+        missing.push("network isolation still applied (the node lifts it after remediation)".to_string());
+    } else if isolation_reported == Some(true) {
+        missing.push("the agent still reports network isolation".to_string());
     }
     Ok(missing)
 }

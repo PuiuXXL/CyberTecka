@@ -3,18 +3,27 @@
 //! Agentul de endpoint (Alice): identitate stabila persistata, conexiune
 //! mTLS + AHPQ catre unul din cele doua noduri autorizate, coada locala
 //! persistenta, monitorizarea directorului demo (Merkle) cu analiza fisierelor
-//! noi (OWASP, reputatia hash-ului, YARA), snapshot/restore,
-//! senzori USB si URL, administrare locala prin socket Unix privat.
+//! noi (OWASP, reputatia hash-ului, YARA, entropie), detectii comportamentale
+//! (EDR-lite: ransomware T1486; senzorul de procese cu regulile de executie,
+//! shell pornit dintr-un document si persistenta; senzorul de retea cu regulile
+//! C2 si beaconing si izolarea de retea simulata), snapshot/restore, senzori
+//! USB si URL, administrare locala prin socket Unix privat.
 
 #![forbid(unsafe_code)]
 
 pub mod backoff;
+pub mod behavior;
+pub mod edr;
 pub mod error;
 pub mod fault;
 pub mod fim;
 pub mod identity;
 pub mod local;
 pub mod media;
+pub mod netmon;
+pub mod persistence;
+pub mod proc_rules;
+pub mod procmon;
 pub mod scan;
 pub mod session;
 pub mod store;
@@ -22,11 +31,13 @@ pub mod transfer;
 pub mod url_check;
 pub mod usb;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use security_common::admin::{LinkMode, UsbLockdown};
+use security_common::admin::{LinkMode, NetIsolation, UsbLockdown};
 use security_common::config::AgentConfig;
 use security_common::msg::{EventKind, Hex32, SecurityEvent};
 use tokio::sync::{Notify, watch};
@@ -68,8 +79,20 @@ pub struct Agent {
     pub hardware: tokio::sync::Mutex<media::Inventory>,
     /// Lockdown-ul USB in vigoare (copie a starii persistate in `store`).
     pub usb_lockdown: Mutex<Option<UsbLockdown>>,
+    /// Izolarea de retea simulata in vigoare (faza 3; copie a starii persistate in `store`).
+    pub net_isolation: Mutex<Option<NetIsolation>>,
     /// Radacina Merkle observata.
     pub observed_root: Mutex<Option<Hex32>>,
+    /// Regula comportamentala de ransomware (fereastra glisanta peste observatiile FIM).
+    pub behavior: Mutex<behavior::Detector>,
+    /// Senzorul de procese si home-ul de laborator (EDR-lite, faza 2).
+    pub procmon: tokio::sync::Mutex<procmon::Monitor>,
+    /// Ultimele analize ale fisierelor din directorul monitorizat (dupa cale).
+    pub recent_files: Mutex<HashMap<String, edr::RecentFile>>,
+    /// Procese semnalate care inca ruleaza (raportat in heartbeat).
+    pub flagged_running: AtomicU32,
+    /// Artefacte de persistenta neindepartate (raportat in heartbeat).
+    pub persistence_pending: AtomicU32,
     /// Legatura curenta.
     pub link: Mutex<LinkStatus>,
     /// Trezeste trimiterea cozii.
@@ -99,12 +122,30 @@ impl Agent {
         if let Some(l) = &usb_lockdown {
             tracing::warn!(since = %l.since, device = %l.device, "USB lockdown in force: new devices are refused");
         }
+        // La fel izolarea de retea: numai nodul o ridica.
+        let net_isolation = store.net_isolation().await?;
+        if let Some(i) = &net_isolation {
+            tracing::warn!(since = %i.since, rule = %i.rule_id, "network isolation in force: lab processes may reach only the Security Nodes");
+        }
+        let intel = netmon::ThreatIntel::load(cfg.threat_intel.as_deref())?;
+        tracing::info!(intel = %intel.describe(), "network sensor ready");
         let mode = if standby {
             LinkMode::Standby
         } else {
             read_link_mode(&cfg.state_dir.join(LINK_MODE_FILE))?.unwrap_or(LinkMode::Connect)
         };
         write_link_mode(&cfg.state_dir.join(LINK_MODE_FILE), mode)?;
+        let roots = procmon::Roots::new(&cfg.name, &cfg.monitored_dir, &cfg.media_dir);
+        if roots.lab_dir.is_none() {
+            // Fail-closed: fara director de laborator confirmat, senzorul de procese nu ia
+            // nimic in perimetru si nu opreste nimic (marcajul singur nu ajunge).
+            tracing::error!(
+                monitored = %roots.monitored.display(),
+                "monitored folder is not inside .../<endpoint>/: process sensor, kills and the persistence rule are disabled (fail-closed)"
+            );
+        }
+        let mut monitor = procmon::Monitor::new(&cfg.name, roots);
+        monitor.net = netmon::NetMonitor::new(intel, cfg.nodes.iter().map(|n| n.addr).collect());
         Ok(Arc::new(Self {
             cfg,
             identity,
@@ -113,7 +154,13 @@ impl Agent {
             scanner,
             hardware: tokio::sync::Mutex::new(media::Inventory::new()),
             usb_lockdown: Mutex::new(usb_lockdown),
+            net_isolation: Mutex::new(net_isolation),
             observed_root: Mutex::new(None),
+            behavior: Mutex::new(behavior::Detector::default()),
+            procmon: tokio::sync::Mutex::new(monitor),
+            recent_files: Mutex::new(HashMap::new()),
+            flagged_running: AtomicU32::new(0),
+            persistence_pending: AtomicU32::new(0),
             link: Mutex::new(LinkStatus::default()),
             wake: Notify::new(),
             rescan: Notify::new(),
@@ -161,10 +208,13 @@ impl Agent {
     /// Pune un eveniment in coada persistenta (cu `event_id` stabil) si
     /// trezeste trimiterea.
     pub async fn raise(&self, event: EventKind) -> Result<Uuid> {
-        let ev = SecurityEvent {
-            event_id: Uuid::new_v4(),
-            event,
-        };
+        self.raise_with_id(Uuid::new_v4(), event).await
+    }
+
+    /// Ca [`Agent::raise`], cu un `event_id` ales dinainte (izolarea de retea se
+    /// leaga de evenimentul detectiei inainte ca acesta sa intre in coada).
+    pub async fn raise_with_id(&self, event_id: Uuid, event: EventKind) -> Result<Uuid> {
+        let ev = SecurityEvent { event_id, event };
         self.store.report_drops().await?;
         self.store.enqueue(&ev, Utc::now()).await?;
         self.wake.notify_one();
@@ -187,6 +237,36 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = root;
     }
 
+    /// Regula comportamentala (fereastra glisanta).
+    pub fn behavior(&self) -> std::sync::MutexGuard<'_, behavior::Detector> {
+        self.behavior.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ultima analiza a unui fisier din directorul monitorizat.
+    #[must_use]
+    pub fn recent_file(&self, path: &str) -> Option<edr::RecentFile> {
+        self.recent_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .cloned()
+    }
+
+    /// Retine analiza unui fisier (cele mai vechi se uita peste [`edr::MAX_RECENT`]).
+    pub fn remember_file(&self, path: &str, file: edr::RecentFile) {
+        let mut m = self
+            .recent_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.insert(path.to_string(), file);
+        while m.len() > edr::MAX_RECENT {
+            let Some(oldest) = m.iter().min_by_key(|(_, f)| f.at).map(|(p, _)| p.clone()) else {
+                break;
+            };
+            m.remove(&oldest);
+        }
+    }
+
     /// Lockdown-ul USB in vigoare.
     #[must_use]
     pub fn lockdown(&self) -> Option<UsbLockdown> {
@@ -204,6 +284,27 @@ impl Agent {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = lockdown;
         Ok(())
+    }
+
+    /// Izolarea de retea in vigoare.
+    #[must_use]
+    pub fn isolation(&self) -> Option<NetIsolation> {
+        self.net_isolation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Aplica, apoi persista, izolarea de retea (`None` o ridica). Aplicarea in
+    /// memorie vine intai (fail-closed): o eroare a starii locale nu o anuleaza.
+    pub async fn set_isolation(&self, isolation: Option<NetIsolation>) -> Result<()> {
+        isolation.clone_into(
+            &mut self
+                .net_isolation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.store.set_net_isolation(isolation.as_ref()).await
     }
 
     /// Copie a starii legaturii.
@@ -245,6 +346,7 @@ pub async fn run(agent: Arc<Agent>) -> Result<()> {
     let listener = security_common::admin::bind_private(&agent.cfg.local_socket())?;
     tokio::spawn(local::serve(Arc::clone(&agent), listener));
     tokio::spawn(fim::run(Arc::clone(&agent)));
+    tokio::spawn(edr::run(Arc::clone(&agent)));
     if agent.cfg.usb_monitor {
         usb::spawn_monitor(Arc::clone(&agent));
     }

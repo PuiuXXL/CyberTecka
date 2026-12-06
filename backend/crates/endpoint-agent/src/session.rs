@@ -25,7 +25,7 @@ use security_common::config::{self, NodeEndpoint, Pins};
 use security_common::limits::{BACKOFF_MAX, HEARTBEAT_INTERVAL, NODE_SILENCE_LIMIT, REQUEST_TIMEOUT};
 use security_common::link::{self, Incoming, Reassembler};
 use security_common::msg::{
-    Body, Command, CommandAction, CommandOutcome, CommandResult, Envelope, Heartbeat, Hello, LeaseStatus,
+    Body, Command, CommandAction, CommandOutcome, CommandResult, Envelope, Heartbeat, Hello, IsolationRef, LeaseStatus,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -183,6 +183,10 @@ impl Session<'_> {
     }
 
     async fn heartbeat(&self) -> Result<()> {
+        // Izolarea se citeste inaintea cozii: agentul pune detectia in coada inainte
+        // sa aplice izolarea, deci o izolare raportata cu coada goala (`queue_depth = 0`)
+        // este una a carei detectie nodul fie a primit-o, fie nu o va mai primi.
+        let isolation = self.agent.isolation();
         let (queue_depth, dropped_events) = self.agent.store.depth().await?;
         self.send(Body::Heartbeat(Heartbeat {
             observed_root: self.agent.root(),
@@ -190,6 +194,17 @@ impl Session<'_> {
             dropped_events,
             ahpq_epoch: self.agent.link_status().ahpq_epoch,
             usb_lockdown: self.agent.lockdown().is_some(),
+            flagged_processes: self.agent.flagged_running.load(std::sync::atomic::Ordering::Relaxed),
+            persistence_pending: self
+                .agent
+                .persistence_pending
+                .load(std::sync::atomic::Ordering::Relaxed),
+            net_isolated: isolation.is_some(),
+            net_isolation: isolation.map(|i| IsolationRef {
+                event_id: i.event_id,
+                since: i.since,
+                rule_id: i.rule_id,
+            }),
         }))
         .await
     }
@@ -256,6 +271,13 @@ impl Session<'_> {
         }
         tracing::info!(command = %cmd.command_id, action = cmd.action.name(), "executing command");
         let (outcome, detail, end) = match cmd.action {
+            // In timpul unui val de ransomware nu se propune niciun snapshot: nimic
+            // scris acum nu trebuie sa poata deveni baseline (politica v3 a nodului).
+            CommandAction::RequestSnapshot if self.agent.behavior().active(Utc::now()) => (
+                CommandOutcome::Failed,
+                "refused: ransomware behavior in progress on this endpoint; no snapshot until the burst is over".into(),
+                None,
+            ),
             CommandAction::RequestSnapshot => {
                 match transfer::upload_snapshot(self.agent, &self.node, cmd.command_id).await {
                     Ok(d) => (CommandOutcome::Ok, d, None),
@@ -312,6 +334,32 @@ impl Session<'_> {
                 Ok(d) => (CommandOutcome::Ok, d, None),
                 Err(e) => (CommandOutcome::Failed, e.to_string(), None),
             },
+            // EDR-lite (faza 2): ordinul nodului; agentul reverifica perimetrul si identitatea procesului.
+            CommandAction::KillProcess {
+                pid,
+                start_time,
+                event_id,
+            } => {
+                let (outcome, detail) = crate::edr::kill_ordered(self.agent, pid, start_time, event_id).await;
+                (outcome, detail, None)
+            }
+            CommandAction::RemovePersistence { event_id, paths } => {
+                let (outcome, detail) = crate::edr::remove_persistence(self.agent, event_id, &paths).await;
+                (outcome, detail, None)
+            }
+            // EDR-lite (faza 3): izolarea de retea, decisa de nod (ca lockdown-ul USB).
+            CommandAction::NetIsolate {
+                event_id,
+                since,
+                rule_id,
+            } => {
+                let (outcome, detail) = crate::edr::isolate_ordered(self.agent, event_id, since, &rule_id).await;
+                (outcome, detail, None)
+            }
+            CommandAction::NetRelease { event_id } => {
+                let (outcome, detail) = crate::edr::release_ordered(self.agent, event_id).await;
+                (outcome, detail, None)
+            }
         };
         self.agent
             .store

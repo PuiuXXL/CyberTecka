@@ -1,6 +1,9 @@
 //! Socket-ul local privat al agentului (0600, acelasi utilizator OS):
-//! conectare / deconectare, verificare URL, eveniment USB simulat, stare si
-//! resetarea de laborator.
+//! conectare / deconectare, verificare URL, eveniment USB simulat, stare,
+//! tabela proceselor (numai citire) si resetarea de laborator. Nu exista o
+//! operatie locala de oprire a unui proces: oprirea o decide regula agentului
+//! sau nodul (`KillProcess`). Nici o operatie locala de ridicare a izolarii de
+//! retea: numai nodul o ridica (`NetRelease`), cu exceptia resetului de laborator.
 
 use std::sync::Arc;
 
@@ -68,6 +71,15 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
             }
             AgentRequest::LabReset => {
                 agent.set_link_mode(LinkMode::Standby)?;
+                // Procesele de laborator ale endpoint-ului se opresc intai (nu mai scriu nimic),
+                // apoi home-ul de laborator revine la fisierele initiale.
+                let edr = crate::edr::lab_reset(&agent).await;
+                tracing::warn!(%edr, "lab reset: lab processes and lab home");
+                agent
+                    .recent_files
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 // Rescanarea fixeaza manifestul curent ca ultim observat; un
                 // eveniment produs acum (sau o stare intermediara) se arunca odata cu coada.
                 fim::scan_once(&agent).await?;
@@ -77,6 +89,10 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                 // nodului (incidente inchise, lockdown si stoc de incredere sterse acolo).
                 // In afara ei, lockdown-ul USB se ridica numai prin comanda `UsbUnlock` a nodului.
                 agent.set_lockdown(None).await?;
+                // La fel izolarea de retea: in afara resetului, numai comanda `NetRelease` a nodului.
+                agent.set_isolation(None).await?;
+                // Regula comportamentala: valul de dinainte de reset nu mai exista.
+                agent.behavior().reset();
                 let (discarded_events, jobs) = agent.store.discard_for_lab_reset().await?;
                 let staged = jobs.into_iter().map(|j| transfer::staging_dir(&agent, j));
                 // Seiful de carantina se goleste: probele izolate nu fac parte din starea initiala.
@@ -125,6 +141,9 @@ async fn handle(agent: Arc<Agent>, req: AgentRequest) -> AgentResponse {
                     known,
                 })
             }
+            AgentRequest::Processes => Ok(AgentResponse::Processes {
+                table: Box::new(crate::edr::table(&agent).await),
+            }),
             AgentRequest::ScanTraces => Ok(AgentResponse::ScanTraces {
                 traces: agent.store.traces().await?,
             }),

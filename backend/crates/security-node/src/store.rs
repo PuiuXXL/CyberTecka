@@ -13,8 +13,9 @@ use chrono::{DateTime, Utc};
 use security_common::limits::COMMAND_TTL;
 use security_common::merkle::{Manifest, ManifestEntry, file_hash};
 use security_common::msg::{
-    BaselineProposal, Command, CommandAction, CommandOutcome, CommandResult, EventKind, FileChunk, FileVerdict,
-    Heartbeat, Hex32, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit, TrustedUsb,
+    BaselineProposal, BehaviorVerdict, Command, CommandAction, CommandOutcome, CommandResult, EventKind, FileChunk,
+    FileVerdict, Heartbeat, Hex32, RestoreResult, SecurityEvent, SecurityState, SnapshotCommit, TrustedUsb,
+    isolating_rule,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -411,10 +412,19 @@ pub async fn record_heartbeat(db: &PgPool, f: &Fence, hb: &Heartbeat) -> Result<
     let (mut tx, state) = fenced(db, f).await?;
     let base = baseline(&mut tx, f.device_id).await?;
     let matches = matches!((hb.observed_root, base), (Some(o), Some((_, _, b))) if o == b);
-    let (lock_event, lock_since): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
+    type Recorded = (
+        Option<Uuid>,
+        Option<DateTime<Utc>>,
+        Option<Uuid>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+    );
+    let (lock_event, lock_since, iso_event, iso_since, iso_rule): Recorded = sqlx::query_as(
         "UPDATE devices SET last_heartbeat_at = now(), observed_root = $2, queue_depth = $3, dropped_events = $4, \
-             verified_root_at = CASE WHEN $5 THEN now() ELSE verified_root_at END, usb_lockdown_reported = $6 \
-         WHERE device_id = $1 RETURNING usb_lockdown_event, usb_lockdown_at",
+             verified_root_at = CASE WHEN $5 THEN now() ELSE verified_root_at END, usb_lockdown_reported = $6, \
+             edr_flagged_processes = $7, edr_persistence_pending = $8, net_isolation_reported = $9 \
+         WHERE device_id = $1 \
+         RETURNING usb_lockdown_event, usb_lockdown_at, net_isolation_event, net_isolation_at, net_isolation_rule",
     )
     .bind(f.device_id)
     .bind(hb.observed_root.as_ref().map(bytes))
@@ -422,6 +432,9 @@ pub async fn record_heartbeat(db: &PgPool, f: &Fence, hb: &Heartbeat) -> Result<
     .bind(hb.dropped_events as i64)
     .bind(matches)
     .bind(hb.usb_lockdown)
+    .bind(i32::try_from(hb.flagged_processes).unwrap_or(i32::MAX))
+    .bind(i32::try_from(hb.persistence_pending).unwrap_or(i32::MAX))
+    .bind(hb.net_isolated)
     .fetch_one(&mut *tx)
     .await?;
     // Nodul este autoritatea lockdown-ului USB: daca il are inregistrat si agentul
@@ -452,6 +465,95 @@ pub async fn record_heartbeat(db: &PgPool, f: &Fence, hb: &Heartbeat) -> Result<
             .await?;
         }
     }
+    // Faza 3: la fel izolarea de retea (agentul o aplica, nodul o inregistreaza si o reimpune).
+    // Revizie: heartbeat-ul spune si evenimentul izolarii agentului. Nodul ramane singura
+    // autoritate: o reimpune daca agentul nu o aplica, o aliniaza la evenimentul lui daca
+    // agentul o leaga de altul, si adopta (inregistreaza) o izolare pe care agentul o aplica
+    // dar a carei detectie nu a ajuns la nod, ca sa o poata ridica in aceleasi conditii.
+    let reported = hb.net_isolation.as_ref().filter(|_| hb.net_isolated);
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM commands WHERE device_id = $1 AND status IN ('pending', 'sent') \
+         AND action->>'action' IN ('net_isolate', 'net_release')",
+    )
+    .bind(f.device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut iso_event = iso_event;
+    if let (Some(event_id), Some(since)) = (iso_event, iso_since) {
+        if policy::reassert_net_isolation(
+            Some(event_id),
+            hb.net_isolated,
+            reported.map(|r| r.event_id),
+            pending > 0,
+        ) {
+            let rule_id = iso_rule.unwrap_or_else(|| "c2_connection".into());
+            insert_command(
+                &mut tx,
+                &f.node,
+                f.device_id,
+                &CommandAction::NetIsolate {
+                    event_id,
+                    since,
+                    rule_id,
+                },
+            )
+            .await?;
+            let reason = match reported {
+                Some(r) => format!(
+                    "the agent applies an isolation bound to another event ({}); bound to the node's record",
+                    r.event_id
+                ),
+                None => "the agent reported no network isolation".to_string(),
+            };
+            audit(
+                &mut tx,
+                &f.node,
+                Some(f.device_id),
+                "net_isolation_reasserted",
+                json!({ "event_id": event_id, "reason": reason }),
+            )
+            .await?;
+        }
+    } else if let Some(r) = reported {
+        let lifted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM commands WHERE device_id = $1 AND status = 'acked' \
+             AND action->>'action' = 'net_release' AND action->>'event_id' = $2)",
+        )
+        .bind(f.device_id)
+        .bind(r.event_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if policy::adopt_net_isolation(false, Some(r.event_id), hb.queue_depth, lifted) && pending == 0 {
+            let adopted = sqlx::query(
+                "UPDATE devices SET net_isolation_at = $2, net_isolation_event = $3, net_isolation_rule = $4 \
+                 WHERE device_id = $1 AND net_isolation_event IS NULL",
+            )
+            .bind(f.device_id)
+            .bind(r.since)
+            .bind(r.event_id)
+            .bind(&r.rule_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if adopted == 1 {
+                iso_event = Some(r.event_id);
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "net_isolation_adopted",
+                    json!({
+                        "event_id": r.event_id,
+                        "rule_id": r.rule_id,
+                        "since": r.since,
+                        "reason": "the agent applies a network isolation whose detection never reached the node; \
+                                   recorded so that only the node lifts it, under the same conditions",
+                    }),
+                )
+                .await?;
+            }
+        }
+    }
     sqlx::query("UPDATE connections SET ahpq_epoch = $2 WHERE connection_id = $1")
         .bind(f.connection_id)
         .bind(hb.ahpq_epoch as i64)
@@ -465,7 +567,7 @@ pub async fn record_heartbeat(db: &PgPool, f: &Fence, hb: &Heartbeat) -> Result<
                 .bind(f.device_id)
                 .fetch_one(&mut *tx)
                 .await?;
-        if policy::trusted_after_approval(state, hb.observed_root, b, open) {
+        if policy::trusted_after_approval(state, hb.observed_root, b, open, iso_event.is_some()) {
             set_state(
                 &mut tx,
                 &f.node,
@@ -496,6 +598,8 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
         EventKind::UsbScan { .. } => "usb_scan",
         EventKind::UsbRefused { .. } => "usb_refused",
         EventKind::QueueOverflow { .. } => "queue_overflow",
+        EventKind::Behavior { .. } => "behavior",
+        EventKind::NetRefused { .. } => "net_refused",
     };
     let inserted = sqlx::query(
         "INSERT INTO events (device_id, event_id, kind, payload, occurred_at, node, generation) \
@@ -528,18 +632,35 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
                 .collect(),
             None => Default::default(),
         };
+        // Fisierele numite de incidentele comportamentale malitioase inca deschise (corelare).
+        let behavior_paths = if open.iter().any(|k| k.starts_with("behavior_")) {
+            sqlx::query_scalar(
+                "SELECT p FROM incidents i JOIN events e ON e.device_id = i.device_id AND e.event_id = i.event_id, \
+                 jsonb_array_elements_text(COALESCE(e.payload->'paths', '[]'::jsonb)) AS p \
+                 WHERE i.device_id = $1 AND i.resolved_at IS NULL AND starts_with(i.kind, 'behavior_') \
+                 AND e.payload->>'verdict' = 'malicious'",
+            )
+            .bind(f.device_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect()
+        } else {
+            Default::default()
+        };
         let view = DeviceView {
             state,
             baseline_root: base.map(|b| b.2),
             baseline_paths,
             open_incident_kinds: open,
+            behavior_paths,
         };
         if let Decision::Incident { kind, new_state } = policy::decide(&view, &ev.event) {
             sqlx::query("INSERT INTO incidents (incident_id, device_id, event_id, kind) VALUES ($1, $2, $3, $4)")
                 .bind(Uuid::new_v4())
                 .bind(f.device_id)
                 .bind(ev.event_id)
-                .bind(kind)
+                .bind(&kind)
                 .execute(&mut *tx)
                 .await?;
             audit(
@@ -550,9 +671,57 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
                 json!({ "kind": kind, "event_id": ev.event_id }),
             )
             .await?;
-            set_state(&mut tx, &f.node, f.device_id, state, new_state, kind).await?;
+            set_state(&mut tx, &f.node, f.device_id, state, new_state, &kind).await?;
             if new_state == SecurityState::Quarantined && state != SecurityState::Quarantined {
                 insert_command(&mut tx, &f.node, f.device_id, &CommandAction::Quarantine).await?;
+            }
+        }
+        // Faza 2: un val vazut in mai multe scanari (de exemplu un proces lent, oprit la
+        // jumatate) poate deschide incidente de fisier inaintea detectiei. Cele recente ale
+        // caror fisiere sunt toate numite de o detectie malitioasa se inchid ca parte a ei:
+        // un atac, un incident. Starea nu scade (escaladarea ramane).
+        if let EventKind::Behavior {
+            rule_id,
+            verdict: BehaviorVerdict::Malicious,
+            paths,
+            ..
+        } = &ev.event
+            && !paths.is_empty()
+        {
+            let folded: Vec<(Uuid, String)> = sqlx::query_as(
+                "UPDATE incidents i SET resolved_at = now(), resolved_by = $3 FROM events e \
+                 WHERE i.device_id = $1 AND i.resolved_at IS NULL AND e.device_id = i.device_id \
+                   AND e.event_id = i.event_id \
+                   AND i.kind IN ('suspicious_file', 'malware_detected', 'unapproved_change') \
+                   AND i.created_at > now() - make_interval(secs => $4) \
+                   AND ((e.kind = 'file_scan' AND e.payload->>'path' = ANY($2)) \
+                     OR (e.kind = 'file_integrity' AND NOT COALESCE((e.payload->>'truncated')::boolean, FALSE) \
+                         AND jsonb_array_length(e.payload->'changes') > 0 \
+                         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.payload->'changes') c \
+                                         WHERE NOT (c->>'path' = ANY($2))))) \
+                 RETURNING i.incident_id, i.kind",
+            )
+            .bind(f.device_id)
+            .bind(paths)
+            .bind(format!(
+                "policy v5: folded into the behavior_{rule_id} incident (same files, same attack)"
+            ))
+            .bind(policy::FOLD_WINDOW.as_secs_f64())
+            .fetch_all(&mut *tx)
+            .await?;
+            if !folded.is_empty() {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "incidents_folded",
+                    json!({
+                        "event_id": ev.event_id,
+                        "rule_id": rule_id,
+                        "incidents": folded.iter().map(|(id, kind)| json!({ "incident_id": id, "kind": kind })).collect::<Vec<_>>(),
+                    }),
+                )
+                .await?;
             }
         }
         // Lockdown-ul USB declansat de agent (stick malitios scos automat): nodul il
@@ -579,6 +748,55 @@ pub async fn record_event(db: &PgPool, f: &Fence, occurred_at: DateTime<Utc>, ev
                     )
                     .await?;
                 }
+            }
+            // Faza 3: o detectie de retea malitioasa izoleaza gazda; agentul a aplicat-o deja,
+            // nodul o inregistreaza (prima ramane) si de acum numai el o poate ridica.
+            EventKind::Behavior { rule_id, verdict, .. } if isolating_rule(rule_id, *verdict) => {
+                let engaged = sqlx::query(
+                    "UPDATE devices SET net_isolation_at = $2, net_isolation_event = $3, net_isolation_rule = $4 \
+                     WHERE device_id = $1 AND net_isolation_event IS NULL",
+                )
+                .bind(f.device_id)
+                .bind(occurred_at)
+                .bind(ev.event_id)
+                .bind(rule_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if engaged == 1 {
+                    audit(
+                        &mut tx,
+                        &f.node,
+                        Some(f.device_id),
+                        "net_isolation_engaged",
+                        json!({ "event_id": ev.event_id, "rule_id": rule_id, "since": occurred_at }),
+                    )
+                    .await?;
+                }
+            }
+            EventKind::NetRefused {
+                process,
+                remote,
+                outcome,
+                isolation_event,
+                ..
+            } => {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "net_connection_refused",
+                    json!({
+                        "event_id": ev.event_id,
+                        "pid": process.pid,
+                        "start_time": process.start_time,
+                        "cmdline": process.cmdline,
+                        "remote": remote,
+                        "outcome": outcome,
+                        "isolation_event": isolation_event,
+                    }),
+                )
+                .await?;
             }
             EventKind::UsbRefused {
                 device,
@@ -668,6 +886,62 @@ pub async fn record_command_result(db: &PgPool, f: &Fence, r: &CommandResult) ->
             json!({ "command_id": r.command_id, "status": status }),
         )
         .await?;
+        // EDR-lite (faza 2): rezultatul unui ordin de oprire sau de indepartare a persistentei.
+        match &action {
+            CommandAction::KillProcess {
+                pid,
+                start_time,
+                event_id,
+            } => {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    if r.outcome == CommandOutcome::Ok {
+                        "process_killed"
+                    } else {
+                        "process_kill_refused"
+                    },
+                    json!({ "command_id": r.command_id, "pid": pid, "start_time": start_time, "event_id": event_id,
+                            "outcome": status, "detail": r.detail }),
+                )
+                .await?;
+            }
+            CommandAction::RemovePersistence { event_id, paths } => {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "persistence_removed",
+                    json!({ "command_id": r.command_id, "event_id": event_id, "paths": paths,
+                            "outcome": status, "detail": r.detail }),
+                )
+                .await?;
+            }
+            _ => {}
+        }
+        // Faza 3: agentul a ridicat izolarea de retea ceruta de nod.
+        if let (CommandAction::NetRelease { event_id }, CommandOutcome::Ok) = (&action, r.outcome) {
+            let lifted = sqlx::query(
+                "UPDATE devices SET net_isolation_at = NULL, net_isolation_event = NULL, net_isolation_rule = NULL \
+                 WHERE device_id = $1 AND net_isolation_event = $2",
+            )
+            .bind(f.device_id)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if lifted == 1 {
+                audit(
+                    &mut tx,
+                    &f.node,
+                    Some(f.device_id),
+                    "net_isolation_lifted",
+                    json!({ "event_id": event_id, "command_id": r.command_id, "detail": r.detail }),
+                )
+                .await?;
+            }
+        }
         // Agentul a ridicat lockdown-ul cerut de nod: comunicarea USB este din nou permisa.
         if let (CommandAction::UsbUnlock { event_id }, CommandOutcome::Ok) = (action, r.outcome) {
             let lifted = sqlx::query(
@@ -828,8 +1102,9 @@ pub async fn snapshot_chunk(db: &PgPool, f: &Fence, snapshot_id: Uuid, c: &FileC
 /// Politica v3: aproba automat un snapshot care difera de baseline-ul aprobat
 /// numai prin fisiere noi analizate `clean` de agent (aceeasi cale si acelasi
 /// SHA-256). Un fisier aprobat modificat sau sters nu se aproba niciodata
-/// automat; dispozitivul trebuie sa fie `trusted`. Intoarce versiunea noua si
-/// fisierele adaugate.
+/// automat; dispozitivul trebuie sa fie `trusted`. v5: nici un fisier numit de o
+/// detectie comportamentala de dupa aprobarea baseline-ului. Intoarce versiunea
+/// noua si fisierele adaugate.
 async fn auto_approve(
     tx: &mut Tx,
     node: &str,
@@ -863,6 +1138,31 @@ async fn auto_approve(
         .collect();
     if !unchanged || added.is_empty() {
         return Ok(None);
+    }
+    // v5: un fisier numit de o detectie comportamentala (scris in timpul unui val de
+    // ransomware, de exemplu) nu intra niciodata automat in baseline.
+    for e in &added {
+        let named: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE device_id = $1 AND kind = 'behavior' \
+             AND jsonb_exists(COALESCE(payload->'paths', '[]'::jsonb), $2) \
+             AND received_at > COALESCE((SELECT max(at) FROM audit_log WHERE device_id = $1 AND action = 'lab_reset'), '-infinity') \
+             AND received_at >= (SELECT approved_at FROM baselines WHERE device_id = $1 ORDER BY version DESC LIMIT 1))",
+        )
+        .bind(device_id)
+        .bind(&e.path)
+        .fetch_one(&mut **tx)
+        .await?;
+        if named {
+            audit(
+                tx,
+                node,
+                Some(device_id),
+                "baseline_auto_approval_refused",
+                json!({ "snapshot_id": snapshot_id, "path": e.path, "reason": "named by a behavior detection" }),
+            )
+            .await?;
+            return Ok(None);
+        }
     }
     for e in &added {
         let clean: bool = sqlx::query_scalar(

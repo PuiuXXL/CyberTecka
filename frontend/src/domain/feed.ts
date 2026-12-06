@@ -41,7 +41,32 @@ const INCIDENT_LABEL: Record<string, string> = {
   usb_malicious: "Malicious USB device",
   usb_suspicious: "Suspicious USB device",
 };
-export const incidentLabel = (kind: string) => INCIDENT_LABEL[kind] ?? kind;
+/** Regulile comportamentale cunoscute de consola (EDR-lite); altele apar dupa identificator. */
+const BEHAVIOR_LABEL: Record<string, string> = {
+  ransomware: "Ransomware behavior · T1486",
+  exec_from_writable: "Execution from a writable folder · T1204.002",
+  shell_from_document: "Document viewer spawned a shell · T1059.004",
+  persistence: "Persistence in startup files",
+  c2_connection: "Connection to a known C2 address · T1071.001",
+  beaconing: "Beaconing: regular repeated connections · T1071",
+};
+/** `behavior_<regula>` (politica v5 a nodului) → eticheta regulii. */
+export const behaviorRule = (kind: string) => (kind.startsWith("behavior_") ? kind.slice("behavior_".length) : undefined);
+/**
+ * Eticheta regulii; cu evenimentul (tehnicile raportate de agent) devine mai precisa:
+ * executia de pe un mediu amovibil (T1091) si tehnicile de persistenta efectiv vazute.
+ */
+export const behaviorLabel = (rule: string, event?: Record<string, unknown>) => {
+  const mitre = Array.isArray(event?.mitre) ? (event.mitre as unknown[]).filter((m): m is string => typeof m === "string") : [];
+  if (rule === "exec_from_writable" && mitre.includes("T1091")) return "Execution from removable media · T1091";
+  if (rule === "persistence" && mitre.length) return `Persistence in startup files · ${mitre[0]}${mitre.length > 1 ? ` +${mitre.length - 1}` : ""}`;
+  if (rule === "c2_connection" && mitre.length) return `Connection to a known C2 address · ${mitre.join(" · ")}`;
+  return BEHAVIOR_LABEL[rule] ?? `Behavior detection · ${rule.replaceAll("_", " ")}`;
+};
+export const incidentLabel = (kind: string, event?: Record<string, unknown>) => {
+  const rule = behaviorRule(kind);
+  return rule ? behaviorLabel(rule, event) : (INCIDENT_LABEL[kind] ?? kind);
+};
 
 const COMMAND_LABEL: Record<string, string> = {
   request_snapshot: "Snapshot requested",
@@ -52,7 +77,15 @@ const COMMAND_LABEL: Record<string, string> = {
   usb_trust_list: "Known USB devices sent to the agent",
   usb_unlock: "USB lockdown lift sent to the agent",
   usb_lock: "USB lockdown re-imposed on the agent",
+  kill_process: "Process kill sent to the agent",
+  remove_persistence: "Persistence removal sent to the agent",
+  net_isolate: "Network isolation re-imposed on the agent",
+  net_release: "Network isolation lift sent to the agent",
 };
+
+/** `pid 123` sau `pid 123 · <nume>` din detaliile unei intrari de audit. */
+const pidOf = (d: Record<string, unknown>) => `pid ${s(d.pid)}${s(d.name) ? ` · ${s(d.name)}` : ""}`;
+const pathsOf = (d: Record<string, unknown>) => (Array.isArray(d.paths) ? d.paths.map(s).filter(Boolean) : []);
 
 const STATE_TONE = (state: string): Tone => STATE_META[state as SecurityState]?.tone ?? "neutral";
 
@@ -172,6 +205,84 @@ export function auditToItem(a: AuditDto): FeedItem {
       return { ...base, tone: "suspicious", title: "USB lockdown lift refused", detail: s(d.reason) };
     case "usb_lockdown_lifted":
       return { ...base, tone: "trusted", title: "USB unblocked", detail: "the agent applied the node's decision", correlation: s(d.command_id) };
+    case "net_isolation_engaged":
+      return {
+        ...base,
+        tone: "quarantined",
+        title: "Network isolated (simulated)",
+        detail: `engaged by the agent after ${s(d.rule_id).replaceAll("_", " ")}; only the Security Nodes stay reachable; only the node lifts it`,
+        correlation: s(d.event_id),
+      };
+    case "net_isolation_reasserted":
+      return { ...base, tone: "quarantined", title: "Network isolation re-imposed", detail: s(d.reason), correlation: s(d.event_id) };
+    case "net_isolation_adopted":
+      // Agentul o aplica, dar detectia nu a ajuns la nod: nodul o inregistreaza ca sa o poata ridica.
+      return {
+        ...base,
+        tone: "quarantined",
+        title: "Network isolation adopted by the node",
+        detail: `reported by the agent (${s(d.rule_id).replaceAll("_", " ") || "network rule"}) without its detection; the node records it and lifts it under the same conditions`,
+        correlation: s(d.event_id),
+      };
+    case "net_connection_refused": {
+      // Izolarea e simulata: nimic nu refuza conexiunea; procesul e oprit dupa ce s-a conectat.
+      const outcome = s(d.outcome);
+      return {
+        ...base,
+        tone: "suspicious",
+        title: `Connection during isolation: ${s(d.remote)}`,
+        detail: `${pidOf(d)} · ${
+          outcome === "killed" || !outcome
+            ? "the process connected, then the agent killed it (simulated isolation, no firewall)"
+            : outcome === "gone"
+              ? "the process connected and had already exited"
+              : "the process connected and could not be killed by the agent"
+        }`,
+        correlation: s(d.event_id),
+      };
+    }
+    case "net_release_requested":
+      return { ...base, tone: "neutral", title: "Network isolation lift requested", detail: "sent to the agent over AHPQ", correlation: s(d.command_id) };
+    case "net_release_refused":
+      return { ...base, tone: "suspicious", title: "Network isolation lift refused", detail: s(d.reason) };
+    case "net_isolation_lifted":
+      return { ...base, tone: "trusted", title: "Network isolation lifted", detail: "the agent applied the node's decision", correlation: s(d.command_id) };
+    case "process_kill_requested":
+      return { ...base, tone: "neutral", title: "Flagged process: kill ordered by the node", detail: `${pidOf(d)} · sent to the agent over AHPQ`, correlation: s(d.command_id) };
+    case "process_killed":
+      return { ...base, tone: "recovering", title: "Flagged process killed", detail: `${pidOf(d)}${s(d.outcome) ? ` · ${s(d.outcome)}` : ""}${s(d.detail) ? ` · ${s(d.detail)}` : ""}`, correlation: s(d.command_id) };
+    case "process_kill_refused":
+      // Refuzul vine de la nod (proces neraportat) sau de la agent (garda opririi).
+      return { ...base, tone: "suspicious", title: "Process kill refused", detail: `${pidOf(d)}${s(d.reason ?? d.detail) ? ` · ${s(d.reason ?? d.detail)}` : ""}`, correlation: s(d.command_id) };
+    case "incidents_folded": {
+      const folded = Array.isArray(d.incidents) ? (d.incidents as { kind?: unknown }[]).map((i) => s(i.kind)).filter(Boolean) : [];
+      return {
+        ...base,
+        tone: "neutral",
+        title: "Incidents folded into the behavior detection",
+        detail: `${folded.join(", ") || "file incidents"} · same files, same attack (one incident)`,
+        correlation: s(d.event_id),
+      };
+    }
+    case "persistence_removal_requested": {
+      const paths = pathsOf(d);
+      return { ...base, tone: "neutral", title: "Persistence removal ordered by the node", detail: `${paths.length} artifact${paths.length === 1 ? "" : "s"} · sent to the agent over AHPQ`, correlation: s(d.command_id) };
+    }
+    case "persistence_removed": {
+      const paths = pathsOf(d);
+      // `outcome`: `acked` (agentul a mutat artefactele) sau `failed` (nimic garantat mutat).
+      if (s(d.outcome) && s(d.outcome) !== "acked")
+        return {
+          ...base,
+          tone: "suspicious",
+          title: "Persistence removal failed",
+          detail: `${paths.length ? `${paths.join(", ")} · ` : ""}${s(d.detail) || "the agent did not confirm the removal"}`,
+          correlation: s(d.command_id),
+        };
+      return { ...base, tone: "recovering", title: "Persistence moved to the agent's vault", detail: paths.length ? paths.join(", ") : s(d.detail), correlation: s(d.command_id) };
+    }
+    case "baseline_auto_approval_refused":
+      return { ...base, tone: "suspicious", title: "Baseline not updated by policy", detail: `${s(d.path)} · ${s(d.reason)}` };
     case "revoked":
       return { ...base, tone: "quarantined", title: "Device revoked" };
     case "connection_rejected":
@@ -210,7 +321,7 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
       };
     case "file_scan": {
       const checks = Array.isArray(ev.checks) ? (ev.checks as { passed: boolean; id: string }[]) : [];
-      const failed = checks.filter((c) => !c.passed).map((c) => c.id.replace(/^(owasp|hash|yara)\./, ""));
+      const failed = checks.filter((c) => !c.passed).map((c) => c.id.replace(/^(owasp|hash|yara|content)\./, ""));
       return {
         title: `File analysed: ${s(ev.path)} · ${s(ev.verdict)}`,
         detail: `${failed.length ? `failed ${failed.join(", ")}` : `${checks.length} checks passed`}${ev.contained ? " · moved to the agent quarantine vault" : ""}`,
@@ -240,6 +351,30 @@ function describeEvent(ev: Record<string, unknown>): { title: string; detail: st
     }
     case "queue_overflow":
       return { title: "Agent queue overflow", detail: `${s(ev.dropped)} event(s) dropped`, tone: "suspicious" };
+    case "net_refused": {
+      const proc = ev.process && typeof ev.process === "object" ? (ev.process as Record<string, unknown>) : undefined;
+      const outcome = s(ev.outcome) || "killed";
+      return {
+        title: `Connection during isolation · ${s(ev.remote)}`,
+        detail: `${proc ? `process ${s(proc.pid)} · ` : ""}host network isolated (simulated); ${
+          outcome === "killed" ? "killed by the agent after connecting" : outcome === "gone" ? "already exited" : "the agent could not kill it"
+        }`,
+        tone: "suspicious",
+      };
+    }
+    case "behavior": {
+      const mitre = Array.isArray(ev.mitre) ? ev.mitre.map(s).join(" · ") : "";
+      const files = Array.isArray(ev.paths) ? ev.paths.length : 0;
+      const proc = ev.process && typeof ev.process === "object" ? (ev.process as Record<string, unknown>) : undefined;
+      const exe = proc ? s(proc.exe).split("/").pop() : "";
+      return {
+        title: `Behavior detected: ${behaviorLabel(s(ev.rule_id), ev)} · ${s(ev.verdict)}`,
+        detail: `${mitre ? `MITRE ATT&CK ${mitre} · ` : ""}${files} file${files === 1 ? "" : "s"} involved · ${
+          proc ? `process ${s(proc.pid)}${exe ? ` (${exe})` : ""}` : "process not attributed"
+        }`,
+        tone: ev.verdict === "malicious" ? "quarantined" : "suspicious",
+      };
+    }
     default:
       return { title: `Security event: ${s(ev.kind)}`, detail: "", tone: "neutral" };
   }

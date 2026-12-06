@@ -57,6 +57,12 @@ export interface EndpointDevice {
   agentProcess: "running" | "stopped" | "unknown";
   /** Ce raporteaza agentul despre legatura; lipsa = agentul nu a raspuns. */
   link?: AgentLink;
+  /** Procese semnalate care inca ruleaza, din ultimul heartbeat (EDR-lite); lipsa = neraportat. */
+  flaggedProcesses?: number;
+  /** Artefacte de persistenta neeliminate inca, din ultimul heartbeat; lipsa = neraportat. */
+  persistencePending?: number;
+  /** Izolarea de retea inregistrata de nod (EDR-lite, faza 3), de cand; lipsa = neizolat sau nod mai vechi. */
+  netIsolatedSince?: number;
 }
 
 /** Legatura ceruta agentului (`connect` / `standby`) si ce face acum. */
@@ -120,7 +126,7 @@ export interface RestoreView {
 }
 
 export type FileVerdict = "clean" | "suspicious" | "malicious";
-export type ScanStage = "owasp" | "hash" | "yara" | "device";
+export type ScanStage = "owasp" | "hash" | "yara" | "device" | "content";
 
 /** O verificare din analiza unui fisier (`ScanCheck`). */
 export interface ScanCheck {
@@ -248,6 +254,338 @@ export interface MediaTraceView {
   lockdown?: UsbLockdownView;
 }
 
+/** Verdictul unei detectii comportamentale (EDR-lite): o regula care nu a gasit nimic nu raporteaza. */
+export type BehaviorVerdict = "suspicious" | "malicious";
+
+/**
+ * Procesul atribuit unui comportament (`security_common::msg::ProcessRef`).
+ * `(pid, startTime)` il identifica si dupa reutilizarea PID-ului. Faza 1 nu atribuie.
+ */
+export interface ProcessRefView {
+  pid: number;
+  /** `starttime` din `/proc/<pid>/stat` (tick-uri de la boot). */
+  startTime: number;
+  exe?: string;
+  exeSha256?: string;
+  cmdline?: string;
+  ppid?: number;
+}
+
+/** Un fisier vazut de regula de tip val (ransomware). */
+export interface BurstFileView {
+  path: string;
+  change: "added" | "modified" | "removed";
+  at: number;
+  size?: number;
+  /** Biti pe octet. */
+  entropy?: number;
+  /** Peste prag, destul de mare, fara semnatura de format comprimat. */
+  encrypted: boolean;
+  /** Semnatura care l-a scutit de judecata entropiei. */
+  container?: string;
+  renamedFrom?: string;
+  ransomExtension: boolean;
+  ransomNote: boolean;
+  /** Verdictul analizei fisierului, daca a fost analizat. */
+  verdict?: FileVerdict;
+  contained: boolean;
+}
+
+/** Fereastra glisanta a unei reguli de tip val, cu pragurile ei. */
+export interface BurstView {
+  windowMs: number;
+  minFiles: number;
+  minEvidence: number;
+  entropyThreshold: number;
+  entropyMinBytes: number;
+  firstAt: number;
+  lastAt: number;
+  /** Fisiere existente rescrise, redenumite sau sterse. */
+  affected: number;
+  /** Fisiere scrise cu dovezi de criptare (entropie sau extensie). */
+  evidenceFiles: number;
+  files: BurstFileView[];
+}
+
+// --- Procese (EDR-lite, faza 2) ---
+
+/** Rolul unui proces intr-o detectie: cel pe care a declansat regula, un stramos al lui, sau cel care a scris fisierele. */
+export type ProcessRole = "actor" | "parent" | "writer";
+
+/** O detectie care priveste procesul. */
+export interface ProcessFlagView {
+  ruleId: string;
+  verdict: BehaviorVerdict;
+  mitre: string[];
+  eventId?: string;
+  /** Rol necunoscut (agent mai nou) ramane textul brut. */
+  role: ProcessRole | string;
+  at?: number;
+}
+
+/** Oprirea unui proces: de agent (prevenire locala) sau la ordinul nodului. */
+export interface KillRecordView {
+  at?: number;
+  by: "agent" | "node" | string;
+  ruleId?: string;
+  signal: string;
+  detail: string;
+}
+
+/** Un proces din tabelul de laborator al endpoint-ului (numai procesele marcate cu numele lui si descendentii lor). */
+export interface ProcessInfoView {
+  pid: number;
+  ppid: number;
+  /** `starttime` din `/proc/<pid>/stat`: impreuna cu PID-ul identifica procesul si dupa reutilizarea PID-ului. */
+  startTime: number;
+  startedAt?: number;
+  uid?: number;
+  /** `argv[0]` (sau `comm`). */
+  name: string;
+  exe?: string;
+  exeSha256?: string;
+  cmdline?: string;
+  cwd?: string;
+  /** Poarta el insusi marcajul endpoint-ului (altfel: in tabel doar ca descendent). */
+  marked: boolean;
+  state: "running" | "exited" | "killed";
+  endedAt?: number;
+  flags: ProcessFlagView[];
+  kill?: KillRecordView;
+  /** Faza 3: conexiunile procesului (deschise intai); lipsa = agent mai vechi. */
+  connections?: NetConnectionView[];
+  /** Faza 3: destinatiile conexiunilor iesite, cu numaratoarea in timp. */
+  destinations?: NetDestinationView[];
+}
+
+// --- Retea (EDR-lite, faza 3) ---
+
+/** O conexiune a unui proces din scop, din `/proc/net/*`, atribuita dupa inode-ul socket-ului. */
+export interface NetConnectionView {
+  /** `tcp`, `tcp6`, `udp`, `udp6`. */
+  proto: string;
+  local: string;
+  remote: string;
+  /** `established`, `syn_sent`, `listen`... */
+  state: string;
+  direction: "outbound" | "inbound" | "listen" | string;
+  inode?: number;
+  firstSeen?: number;
+  lastSeen?: number;
+  /** Inca deschisa la ultima esantionare. */
+  open: boolean;
+  /** Eticheta intrarii de threat intel potrivite. */
+  ioc?: string;
+  /** Destinatia este un Security Node (permis si in izolare). */
+  node: boolean;
+  /** Deschisa in timpul izolarii: procesul a fost oprit. */
+  refused: boolean;
+}
+
+/** O destinatie a conexiunilor iesite, cu numaratoarea si intervalul mediu. */
+export interface NetDestinationView {
+  remote: string;
+  connections: number;
+  firstSeen?: number;
+  lastSeen?: number;
+  ioc?: string;
+  meanIntervalMs?: number;
+  jitter?: number;
+}
+
+/** Intrarea de threat intel care s-a potrivit. */
+export interface IocMatchView {
+  indicator: string;
+  label: string;
+  mitre: string[];
+  note?: string;
+  source: string;
+  entries?: number;
+}
+
+/** Intervalele dintre conexiuni (regula `beaconing`), cu pragurile ei. */
+export interface BeaconStatsView {
+  connections: number;
+  minConnections: number;
+  windowMs: number;
+  intervalsMs: number[];
+  meanMs: number;
+  stddevMs: number;
+  /** Abaterea standard / media. */
+  jitter: number;
+  maxJitter: number;
+  minIntervalMs: number;
+  maxIntervalMs: number;
+  /** Rezolutia (intervalul de esantionare al senzorului). */
+  resolutionMs?: number;
+  regular: boolean;
+}
+
+/**
+ * Izolarea de retea simulata a gazdei: agentul opreste procesele din scop care deschid
+ * conexiuni catre altceva decat Security Nodes. Pe o gazda reala: reguli de firewall
+ * (nftables, WFP) care permit numai nodurile; aici firewall-ul sistemului nu se atinge.
+ */
+export interface NetIsolationView {
+  since: number;
+  /** Evenimentul `Behavior` care a declansat-o. */
+  eventId: string;
+  ruleId: string;
+  reason: string;
+  /** Destinatiile permise (Security Nodes). */
+  allowed: string[];
+}
+
+/** Partea de retea a unei detectii (`c2_connection`, `beaconing`). */
+export interface NetActivityView {
+  destination: string;
+  connections: NetConnectionView[];
+  ioc?: IocMatchView;
+  /** Lista verificata: sursa, versiunea, intrarile. */
+  intel?: string;
+  beacon?: BeaconStatsView;
+  isolation?: NetIsolationView;
+}
+
+/** Senzorul de retea: esantionarea si lista de threat intel. */
+export interface NetSensorView {
+  pollMs?: number;
+  intel?: string;
+  entries: string[];
+  scope?: string;
+}
+
+/** O conexiune refuzata in timpul izolarii: procesul a fost oprit. */
+export interface NetRefusedTraceView {
+  eventId: string;
+  connection: NetConnectionView;
+  lineage: ProcessInfoView[];
+  isolation?: NetIsolationView;
+  kill?: KillOutcomeView;
+}
+
+/** Un artefact de persistenta semnalat (in casa de laborator a endpoint-ului, niciodata in cea reala). */
+export interface PersistenceItemView {
+  /** Relativ la `.demo/agents/<agent>/home`. */
+  path: string;
+  mechanism: string;
+  mitre: string;
+  change: "added" | "modified";
+  sha256?: string;
+  size?: number;
+  excerpt?: string;
+  seenAt?: number;
+  eventId?: string;
+  state: "present" | "removed";
+  removedAt?: number;
+}
+
+/** Tabelul proceselor de laborator (`op: processes` pe socket-ul agentului). */
+export interface ProcessTableView {
+  endpoint: string;
+  sampledAt?: number;
+  pollMs?: number;
+  /** Explicatia scopului de laborator si limitele lui, in engleza. */
+  scope?: string;
+  processes: ProcessInfoView[];
+  persistence: PersistenceItemView[];
+  /** Faza 3: izolarea de retea aplicata acum de agent. */
+  isolation?: NetIsolationView;
+  /** Faza 3: senzorul de retea. */
+  network?: NetSensorView;
+  /** Senzorul oprit (fail-closed), cu motivul (de exemplu directorul de laborator neconfirmat). */
+  error?: string;
+}
+
+/** Ce a executat procesul si unde se afla (regula `exec_from_writable`). */
+export interface ExecTargetView {
+  path: string;
+  location: "monitored" | "media" | "other";
+  relative?: string;
+  via?: "executable" | "interpreter argument" | string;
+  interpreter?: string;
+  sha256?: string;
+  size?: number;
+  /** Secunde de la sosirea (schimbarea) fisierului. */
+  ageS?: number;
+  analysis?: FileVerdict;
+  contained: boolean;
+  stick?: string;
+  stickVerdict?: string;
+}
+
+/** O verificare a regulii, in ordine. */
+export interface RuleCheckView {
+  id: string;
+  title: string;
+  matched: boolean;
+  detail: string;
+  mitre: string[];
+}
+
+export interface KillTargetView {
+  pid: number;
+  startTime: number;
+  name: string;
+  outcome: "killed" | "refused" | "gone" | string;
+  detail: string;
+}
+
+/** Raspunsul local cu oprirea procesului (si a subarborelui marcat). */
+export interface KillOutcomeView {
+  at?: number;
+  by: "agent" | "node" | string;
+  signal: string;
+  targets: KillTargetView[];
+  summary: string;
+}
+
+/** Partea de proces a unei detectii comportamentale. */
+export interface ProcessActivityView {
+  /** Cel mai vechi stramos din scop primul, procesul detectiei ultimul (poate fi gol: neatribuit). */
+  lineage: ProcessInfoView[];
+  target?: ExecTargetView;
+  checks: RuleCheckView[];
+  attribution?: string;
+  kill?: KillOutcomeView;
+  persistence: PersistenceItemView[];
+  /** Faza 3: conexiunile, threat intel, intervalele si izolarea. */
+  network?: NetActivityView;
+}
+
+/** Rationamentul unei detectii comportamentale (`security_common::admin::BehaviorTrace`). */
+export interface BehaviorTraceView {
+  eventId: string;
+  ruleId: string;
+  title: string;
+  mitre: string[];
+  verdict: BehaviorVerdict;
+  evidence: string[];
+  /** Ce a facut agentul local. */
+  response: string[];
+  process?: ProcessRefView;
+  burst?: BurstView;
+  /** Faza 2: procesul vazut, linia lui, verificarile regulii si oprirea. */
+  activity?: ProcessActivityView;
+}
+
+/** O detectie comportamentala inregistrata de nod (`EventKind::Behavior`). */
+export interface BehaviorEventView {
+  eventId: string;
+  occurredAt: number;
+  receivedAt: number;
+  ruleId: string;
+  title: string;
+  mitre: string[];
+  verdict: BehaviorVerdict;
+  evidence: string[];
+  paths: string[];
+  response: string[];
+  process?: ProcessRefView;
+  /** Stramosii din scop ai procesului, cel mai vechi primul. */
+  lineage: ProcessRefView[];
+}
+
 /** O scanare care a schimbat directorul: tot rationamentul agentului, redat pas cu pas. */
 export interface ScanTraceView {
   id: string;
@@ -262,10 +600,17 @@ export interface ScanTraceView {
   analyses: TraceAnalysis[];
   integrityEvent?: string;
   manifestUs: number;
-  /** Ce a produs urma: o schimbare, o restaurare sau un dispozitiv USB (conectat, scos, refuzat in lockdown). */
-  cause: "change" | "restore" | "usb_attached" | "usb_detached" | "usb_refused";
+  /**
+   * Ce a produs urma: o schimbare, o restaurare, un dispozitiv USB (conectat, scos,
+   * refuzat in lockdown) sau o schimbare dupa care o regula comportamentala a raportat.
+   */
+  cause: "change" | "restore" | "usb_attached" | "usb_detached" | "usb_refused" | "behavior" | "net_refused";
   /** Pentru USB: manifestele urmei sunt inventarul hardware; aici, stick-ul. */
   media?: MediaTraceView;
+  /** Pentru o detectie comportamentala: regula, dovezile, raspunsul local. */
+  behavior?: BehaviorTraceView;
+  /** Pentru o conexiune refuzata in izolarea de retea. */
+  refused?: NetRefusedTraceView;
 }
 
 /** O versiune aprobata a baseline-ului. */
@@ -310,6 +655,8 @@ export interface DeviceDetail {
   reintegrationBlockers?: string[];
   /** Ultimele analize de fisiere, cele mai recente intai (de la ultima resetare). */
   fileScans: FileScanView[];
+  /** Ultimele detectii comportamentale inregistrate de nod, cele mai recente intai. */
+  behaviors: BehaviorEventView[];
   /** Urmele scanarilor agentului, cele mai recente intai; goale daca agentul nu raspunde. */
   traces: ScanTraceView[];
   /** Versiunile baseline-ului, cele mai recente intai. */
@@ -320,6 +667,23 @@ export interface DeviceDetail {
   usbLockdown?: { since: number; eventId: string; reportedByAgent?: boolean; unlockPending: boolean };
   /** Stocul de incredere USB decis pe nod. */
   usbTrusted?: KnownUsbView[];
+  /** Procesele de laborator ale endpoint-ului; lipsa = agentul nu raspunde. */
+  processes?: ProcessTableView;
+  /** Izolarea de retea inregistrata de nod (autoritatea care o ridica). */
+  netIsolation?: { since: number; eventId: string; ruleId?: string; reportedByAgent?: boolean; releasePending: boolean };
+  /** Conexiunile refuzate in izolare, inregistrate de nod (cele mai recente intai). */
+  netRefused?: NetRefusedEventView[];
+}
+
+/** O conexiune refuzata in izolare, asa cum a inregistrat-o nodul (`EventKind::NetRefused`). */
+export interface NetRefusedEventView {
+  eventId: string;
+  occurredAt: number;
+  receivedAt: number;
+  process?: ProcessRefView;
+  remote: string;
+  outcome: string;
+  detail: string;
 }
 
 // --- Fluxul de evenimente ---

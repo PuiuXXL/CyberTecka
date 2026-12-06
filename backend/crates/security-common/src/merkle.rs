@@ -26,6 +26,20 @@ pub fn file_hash(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+/// SHA-256 citit in bucati (executabile mari), fara a tine tot continutul in memorie.
+pub fn hash_reader(mut r: impl std::io::Read) -> std::io::Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(h.finalize().into()),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Hash-ul unei frunze.
 #[must_use]
 pub fn leaf_hash(path: &str, size: u64, file_hash: &[u8; 32]) -> [u8; 32] {

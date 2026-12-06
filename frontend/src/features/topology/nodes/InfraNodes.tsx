@@ -2,7 +2,7 @@
 // carantina. Carantina nu este un proces: arata cui ii refuza resursa accesul.
 
 import { Handle, Position } from "@xyflow/react";
-import { Box, Database, FileLock } from "lucide-react";
+import { Database, FileLock, ShieldAlert } from "lucide-react";
 import { memo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Dot } from "@/components/status";
@@ -10,6 +10,9 @@ import { ago } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
 import { useConsole } from "@/store/console";
 import { isHeld } from "../layout";
+import { STATE_META } from "@/domain/policy";
+import { TONE } from "@/components/tone";
+import type { EndpointDevice, Tone } from "@/domain/types";
 import { Card, Sep, useFocus } from "./shell";
 
 export const StoreNode = memo(function StoreNode() {
@@ -63,22 +66,24 @@ export const ResourceNode = memo(function ResourceNode() {
   );
 });
 
-const NONE: string[] = [];
+const NONE: EndpointDevice[] = [];
 
 export const QuarantineNode = memo(function QuarantineNode() {
-  const held = useConsole(useShallow((s) => s.snapshot?.devices.filter((d) => isHeld(d.state)).map((d) => d.name) ?? NONE));
+  const held = useConsole(useShallow((s) => s.snapshot?.devices.filter((d) => isHeld(d.state)) ?? NONE));
+  const tone: Tone = held.some((device) => device.state === "quarantined") ? "quarantined"
+    : held.some((device) => device.state === "recovering") ? "recovering" : held.length ? "suspicious" : "neutral";
   return (
     <>
       <Handle type="target" position={Position.Left} />
-      <Card icon={<Box />} title="Quarantine" tone={held.length ? "quarantined" : undefined} inert>
+      <Card icon={<ShieldAlert />} title="Access blocked" tone={held.length ? tone : undefined} inert>
         {held.length ? (
           <>
-            <span className="font-medium text-quarantined">{held.join(", ")}</span>
+            <span className="font-medium" style={{ color: TONE[tone].hex }} title={held.map((device) => `${device.name} (${STATE_META[device.state].label.toLowerCase()})`).join(", ")}>{held.map((device) => device.name).join(", ")}</span>
             <Sep />
             <span>resource access denied</span>
           </>
         ) : (
-          <span>No device held</span>
+          <span>No incident restrictions</span>
         )}
       </Card>
     </>

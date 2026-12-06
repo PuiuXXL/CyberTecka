@@ -6,6 +6,7 @@ export function useShortcuts(): void {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
+      if (t?.closest("[data-encryption-pipeline]")) return;
       if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(t.tagName))) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const s = useConsole.getState();

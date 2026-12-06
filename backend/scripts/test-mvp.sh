@@ -267,7 +267,8 @@ file_analysis() {
     expect_fail ctl access --agent a2 || return 1
     ctl lab inject-file --agent a1 --sample masqueraded_binary || return 1
     wait_device a1 suspicious || return 1
-    [ -e "$T/.demo/agents/a1/monitored/data/records-backup.csv" ] || return 1
+    [ ! -e "$T/.demo/agents/a1/monitored/data/records-backup.csv" ] || return 1
+    ls "$T/.demo/agents/a1/state/quarantine/" | grep -- 'records-backup.csv' >/dev/null || return 1
     expect_fail ctl access --agent a1 || return 1
     grep -h 'file analysed' "$LOG_DIR"/agent-a1.log "$LOG_DIR"/agent-a2.log | tail -3
     # Urma pentru consola: EICAR vazut, analizat, izolat (radacina revine la cea anterioara).
@@ -291,11 +292,16 @@ assert t["after_containment"]["root"] == t["previous"]["root"] != t["observed"][
 print("trace:", t["previous"]["root"][:12], "->", t["observed"]["root"][:12], "-> contained ->", t["after_containment"]["root"][:12])
 PY
 }
-step e2e "file analysis: clean file stays trusted, EICAR contained + quarantined, masqueraded binary suspicious" file_analysis
+step e2e "file analysis: clean stays trusted, malicious and suspicious isolated with distinct verdicts" file_analysis
 
 # Repair problem: o singura comanda parcurge restaurarea, sesiunea noua, remedierea si reintegrarea.
 repair_both() {
-    ctl lab repair --agent a1 || return 1
+    local repaired
+    repaired="$(ctl lab repair --agent a1)" || return 1
+    echo "$repaired"
+    # A new suspicious file was isolated: the baseline is intact, so no restore is needed.
+    echo "$repaired" | grep -q '^\[PASS\] verify:' || return 1
+    if echo "$repaired" | grep -q '^\[PASS\] restore:'; then return 1; fi
     ctl lab repair --agent a2 || return 1
     wait_device a1 trusted && wait_device a2 trusted && ctl access --agent a1 && ctl access --agent a2
 }

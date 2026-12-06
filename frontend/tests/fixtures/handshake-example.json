@@ -1,0 +1,45 @@
+{
+  "suite": "AHPQ2-LAB-2",
+  "warning": "Public test-only keys and seeds. Never reuse these key/nonce pairs in a real session.",
+  "generator": "backend/cryptography/tools/reference/ahpq_ref.py: generate(seed_a=bytes.fromhex(inputs.seed_A))",
+  "inputs": {
+    "seed_A": "a6c0ab5d6b451b633807fa8797f2ce62ae0cf18efb016ed0530d6435f64a52ca",
+    "session_id": "7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "lattice": {
+    "B_prefix": "7c7e0c7e6123250e3905d561d57ddb50",
+    "B_bytes": 20480,
+    "ct_prefix": "5568b774b83fc901557ff95ede70b453",
+    "ct_bytes": 20992,
+    "K_LWE": "a56242f11f681f35fc01284edcceb4735564ba72ab277a98562bd8e00962493e"
+  },
+  "x25519": {
+    "P_A": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "P_B": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    "X": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+  },
+  "schedule": {
+    "K_AB_0": "7299aab810d4ed08d039f1a9f16335b16473d13b975608a0dfd9ac385928a8b0",
+    "K_BA_0": "d4b0a54f1f6f9b03cc7b61cbd0ea75ec3a08a75d99c76741f985f53bbbea02e9",
+    "IV_AB_0": "28881322492d30fb60d6e897"
+  },
+  "confirm": {
+    "finished_A": "10ac345361442fb930c8f581ea3b49b4470d2777e9c5b09d4068ad6d85bd9c6723f278c5edc7b4dba8e7ad5b59e841ec",
+    "finished_B": "1f091e33953e4e479f77fc3df87fa247f4b60b5f8e457675de51b62b1528361fed882550fb6632e7c996e70fb0a0beb7",
+    "commit_A": "b08b54ea931941373cd5e28c4aaa6a719ac6fc8cb411e913b5290ddc2de1598e9487ff55dbcaa28ec09c208e248c9456",
+    "ack_B": "2e6b452f22e50b68eeb0a2946410414199dd8d9cb4f418da25c0d41f43f806fdd984d5901d98c8ddef5313f8b603d9a6"
+  },
+  "records": [
+    {
+      "name": "application A->B g0 s0",
+      "direction": 0,
+      "generation": 0,
+      "sequence": 0,
+      "type": 0,
+      "padding": 0,
+      "padding_byte": "ee",
+      "payload": "414850513220766563746f7220412d3e42206730",
+      "frame": "0000006b0141485032000200027777777777777777777777777777777777777777777777777777777777777777000000000000000000000000000000000000000000000000001814b624bbc6890b3eb15d5541555861d607fdf86f763a3dab95b7685ca360b8c3e495f72f012e4733"
+    }
+  ]
+}

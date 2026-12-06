@@ -5,6 +5,7 @@
 
 import type { Edge, Node } from "@xyflow/react";
 import { FLOW_STEPS } from "@/domain/connection";
+import { isAccessBlocked } from "@/domain/policy";
 import { RESOURCE_ID, STORE_ID, type AccessObservation, type EndpointDevice, type SystemSnapshot, type Tone } from "@/domain/types";
 import { CONNECT_REQUEST_MS, type Flow } from "@/store/console";
 
@@ -91,7 +92,7 @@ export function buildNodes(deviceIds: string[], nodeIds: string[]): Node[] {
 }
 
 /** Starile in care resursa protejata refuza dispozitivul pana la reintegrare. */
-export const isHeld = (state: string) => state === "quarantined" || state === "recovering";
+export const isHeld = isAccessBlocked;
 
 export interface LinkContext {
   /** Redarile conectarilor, per dispozitiv, cu nodul fiecarei incercari. */
@@ -161,7 +162,7 @@ export function buildEdges(s: SystemSnapshot, ctx: LinkContext): Edge<LinkData>[
       source: d.id,
       target: QUARANTINE_ID,
       type: "link",
-      data: { a: d.id, b: QUARANTINE_ID, kind: "quarantine", status: "active", tone: d.state === "recovering" ? "recovering" : "quarantined" },
+      data: { a: d.id, b: QUARANTINE_ID, kind: "quarantine", status: "active", tone: d.state === "suspicious" ? "suspicious" : d.state === "recovering" ? "recovering" : "quarantined" },
     });
   }
 

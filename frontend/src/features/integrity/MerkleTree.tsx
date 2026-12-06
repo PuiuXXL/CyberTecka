@@ -7,31 +7,17 @@
 
 import { useMemo } from "react";
 import { Mono } from "@/components/status";
-import { diffManifests, pathToRoot, type LeafStatus, type MerkleTree as Tree } from "@/domain/merkle";
+import { diffManifests, type LeafStatus, type MerkleTree as Tree } from "@/domain/merkle";
+import { fileTone, integrityTones } from "@/domain/integrity";
 import type { FileVerdict, ManifestEntry } from "@/domain/types";
-import { h6, MAX_DRAWN, TreeView, useTree, type NodeTone } from "./TreeView";
-
-/** O frunza este alerta daca e un fisier aprobat schimbat sau un fisier nou semnalat de analiza. */
-function isAlert(st: LeafStatus, verdict: FileVerdict | undefined): boolean {
-  if (st === "same") return false;
-  if (st === "added") return verdict === "suspicious" || verdict === "malicious";
-  return true;
-}
+import { h6, MAX_DRAWN, TreeView, useTree } from "./TreeView";
 
 function Drawing({ tree, status, verdicts }: { tree: Tree; status: Map<string, LeafStatus>; verdicts: Map<string, FileVerdict> }) {
-  const alerts = tree.leaves.map((l, i) => (isAlert(status.get(l.path) ?? "same", verdicts.get(l.path)) ? i : -1)).filter((i) => i >= 0);
-  const hot = pathToRoot(tree, alerts);
-  const leafTone = (i: number): NodeTone => {
-    const leaf = tree.leaves[i];
-    const st = status.get(leaf.path) ?? "same";
-    const v = verdicts.get(leaf.path);
-    if (!isAlert(st, v)) return st === "same" ? "normal" : "new";
-    return st === "added" && v === "suspicious" ? "warn" : "alert";
-  };
+  const tones = integrityTones(tree, status, verdicts);
   return (
     <TreeView
       tree={tree}
-      tone={(level, i) => (level === 0 ? leafTone(i) : hot[level]?.has(i) ? "alert" : "normal")}
+      tone={(level, i) => tones[level][i]}
       leafSub={(i) => {
         const leaf = tree.leaves[i];
         const st = status.get(leaf.path) ?? "same";
@@ -66,13 +52,15 @@ export function MerkleTree({
   const root = reportedRoot ?? observed?.root;
   const matches = root !== undefined && root === baseline.root;
   // Radacina difera numai prin fisiere noi analizate fara probleme: nu e o incalcare.
-  const onlyNewClean = !matches && diff.length > 0 && diff.every((d) => d.status === "added" && !isAlert("added", verdicts.get(d.path)));
+  const onlyNewClean = !matches && diff.length > 0 && diff.every((d) => d.status === "added" && verdicts.get(d.path) === "clean");
+  const severity = diff.some((d) => fileTone(d.status, verdicts.get(d.path)) === "alert") ? "alert"
+    : diff.some((d) => fileTone(d.status, verdicts.get(d.path)) === "warn") ? "warn" : "normal";
   const recomputed = tree && observed?.root ? tree.root === observed.root : undefined;
 
   return (
     <div>
       <div className="mb-4 flex items-baseline justify-between gap-3 text-xs">
-        <span className={matches ? "text-trusted" : onlyNewClean ? "text-fg-muted" : "text-quarantined"}>
+        <span className={matches ? "text-trusted" : severity === "alert" ? "text-quarantined" : severity === "warn" ? "text-suspicious" : "text-fg-muted"}>
           {root === undefined
             ? "No root reported"
             : matches
@@ -96,7 +84,7 @@ export function MerkleTree({
         <ul className="space-y-1 text-xs">
           {tree.leaves.map((l) => (
             <li key={l.path} className="flex justify-between gap-3">
-              <Mono className={isAlert(status.get(l.path) ?? "same", verdicts.get(l.path)) ? "text-quarantined" : ""}>{l.path}</Mono>
+              <Mono className={fileTone(status.get(l.path) ?? "same", verdicts.get(l.path)) === "alert" ? "text-quarantined" : fileTone(status.get(l.path) ?? "same", verdicts.get(l.path)) === "warn" ? "text-suspicious" : ""}>{l.path}</Mono>
               <Mono>{h6(l.fileHash)}</Mono>
             </li>
           ))}

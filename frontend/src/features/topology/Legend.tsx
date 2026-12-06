@@ -16,7 +16,7 @@ const STATES: { tone: Tone; label: string }[] = [
 const LINES: { label: string; stroke: string; dash?: string }[] = [
   { label: "mTLS + AHPQ channel", stroke: "rgb(236 233 226 / 0.6)" },
   { label: "Failover", stroke: "rgb(236 233 226 / 0.4)", dash: "3 4" },
-  { label: "Quarantine", stroke: TONE.quarantined.hex, dash: "5 5" },
+  { label: "Access blocked", stroke: TONE.suspicious.hex, dash: "5 5" },
 ];
 
 export function Legend() {

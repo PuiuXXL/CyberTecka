@@ -76,11 +76,13 @@ Agenții pornesc **neconectați** (`endpoint-agent --standby`): nu există sesiu
 2. **Reputația hash-ului:** SHA-256 comparat cu o listă locală, fără rețea.
 3. **Reguli YARA (YARA-X):** fiecare regulă are severitate și, unde se aplică, o tehnică MITRE ATT&CK.
 
-Verdictul (`clean` / `suspicious` / `malicious`) pleacă la nod ca eveniment `FileScan`, cu toate verificările. Un fișier `malicious` e mutat de agent în `state/quarantine/`, read-only, și nu se execută niciodată. Nodul decide astfel:
+Verdictul (`clean` / `suspicious` / `malicious`) pleacă la nod ca eveniment `FileScan`, cu toate verificările. Fișierele `suspicious` și `malicious` sunt izolate de agent în `state/quarantine/`, read-only, păstrând verdictul: izolarea preventivă nu transformă suspiciunea în detecție malițioasă. Evenimentul raportează `contained` numai dacă izolarea a reușit; la eroare fișierul rămâne în director și accesul la resursă rămâne blocat. Nodul decide astfel:
 
 - `malicious` → incident `malware_detected` și `quarantined`;
 - `suspicious` → incident `suspicious_file` și `suspicious`;
 - `clean` → doar se înregistrează, iar dispozitivul rămâne `trusted`.
+
+Un fișier nou suspect izolat lasă baseline-ul intact. Pentru un endpoint `suspicious`, remedierea cere o scanare confirmată după incident, sesiune nouă, incidente rezolvate și reintegrare; restaurarea completă nu este obligatorie când rădăcina corespunde deja baseline-ului. Un fișier aprobat modificat sau șters duce în continuare la `quarantined` și necesită restaurare verificată.
 
 Modificarea sau ștergerea unui fișier din baseline rămâne carantină, ca înainte. Probele de laborator sunt inerte: EICAR, un script deghizat (`.pdf.sh`, cu domenii `.invalid`) și un antet ELF salvat ca `.csv`. Se injectează cu `securityctl lab inject-file --agent a1 --sample report|notes|eicar|invoice_script|masqueraded_binary` sau din consolă. `clean` înseamnă doar că regulile laboratorului nu au găsit nimic, nu că fișierul e sigur. ClamAV nu e folosit.
 

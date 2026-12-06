@@ -23,6 +23,7 @@ import {
   type ScriptStep,
 } from "@/domain/analysis";
 import { incidentLabel } from "@/domain/feed";
+import { integrityTones } from "@/domain/integrity";
 import type { MerkleTree as Tree } from "@/domain/merkle";
 import { STATE_META } from "@/domain/policy";
 import type { DeviceDetail, EndpointDevice, FileVerdict, ScanCheck, ScanTraceView, TraceAnalysis } from "@/domain/types";
@@ -410,7 +411,7 @@ function describe(step: ScriptStep, sub: number, live: boolean, ctx: Ctx) {
       const back = trace.afterContainment?.root === trace.previous?.root;
       return {
         title: "Contained on the agent",
-        tip: "A malicious file is moved out of the monitored folder into the agent's quarantine vault: read-only, never executed. The agent then rebuilds the tree without it.",
+        tip: "A suspicious or malicious file is isolated outside the monitored folder in the agent's read-only quarantine vault. Its verdict stays unchanged. The agent then rebuilds the tree without it.",
         state: "done" as StepState,
         body: (
           <>
@@ -512,6 +513,10 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
   if (tree.leaves.length > MAX_DRAWN) return <p className="text-xs text-fg-subtle">{tree.leaves.length} leaves: too many to draw here.</p>;
   const changed = tree === obs ? changedNodes(obs, prev) : [];
   const depth = tree.levels.length;
+  const approved = approvedPaths(detail, trace);
+  const severityTones = integrityTones(tree, new Map(tree.leaves.map((leaf) => [leaf.path,
+    changedPaths.has(leaf.path) && decided.has(leaf.path) ? approved.has(leaf.path) ? "modified" : "added" : "same",
+  ])), verdictOf);
 
   const tone = (level: number, i: number): NodeTone => {
     if (showContent) {
@@ -522,13 +527,13 @@ function Stage({ script, current, sub, live, ctx }: { script: ScriptStep[]; curr
       const path = tree.leaves[i].path;
       if (!changedPaths.has(path) || before || approvedNow) return "normal";
       const v = verdictOf.get(path);
-      if (v && decided.has(path)) return VERDICT_TONE[v];
+      if (v && decided.has(path)) return usb ? VERDICT_TONE[v] : severityTones[0][i];
       return "accent";
     }
     if (tree !== obs) return "normal";
     if (kind === "rebuild" && live && level > sub) return "pending";
     if (kind === "rebuild" || kind === "roots") return changed[level]?.has(i) ? "accent" : "normal";
-    return "normal";
+    return usb ? "normal" : severityTones[level][i];
   };
 
   const caption = showContent
@@ -583,15 +588,15 @@ function TraceChip({ trace, active, onClick }: { trace: ScanTraceView; active: b
   );
 }
 
-export function ChangeAnalysis({ device, detail }: { device: EndpointDevice; detail: DeviceDetail }) {
+export function ChangeAnalysis({ device, detail, scope }: { device: EndpointDevice; detail: DeviceDetail; scope: "files" | "hardware" }) {
   const replay = useConsole((s) => s.analyses[device.id]);
   const start = useConsole((s) => s.startAnalysis);
   const toggle = useConsole((s) => s.toggleAnalysis);
   const skip = useConsole((s) => s.skipAnalysis);
   const [picked, setPicked] = useState<string | null>(null);
 
-  const traces = useMemo(() => detail.traces.filter(isReplayable).slice(0, 6), [detail.traces]);
-  const running = !!replay && replay.tick < replay.total;
+  const traces = useMemo(() => detail.traces.filter((t) => isReplayable(t) && isUsb(t) === (scope === "hardware")).slice(0, 6), [detail.traces, scope]);
+  const running = !!replay && replay.tick < replay.total && traces.some((t) => t.id === replay.traceId);
   const trace = (running ? traces.find((t) => t.id === replay.traceId) : undefined) ?? traces.find((t) => t.id === picked) ?? traces[0];
 
   const prev = useTree(trace?.previous?.entries);

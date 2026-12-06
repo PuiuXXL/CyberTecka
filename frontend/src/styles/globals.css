@@ -142,6 +142,20 @@
   animation: soft-blink 1.6s ease-in-out infinite;
 }
 
+/* Connection teaching view: use the console's existing type and surfaces. */
+.connection-explanation > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.connection-explanation > summary::-webkit-details-marker {
+  display: none;
+}
+.connection-explanation > summary > svg:first-child {
+  transition: transform 160ms var(--ease-out-soft);
+}
+.connection-explanation[open] > summary > svg:first-child {
+  transform: rotate(90deg);
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

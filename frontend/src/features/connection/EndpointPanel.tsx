@@ -3,12 +3,12 @@
 //  - Connection: cei patru pasi observati de nod (mTLS 1.3, admiterea zero
 //    trust, handshake-ul AHPQ, lease-ul) si istoricul conectarilor;
 //  - Integrity: raspunsul la incident, pas cu pas, si arborele Merkle.
-// Explicatiile stau in tooltip, nu pe ecran.
+// Explicatii extensibile si un parcurs simplu al handshake-ului, in panou.
 
 import { ArrowLeft, ArrowRight, Loader2, Lock, Play, Plug, Unplug } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Mono } from "@/components/status";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Mono, Source } from "@/components/status";
 import { StepRow, type StepState } from "@/components/stepper";
 import { TONE } from "@/components/tone";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,7 @@ import {
   type FlowPhase,
 } from "@/domain/connection";
 import { STATE_META } from "@/domain/policy";
+import { AHPQ_STEPS } from "@/domain/ahpq";
 import type { Exchange, InspectorTab } from "@/domain/types";
 import { ago, clock, clockMs, shortHash } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
@@ -30,6 +31,8 @@ import { cn } from "@/lib/utils";
 import { actionKey, CONNECT_REQUEST_MS, useConsole, useDevice, type Flow } from "@/store/console";
 import { IntegrityView } from "../integrity/IntegrityView";
 import { nodeTitle } from "../topology/nodes/SecurityNodeNode";
+import { ConnectionExplanation } from "./ConnectionExplanation";
+import { EncryptionPipeline } from "./EncryptionPipeline";
 
 const PHASES: { id: FlowPhase; title: string; tip: string }[] = [
   {
@@ -75,30 +78,48 @@ const shortNode = (id: string) => nodeTitle(id).replace("Security ", "");
 
 /** Cele sase mesaje AHPQ, dezvaluite pe masura redarii. */
 function Messages({ ex, revealed }: { ex?: Exchange; revealed: number }) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const id = useId();
+  const selected = picked !== null && picked < revealed && ex?.messages[picked] ? picked : null;
   return (
+    <div>
     <div className="grid grid-cols-2 gap-1">
       {Array.from({ length: 6 }, (_, i) => {
         const m = ex?.messages[i];
         const on = !!m && i < revealed;
         const toNode = m ? m.direction === "agent_to_node" : i % 2 === 0;
         return (
-          <motion.div
+          <motion.button
             key={i}
+            type="button"
+            disabled={!on}
+            aria-expanded={selected === i}
+            aria-controls={selected === i ? id : undefined}
+            onClick={() => setPicked((p) => p === i ? null : i)}
             initial={false}
             animate={{ opacity: on ? 1 : 0.35 }}
             transition={{ duration: 0.25 }}
             title={m ? `${m.frameLen.toLocaleString("en-US")} bytes · ${toNode ? "agent → node" : "node → agent"}` : undefined}
             className={cn(
-              "flex h-6 items-center gap-1.5 rounded border px-1.5 font-mono text-[10.5px]",
-              on ? "border-line-strong text-fg" : "border-dashed border-line text-fg-faint",
+              "flex h-7 items-center gap-1.5 rounded border px-1.5 text-left font-mono text-[10.5px] transition-colors disabled:cursor-default",
+              selected === i ? "border-fg/50 bg-surface-3 text-fg" : on ? "border-line-strong text-fg hover:bg-surface-3" : "border-dashed border-line text-fg-faint",
             )}
           >
             <span className="truncate">{m?.name ?? "·"}</span>
             <span className="flex-1" />
             {toNode ? <ArrowRight className="size-3 shrink-0 text-fg-subtle" /> : <ArrowLeft className="size-3 shrink-0 text-fg-subtle" />}
-          </motion.div>
+          </motion.button>
         );
       })}
+    </div>
+    {selected !== null && <div id={id} className="mt-2 border-y border-line py-2.5 text-xs leading-relaxed text-fg-muted">
+      <div className="mb-2 flex items-center justify-between gap-2"><span className="font-mono font-medium text-fg">{AHPQ_STEPS[selected].init}</span><Source kind="explained" className="text-fg-muted" /></div>
+      <p>{AHPQ_STEPS[selected].explains}</p>
+      <p className="mt-2"><span className="font-medium text-fg">Carries:</span> {AHPQ_STEPS[selected].carries}.</p>
+      <p className="mt-2 text-[11px]">Control messages are authenticated with HMAC-SHA-384 and carried inside TLS. The contents above describe the protocol; their actual bytes are not logged.</p>
+      <div className="mt-2 flex items-center gap-2 border-t border-line pt-2"><Source kind="observed" /><span>{ex!.messages[selected]!.frameLen.toLocaleString("en-US")} B · {ex!.messages[selected]!.direction === "agent_to_node" ? "agent → node" : "node → agent"}</span></div>
+    </div>}
+    <p className="mt-1.5 text-[11px] text-fg-muted">Select a recorded message to see what it carries.</p>
     </div>
   );
 }
@@ -115,6 +136,7 @@ function Steps({ a, ex, flow }: { a: ConnectionAttempt; ex?: Exchange; flow?: Fl
   const row = (i: number, at: string | undefined, body: ReactNode) => (
     <StepRow index={i} state={st[i]} title={PHASES[i].title} tip={PHASES[i].tip} at={at} last={i === 3}>
       {body}
+      <ConnectionExplanation phase={PHASES[i].id} />
     </StepRow>
   );
   return (
@@ -353,6 +375,11 @@ export function EndpointPanel({ deviceId }: { deviceId: string }) {
                 {waiting && !picked ? <Waiting /> : shownAttempt && <Steps a={shownAttempt} ex={ex} flow={shownFlow} />}
               </section>
             )}
+            <EncryptionPipeline
+              key={deviceId}
+              agent={d.name}
+              node={shownAttempt ? shortNode(shownAttempt.node) : d.nodeId ? shortNode(d.nodeId) : "Security Node"}
+            />
             <History
               attempts={attempts ?? []}
               current={shownAttempt?.key}

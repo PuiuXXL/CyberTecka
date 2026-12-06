@@ -73,7 +73,7 @@ export const FILE_SAMPLES: FileSampleInfo[] = [
     label: "Masqueraded binary",
     path: "data/records-backup.csv",
     expected: "suspicious",
-    about: "An ELF header with a UPX marker saved as .csv. Not a real program: the signature check and a packing rule flag it.",
+    about: "An ELF header with a UPX marker saved as .csv. The signature and packing checks mark it suspicious. The agent isolates it preventively; the verdict stays suspicious.",
   },
 ];
 

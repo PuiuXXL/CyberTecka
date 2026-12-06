@@ -4,12 +4,15 @@
 // consola: fiecare pas este o cerere explicita catre nod, iar nodul o poate refuza.
 
 import { FileDiff, FileText, FileWarning, Loader2, Plug, RefreshCw, RotateCcw, ShieldCheck, Usb, Wrench } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Mono } from "@/components/status";
 import { StepRow, type StepState } from "@/components/stepper";
 import { Button } from "@/components/ui/button";
+import { Segmented } from "@/components/ui/segmented";
 import { Tip } from "@/components/ui/tooltip";
 import { incidentLabel } from "@/domain/feed";
+import { baselineVerified, needsBaselineRestore } from "@/domain/integrity";
+import { isAccessBlocked } from "@/domain/policy";
 import { FILE_SAMPLES, STICKS, type FileSampleInfo, type StickId, type StickInfo } from "@/domain/scenarios";
 import type { DeviceDetail, EndpointDevice, FileVerdict, IncidentView } from "@/domain/types";
 import { clock } from "@/lib/format";
@@ -19,12 +22,9 @@ import { ChangeAnalysis } from "./ChangeAnalysis";
 import { MerkleTree } from "./MerkleTree";
 import { h6, MAX_DRAWN, TreeView, useTree } from "./TreeView";
 
-/** Incidentele rezolvate prin restaurarea baseline-ului (fisierele neaprobate se sterg).
- *  `usb_malicious` carantineaza dispozitivul: nodul cere si el o restaurare verificata. */
-const FILE_INCIDENTS = ["unapproved_change", "unsafe_entry", "malware_detected", "suspicious_file", "usb_malicious"];
 const VERDICT_TEXT: Record<FileVerdict, string> = { clean: "text-trusted", suspicious: "text-suspicious", malicious: "text-quarantined" };
 
-const isBlocked = (d: EndpointDevice) => d.state === "suspicious" || d.state === "quarantined" || d.state === "recovering";
+const isBlocked = (d: EndpointDevice) => isAccessBlocked(d.state);
 
 function Changes({ incident }: { incident: IncidentView }) {
   const ev = incident.event;
@@ -58,7 +58,7 @@ function Changes({ incident }: { incident: IncidentView }) {
     return (
       <>
         <Mono className="text-[11px] text-fg-muted">{String(ev.path)}</Mono> · {String(ev.verdict)}
-        {ev.contained ? " · moved to the agent quarantine vault" : ""}
+        {ev.contained ? " · isolated by the agent" : " · not isolated at detection"}
       </>
     );
   if (ev.kind === "usb_scan") {
@@ -90,13 +90,13 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
   const blocked = isBlocked(device);
   const since = incident.openedAt;
   const open = detail.incidents.filter((i) => !i.resolvedAt);
-  const fileIncident = FILE_INCIDENTS.includes(incident.kind);
+  const restoreNeeded = needsBaselineRestore(device, detail, incident);
   const restore = detail.restore && detail.restore.createdAt >= since ? detail.restore : undefined;
   const restoreVerified = !!device.restoreVerifiedAt && device.restoreVerifiedAt > since;
   const interrupted = restore?.status === "sent" && device.agentProcess === "stopped";
   const freshSession = device.session.online && (device.session.startedAt ?? 0) > since;
   const blockers = detail.reintegrationBlockers ?? [];
-  const scanPending = blockers.some((b) => b.includes("verification scan"));
+  const scanVerified = baselineVerified(device, detail);
 
   // Un incident USB: dispozitivul semnalat trebuie scos inainte de orice verificare.
   const stick = incident.kind.startsWith("usb_") ? String((incident.event.device as { devpath?: string } | undefined)?.devpath ?? "").replace(/^media\//, "") : "";
@@ -110,7 +110,7 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
       body: <Changes incident={incident} />,
     },
     {
-      title: blocked ? `Contained · ${device.state}` : "Contained, then released",
+      title: blocked ? "Resource access blocked" : "Access block lifted",
       tip: "The protected resource now denies this device on every request. The endpoint is not isolated from the network.",
       done: true,
       at: blocked ? clock(device.stateChangedAt) : undefined,
@@ -130,7 +130,7 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
           } satisfies Stage,
         ]
       : []),
-    fileIncident
+    restoreNeeded
       ? {
           title: "Restore the approved baseline",
           tip: "The node streams the approved files over AHPQ; the agent writes them atomically, removes unapproved files and recomputes the root.",
@@ -165,9 +165,11 @@ function IncidentSteps({ device, detail, incident }: { device: EndpointDevice; d
           ),
         }
       : {
-          title: "Verification scan",
-          tip: "For USB and URL incidents no file is restored: the node needs a scan matching the approved baseline after the incident.",
-          done: !scanPending || !blocked,
+          title: scanVerified ? "Approved baseline verified" : "Verify the approved baseline",
+          tip: "When isolation leaves the approved files intact, a matching scan after the incident is enough. The node still requires remediation and a fresh session before reintegration.",
+          done: scanVerified || !blocked,
+          body: scanVerified ? "The monitored directory matches the approved baseline. No restore was needed."
+            : "Waiting for the node to confirm a matching scan after the incident; the agent reports its root in each heartbeat.",
         },
     {
       title: "Fresh mTLS + AHPQ session",
@@ -257,7 +259,7 @@ function SampleButton({ device, sample }: { device: string; sample: FileSampleIn
       }
     >
       <span className="inline-flex">
-        <Button variant={bad ? "danger" : "secondary"} size="sm" disabled={busy} onClick={() => void act(request)}>
+        <Button variant={bad ? "danger" : "secondary"} size="sm" disabled={busy} onClick={() => void act(request)} className={sample.expected === "suspicious" ? "border-suspicious/50 bg-suspicious/5 text-suspicious hover:bg-suspicious/10" : undefined}>
           {busy ? <Loader2 className="animate-spin" /> : bad ? <FileWarning /> : <FileText />}
           {sample.label}
         </Button>
@@ -296,7 +298,12 @@ function StickButton({ device, stick, attached }: { device: string; stick: Stick
 function HardwareInventory({ device, detail }: { device: EndpointDevice; detail: DeviceDetail }) {
   const hw = detail.hardware;
   const tree = useTree(hw?.entries);
-  if (!hw) return null;
+  if (!hw) return (
+    <section className="border-t border-line px-5 py-4">
+      <h3 className="label-caps mb-3">Hardware inventory · Merkle tree</h3>
+      <p className="text-xs leading-relaxed text-fg-muted">Hardware inventory is not available. The agent may be offline.</p>
+    </section>
+  );
   const byLeaf = new Map(hw.devices.map((d) => [d.leafPath, d]));
   return (
     <section className="border-t border-line px-5 pt-4 pb-5">
@@ -356,8 +363,51 @@ function SampleRow({ label, children }: { label: string; children: ReactNode }) 
   );
 }
 
+/** Severity describes the finding; location describes whether the reported bytes were isolated. */
+function FileFindings({ detail }: { detail: DeviceDetail }) {
+  const latest = new Map([...detail.fileScans].reverse().map((scan) => [scan.path, scan]));
+  const findings = [...latest.values()].filter((scan) => scan.verdict !== "clean").sort((a, b) => b.occurredAt - a.occurredAt).slice(0, 5);
+  if (!findings.length) return null;
+  return (
+    <section className="border-t border-line px-5 py-4">
+      <h3 className="label-caps mb-3">File findings</h3>
+      <ul className="space-y-4">
+        {findings.map((scan) => {
+          const current = detail.observed?.entries.find((entry) => entry.path === scan.path);
+          const present = current?.file_hash === scan.sha256;
+          const location = !detail.observed ? "Not reported" : present ? "Present" : scan.contained ? "Isolated" : "No longer in folder";
+          const reasons = scan.checks.filter((check) => !check.passed);
+          return (
+            <li key={scan.eventId} className="text-xs leading-relaxed">
+              <p className="break-all font-mono text-[11px] text-fg">{scan.path}</p>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className={VERDICT_TEXT[scan.verdict]}>{scan.verdict === "suspicious" ? "Suspicious" : "Malicious"}</span>
+                <span className={present ? "text-suspicious" : "text-fg-muted"}>{location}</span>
+                <span className="text-[11px] text-fg-muted">scan {clock(scan.occurredAt)}</span>
+              </div>
+              {scan.contained && <p className="mt-1 text-fg-muted">Isolation recorded by the agent at detection.</p>}
+              {!scan.contained && present && <p className="mt-1 text-suspicious">Not isolated. Access stays blocked; the file still needs to be removed or restored.</p>}
+              {reasons.length > 0 && <p className="mt-1 text-fg-muted">Why flagged: {reasons.map((check) => check.title).join(" · ")}</p>}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export function IntegrityView({ device, detail }: { device: EndpointDevice; detail?: DeviceDetail }) {
   const [showClosed, setShowClosed] = useState(false);
+  const [tree, setTree] = useState<"files" | "hardware">("files");
+  const replayId = useConsole((s) => {
+    const replay = s.analyses[device.id];
+    return replay && replay.tick < replay.total ? replay.traceId : undefined;
+  });
+  const replayCause = detail?.traces.find((t) => t.id === replayId)?.cause;
+  // Follow a newly started analysis once; manual selection stays in control afterwards.
+  useEffect(() => {
+    if (replayId && replayCause) setTree(replayCause === "usb_attached" || replayCause === "usb_detached" ? "hardware" : "files");
+  }, [replayId, replayCause]);
   const analysing = useConsole((s) => {
     const a = s.analyses[device.id];
     return !!a && a.auto && a.tick < a.release;
@@ -370,6 +420,20 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
 
   return (
     <>
+      <div role="group" aria-label="Integrity tree" className="border-t border-line px-5 py-4">
+        <Segmented
+          size="sm"
+          value={tree}
+          onChange={setTree}
+          className="w-full [&>button]:flex-1"
+          options={[
+            { value: "files", label: <span className="inline-flex items-center gap-1.5"><FileText className="size-3.5" /> Files</span> },
+            { value: "hardware", label: <span className="inline-flex items-center gap-1.5"><Usb className="size-3.5" /> Hardware</span> },
+          ]}
+        />
+        <p className="mt-2 text-xs text-fg-muted">{tree === "files" ? "Files in the monitored directory." : "USB devices in the hardware inventory."}</p>
+      </div>
+
       {incident && active && (
         <section className="border-t border-line px-5 pt-4">
           <div className="mb-3 flex items-center justify-between gap-2">
@@ -382,9 +446,7 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
         </section>
       )}
 
-      <ChangeAnalysis device={device} detail={detail} />
-
-      <section className="border-t border-line px-5 pt-4 pb-5">
+      {tree === "files" ? <section className="border-t border-line px-5 pt-4 pb-5">
         <h3 className="label-caps mb-3">Merkle tree · monitored directory</h3>
         <MerkleTree
           observed={detail.observed}
@@ -393,24 +455,37 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
           // Cele mai recente intai: primul verdict vazut pentru o cale este cel curent.
           verdicts={new Map([...detail.fileScans].reverse().map((f) => [f.path, f.verdict]))}
         />
-      </section>
+      </section> : <HardwareInventory device={device} detail={detail} />}
 
-      <HardwareInventory device={device} detail={detail} />
+      {tree === "files" && <FileFindings detail={detail} />}
+      <ChangeAnalysis device={device} detail={detail} scope={tree} />
 
       {!active && !analysing && (
         <section className="border-t border-line px-5 pt-4 pb-5">
           <h3 className="label-caps mb-3">Simulate</h3>
           <div className="space-y-2.5">
-            <SampleRow label="Normal file">
+            {tree === "files" ? <>
+            <SampleRow label="Clean file">
               {FILE_SAMPLES.filter((x) => x.expected === "clean").map((x) => (
                 <SampleButton key={x.id} device={device.name} sample={x} />
               ))}
             </SampleRow>
-            <SampleRow label="Malicious file">
-              {FILE_SAMPLES.filter((x) => x.expected !== "clean").map((x) => (
+            <SampleRow label="Suspicious file">
+              {FILE_SAMPLES.filter((x) => x.expected === "suspicious").map((x) => (
                 <SampleButton key={x.id} device={device.name} sample={x} />
               ))}
             </SampleRow>
+            <SampleRow label="Malicious file">
+              {FILE_SAMPLES.filter((x) => x.expected === "malicious").map((x) => (
+                <SampleButton key={x.id} device={device.name} sample={x} />
+              ))}
+            </SampleRow>
+            <SampleRow label="Protected file">
+              <ActionButton request={{ action: "tamper", device: device.name }} icon={<FileDiff />} variant="danger">
+                Modify app.conf
+              </ActionButton>
+            </SampleRow>
+            </> : <>
             <SampleRow label="Normal stick">
               {STICKS.filter((x) => x.expected !== "malicious").map((x) => (
                 <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
@@ -421,15 +496,11 @@ export function IntegrityView({ device, detail }: { device: EndpointDevice; deta
                 <StickButton key={x.id} device={device.name} stick={x} attached={!!detail.hardware?.devices.some((d) => d.id === x.id)} />
               ))}
             </SampleRow>
-            <SampleRow label="Protected file">
-              <ActionButton request={{ action: "tamper", device: device.name }} icon={<FileDiff />} variant="danger">
-                Modify app.conf
-              </ActionButton>
-            </SampleRow>
+            </>}
           </div>
           <p className="mt-3 text-xs leading-relaxed text-fg-subtle">
-            Every sample is inert and is never executed. Or put any file in{" "}
-            <Mono className="text-[11px] text-fg-muted">backend/.demo/agents/{device.name}/monitored/</Mono>.
+            Every sample is inert and is never executed.
+            {tree === "files" && <> Or put any file in <Mono className="text-[11px] text-fg-muted">backend/.demo/agents/{device.name}/monitored/</Mono>.</>}
             {standby && " The agent analyses it now and reports it once connected."}
           </p>
           {incident && (
